@@ -21,7 +21,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="2.1.4"
+SCRIPT_VERSION="2.1.5"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -2176,6 +2176,15 @@ document.addEventListener('DOMContentLoaded', function () {
       if (err) err.style.display = 'block';
     });
   }
+  var months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  document.querySelectorAll('.rel-date').forEach(function (el) {
+    var d = new Date(); d.setDate(d.getDate() - parseInt(el.getAttribute('data-days') || '0', 10));
+    if (el.getAttribute('data-fmt') === 'iso') {
+      el.textContent = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    } else {
+      el.textContent = months[d.getMonth()] + ' ' + d.getDate() + ', ' + d.getFullYear();
+    }
+  });
   var y = document.getElementById('year');
   if (y) y.textContent = new Date().getFullYear();
 });
@@ -2262,11 +2271,11 @@ ${nav}
 <section class="card">
 <h2><span class="ic ic-sm"><svg><use href="#i-bell"/></svg></span>Announcements</h2>
 <ul class="news">
-<li><span class="badge">IT</span><a href="/notice.html">Office network upgrade and maintenance window</a><span class="meta">IT Department &middot; Dec 8, 2026</span></li>
-<li><span class="badge">HR</span><a href="/notice.html">Updated onboarding account provisioning process</a><span class="meta">Human Resources &middot; Dec 2, 2026</span></li>
-<li><span class="badge">Finance</span><a href="/notice.html">Travel expense submission policy (2026 edition)</a><span class="meta">Finance &middot; Nov 25, 2026</span></li>
-<li><span class="badge">Admin</span><a href="/notice.html">Meeting room booking system user guide</a><span class="meta">Administration &middot; Nov 18, 2026</span></li>
-<li><span class="badge">Security</span><a href="/notice.html">Security reminder: watch out for phishing email</a><span class="meta">IT Department &middot; Nov 11, 2026</span></li>
+<li><span class="badge">IT</span><a href="/notice.html">Office network upgrade and maintenance window</a><span class="meta">IT Department &middot; <span class="rel-date" data-days="3"></span></span></li>
+<li><span class="badge">HR</span><a href="/notice.html">Updated onboarding account provisioning process</a><span class="meta">Human Resources &middot; <span class="rel-date" data-days="9"></span></span></li>
+<li><span class="badge">Finance</span><a href="/notice.html">Travel expense submission policy (current edition)</a><span class="meta">Finance &middot; <span class="rel-date" data-days="16"></span></span></li>
+<li><span class="badge">Admin</span><a href="/notice.html">Meeting room booking system user guide</a><span class="meta">Administration &middot; <span class="rel-date" data-days="23"></span></span></li>
+<li><span class="badge">Security</span><a href="/notice.html">Security reminder: watch out for phishing email</a><span class="meta">IT Department &middot; <span class="rel-date" data-days="30"></span></span></li>
 </ul>
 </section>
 </div>
@@ -2306,11 +2315,11 @@ ${nav}
 <div class="pagehead"><span class="ic"><svg><use href="#i-bell"/></svg></span><div><h1>Announcements</h1><p>Company notices from IT, HR, Finance and Administration.</p></div></div>
 <table>
 <tr><th>Title</th><th>Department</th><th>Date</th></tr>
-<tr><td><span class="badge">IT</span>Office network upgrade and maintenance window</td><td>IT Department</td><td>2026-12-08</td></tr>
-<tr><td><span class="badge">HR</span>Updated onboarding account provisioning process</td><td>Human Resources</td><td>2026-12-02</td></tr>
-<tr><td><span class="badge">Finance</span>Travel expense submission policy (2026 edition)</td><td>Finance</td><td>2026-11-25</td></tr>
-<tr><td><span class="badge">Admin</span>Meeting room booking system user guide</td><td>Administration</td><td>2026-11-18</td></tr>
-<tr><td><span class="badge">Security</span>Security reminder: watch out for phishing email</td><td>IT Department</td><td>2026-11-11</td></tr>
+<tr><td><span class="badge">IT</span>Office network upgrade and maintenance window</td><td>IT Department</td><td><span class="rel-date" data-days="3" data-fmt="iso"></span></td></tr>
+<tr><td><span class="badge">HR</span>Updated onboarding account provisioning process</td><td>Human Resources</td><td><span class="rel-date" data-days="9" data-fmt="iso"></span></td></tr>
+<tr><td><span class="badge">Finance</span>Travel expense submission policy (current edition)</td><td>Finance</td><td><span class="rel-date" data-days="16" data-fmt="iso"></span></td></tr>
+<tr><td><span class="badge">Admin</span>Meeting room booking system user guide</td><td>Administration</td><td><span class="rel-date" data-days="23" data-fmt="iso"></span></td></tr>
+<tr><td><span class="badge">Security</span>Security reminder: watch out for phishing email</td><td>IT Department</td><td><span class="rel-date" data-days="30" data-fmt="iso"></span></td></tr>
 </table>
 <p style="line-height:1.9">To improve office network stability, the IT Department will upgrade the core switching equipment in the coming days. Wired and wireless connectivity on campus may drop briefly during the maintenance window, so please save your work in advance and avoid scheduling important online meetings then. If you run into network problems, contact the service desk at ext. 8001.</p>
 </section></div>
