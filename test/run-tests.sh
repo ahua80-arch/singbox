@@ -21,7 +21,7 @@ check() {
 }
 
 # ---- mock Cloudflare API ----
-MOCK_PORT=18099
+MOCK_PORT=$((20000 + RANDOM % 20000))
 printf '{"records": [], "next_id": 1, "rulesets": {}, "ssl": {}}' \
     > "${TMP}/cf-state.json"
 : > "${TMP}/cf-requests.log"
@@ -41,6 +41,7 @@ mkdir -p "${SINGBOX_LITE_PREFIX}/etc/singbox-lite" \
          "${SINGBOX_LITE_PREFIX}/run"
 # shellcheck disable=SC1091,SC2034
 source "${SCRIPT_DIR}/install.sh"
+trap cleanup EXIT  # install.sh 可能覆盖 trap，恢复测试清理
 set +e  # install.sh 的 set -e 不应中断测试计数
 
 # ---- 基础校验 ----

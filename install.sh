@@ -21,7 +21,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="2.0.1"
+SCRIPT_VERSION="2.0.4"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -68,6 +68,7 @@ PROTOCOL_FEATURES="reality anytls hy2 cdn ss2022"
 
 ASSUME_YES=0
 DELETE_DNS=0
+KEEP_CERT=0
 WITH_FEATURES=""
 CLI_PORT=""
 CLI_CDN_ORIGIN_PORT=""
@@ -2599,6 +2600,16 @@ rollback_install() {
         "${LOGROTATE_PATH}" "${SHORTCUT_PATH}"
     systemctl daemon-reload >/dev/null 2>&1 || true
     remove_firewall_rules
+    # 证书不随回滚删除：备份到 /root 供重装复用，免重签撞限流。
+    if [ -f "${CERT_PATH}" ] || [ -f "${CAMO_CERT_PATH}" ]; then
+        local cert_backup="${PREFIX}/root/singbox-lite-cert-backup"
+        mkdir -p "${cert_backup}"; chmod 700 "${cert_backup}"
+        [ -f "${CERT_PATH}" ] && install -m 644 "${CERT_PATH}" "${cert_backup}/cert.pem"
+        [ -f "${KEY_PATH}" ] && install -m 600 "${KEY_PATH}" "${cert_backup}/key.pem"
+        [ -f "${CAMO_CERT_PATH}" ] && install -m 644 "${CAMO_CERT_PATH}" "${cert_backup}/camo-cert.pem"
+        [ -f "${CAMO_KEY_PATH}" ] && install -m 600 "${CAMO_KEY_PATH}" "${cert_backup}/camo-key.pem"
+        warn "证书已备份到 ${cert_backup}，未删除。"
+    fi
     local d
     for d in "${OPT_DIR}" "${ETC_DIR}" "${WEB_ROOT}" "${LOG_DIR}" "${CACHE_DIR}"; do
         case "${d}" in */singbox-lite) rm -rf "${d}" ;; esac
@@ -2622,11 +2633,38 @@ on_exit_trap() {
 
 # ---------- 证书 ----------
 
+cert_reusable() {
+    # $1 证书 $2 私钥 $3 域名逗号列表：现有证书 SAN 全覆盖且 30 天内不过期则可复用，
+    # 避免重复签发撞 Let's Encrypt 限流（重装/测试时把旧证书放回原路径即可）。
+    local cert="$1" key="$2" domains="$3" d sans
+    [ -f "${cert}" ] && [ -f "${key}" ] || return 1
+    command -v openssl >/dev/null 2>&1 || return 1
+    openssl x509 -in "${cert}" -noout -checkend 2592000 >/dev/null 2>&1 || return 1
+    sans="$(openssl x509 -in "${cert}" -noout -ext subjectAltName 2>/dev/null \
+        | tr ',' '\n' | sed -n 's/.*DNS:\([^[:space:]]*\).*/\1/p' | tr 'A-Z' 'a-z')"
+    [ -n "${sans}" ] || return 1
+    local IFS=','
+    for d in ${domains}; do
+        printf '%s\n' "${sans}" | grep -qx "$(printf '%s' "${d}" | tr 'A-Z' 'a-z')" || return 1
+    done
+    return 0
+}
+
 issue_certs() {
     # 按 cert_groups 签发（分主域名时两张）。acme.sh 须已装到 ACME_HOME。
     local group domains cert key first d
     while IFS='|' read -r group domains cert key; do
         [ -n "${group}" ] || continue
+        if cert_reusable "${cert}" "${key}" "${domains}"; then
+            log "复用现有证书（${group}，SAN: ${domains}），不重新签发。"
+            chmod 644 "${cert}"; chmod 600 "${key}"
+            if [ "${group}" != "camo" ]; then
+                chown "${SERVICE_USER}:${SERVICE_USER}" "${key}" 2>/dev/null || true
+            else
+                chown root:root "${key}" 2>/dev/null || true
+            fi
+            continue
+        fi
         local args=()
         first=""
         local IFS=','
@@ -2664,11 +2702,14 @@ ensure_acme() {
     make_tmp
     download_acme "${TMP_DIR}/acme-src"
     local src="${TMP_DIR}/acme-src/acme.sh-${ACME_VERSION}/acme.sh"
+    # acme.sh --install 按当前目录找 acme.sh 文件，须在源码目录里运行。
     if [ -n "${CFG_ACME_EMAIL}" ]; then
-        "${src}" --install --home "${ACME_HOME}" --nocron --noprofile \
-            -m "${CFG_ACME_EMAIL}" >/dev/null || die "acme.sh 安装失败。"
+        (cd "$(dirname "${src}")" && ./acme.sh --install --home "${ACME_HOME}" \
+            --nocron --noprofile -m "${CFG_ACME_EMAIL}" >/dev/null) \
+            || die "acme.sh 安装失败。"
     else
-        "${src}" --install --home "${ACME_HOME}" --nocron --noprofile >/dev/null \
+        (cd "$(dirname "${src}")" && ./acme.sh --install --home "${ACME_HOME}" \
+            --nocron --noprofile >/dev/null) \
             || die "acme.sh 安装失败。"
     fi
     chmod 700 "${ACME_HOME}"
@@ -2755,7 +2796,9 @@ prepare_secrets() {
                 || die "随机 SS2022 端口多次冲突，请用 SS_PORT 手动指定。"
         fi
     fi
-    if feature_enabled reality && [ -z "${CFG_REALITY_PRIVATE_KEY}" ]; then
+    if feature_enabled reality && [ -z "${CFG_REALITY_PRIVATE_KEY}" ] \
+        && [ -x "$1" ]; then
+        # 二进制还没下载时先跳过，下载后会再调一次 prepare_secrets 生成。
         local keypair
         keypair="$("$1" generate reality-keypair)" \
             || die "生成 Reality 密钥对失败。"
@@ -4114,6 +4157,21 @@ cmd_uninstall() {
             remove_firewall_rules
         fi
     fi
+    local keep_cert="${KEEP_CERT}"
+    if [ "${keep_cert}" -ne 1 ] && [ "${ASSUME_YES}" -ne 1 ] && [ -t 0 ] \
+        && { [ -f "${CERT_PATH}" ] || [ -f "${CAMO_CERT_PATH}" ]; } \
+        && ask_yes_no "保留证书备份（重装复用，免重签撞限流）？" y; then
+        keep_cert=1
+    fi
+    if [ "${keep_cert}" -eq 1 ]; then
+        local cert_backup="${PREFIX}/root/singbox-lite-cert-backup"
+        mkdir -p "${cert_backup}"; chmod 700 "${cert_backup}"
+        [ -f "${CERT_PATH}" ] && install -m 644 "${CERT_PATH}" "${cert_backup}/cert.pem"
+        [ -f "${KEY_PATH}" ] && install -m 600 "${KEY_PATH}" "${cert_backup}/key.pem"
+        [ -f "${CAMO_CERT_PATH}" ] && install -m 644 "${CAMO_CERT_PATH}" "${cert_backup}/camo-cert.pem"
+        [ -f "${CAMO_KEY_PATH}" ] && install -m 600 "${CAMO_KEY_PATH}" "${cert_backup}/camo-key.pem"
+        log "证书已备份到 ${cert_backup}（重装时放回 ${ETC_DIR}/ 即可复用）。"
+    fi
     systemctl disable --now singbox-lite.service singbox-lite-nginx.service \
         singbox-lite-ddns.timer singbox-lite-renew.timer >/dev/null 2>&1 || true
     rm -f "${UNIT_DIR}/singbox-lite.service" "${UNIT_DIR}/singbox-lite-nginx.service" \
@@ -4462,7 +4520,7 @@ singbox-lite ${SCRIPT_VERSION}: 全二进制轻量版（sing-box + nginx），�
   ./install.sh show                     查看现有节点与健康状态
   ./install.sh update [--yes]           更新 sing-box（官方源校验）
   ./install.sh update-script [--yes]    更新脚本本身（${DEFAULT_UPDATE_URL}）
-  ./install.sh uninstall [--yes] [--delete-dns]
+  ./install.sh uninstall [--yes] [--delete-dns] [--keep-cert]
   ./install.sh enable <功能> [--bind 出站名列表] [--yes]
   ./install.sh disable <功能> [--yes]   凭据/绑定/DNS/证书保留
   ./install.sh add-outbound <name> <文件> --bind reality,anytls|all [--yes]
@@ -4555,6 +4613,7 @@ main() {
             --firewall-auto) FIREWALL_AUTO_CLI=1 ;;
             --yes|-y) ASSUME_YES=1 ;;
             --delete-dns) DELETE_DNS=1 ;;
+            --keep-cert) KEEP_CERT=1 ;;
             -h|--help|help) usage; return 0 ;;
             *) die "未知参数: $1。运行 $0 --help 查看用法。" ;;
         esac
