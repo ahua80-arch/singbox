@@ -21,7 +21,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="2.1.2"
+SCRIPT_VERSION="2.1.3"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -2108,11 +2108,11 @@ document.addEventListener('DOMContentLoaded', function () {
   if (y) y.textContent = new Date().getFullYear();
 });
 EOF
-    local head='<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex, nofollow">
-<link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="/assets/style.css">'
+    local head="<meta charset=\"utf-8\">
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+<meta name=\"robots\" content=\"noindex, nofollow\">
+<link rel=\"icon\" href=\"/favicon.svg?v=${SCRIPT_VERSION}\" type=\"image/svg+xml\">
+<link rel=\"stylesheet\" href=\"/assets/style.css?v=${SCRIPT_VERSION}\">"
     # SVG 图标库（内联 sprite，各页共用；无外部资源）
     local sprite='<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
 <symbol id="i-logo" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#14539e"/><path d="M12 45 L32 15 L52 45 L41 45 L32 29 L23 45 Z" fill="#fff"/><circle cx="32" cy="49" r="3.4" fill="#fff"/></symbol>
@@ -2146,7 +2146,7 @@ EOF
 <footer>Starbridge Technologies &middot; Information Technology Department &middot; Internal system &mdash; authorized access only<br>
 Service desk: weekdays 9:00&ndash;18:00 &middot; ext. 8001 &middot; <a href=\"mailto:it-helpdesk@${mail_domain}\">it-helpdesk@${mail_domain}</a><br>
 &copy; <span id=\"year\"></span> Starbridge Technologies. All rights reserved.</footer>
-<script src=\"/assets/app.js\"></script>"
+<script src=\"/assets/app.js?v=${SCRIPT_VERSION}\"></script>"
     cat > "${root}/index.html" <<EOF
 <!DOCTYPE html>
 <html lang="en">
