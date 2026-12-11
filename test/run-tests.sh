@@ -1048,5 +1048,33 @@ needed_firewall_rules | grep -qx '8443/tcp' \
     && needed_firewall_rules | grep -qx '443/udp' \
     && ok "防火墙规则含 AnyTLS/Hy2 端口" || bad "防火墙规则含 AnyTLS/Hy2 端口"
 
+# 存量 root 属主 camo-key 迁移修正：只 chown sing-box 要读的伪装私钥
+mkdir -p "${ETC_DIR}"
+printf 'key' > "${CAMO_KEY_PATH}"; chmod 644 "${CAMO_KEY_PATH}"
+printf 'key' > "${KEY_PATH}"; chmod 644 "${KEY_PATH}"
+SERVICE_USER="$(id -un)"
+CHOWN_LOG="${TMP}/chown.log"; : > "${CHOWN_LOG}"
+chown() { printf '%s\n' "$*" >> "${CHOWN_LOG}"; }
+CFG_FEATURES="anytls,hy2,cdn,camo"; CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.org"
+CFG_CAMO_DOMAIN="www.example.org"; CFG_CDN_DOMAIN="cdn.example.com"
+ensure_singbox_key_perms
+grep -qx "${SERVICE_USER}:${SERVICE_USER} ${CAMO_KEY_PATH}" "${CHOWN_LOG}" \
+    && ! grep -q "${KEY_PATH}" "${CHOWN_LOG}" \
+    && [ "$(stat -c %a "${CAMO_KEY_PATH}")" = "600" ] \
+    && ok "存量 camo-key 属主修正且不放宽 CDN 私钥" \
+    || bad "存量 camo-key 属主修正且不放宽 CDN 私钥"
+# 同主域名（无分开证书）时修正主私钥；无 anytls/hy2 时不碰任何私钥
+: > "${CHOWN_LOG}"
+CFG_FEATURES="hy2,camo"; CFG_CAMO_ZONE="example.com"; CFG_CAMO_DOMAIN="www.example.com"
+ensure_singbox_key_perms
+grep -qx "${SERVICE_USER}:${SERVICE_USER} ${KEY_PATH}" "${CHOWN_LOG}" \
+    && ok "同主域名修正主私钥属主" || bad "同主域名修正主私钥属主"
+: > "${CHOWN_LOG}"
+CFG_FEATURES="cdn,camo"
+ensure_singbox_key_perms
+[ ! -s "${CHOWN_LOG}" ] \
+    && ok "无 anytls/hy2 不修正私钥属主" || bad "无 anytls/hy2 不修正私钥属主"
+unset -f chown
+
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]

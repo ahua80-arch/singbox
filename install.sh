@@ -22,7 +22,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="2.3.0"
+SCRIPT_VERSION="2.3.1"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -914,6 +914,21 @@ ensure_etc_perms() {
         chmod 710 "${ETC_DIR}"
     else
         chmod 700 "${ETC_DIR}"
+    fi
+}
+
+ensure_singbox_key_perms() {
+    # AnyTLS/Hy2 由 sing-box 以 SERVICE_USER 读伪装私钥。存量安装的
+    # camo-key.pem 可能是 root:root 600（旧架构只有 nginx root 读），
+    # 迁移/repair 不重签证书就不会修正属主，服务会 permission denied。
+    # 只修正 sing-box 实际要读的那把私钥，不放宽其他私钥。
+    feature_enabled anytls || feature_enabled hy2 || return 0
+    local key
+    key="$(camo_key_path)"
+    [ -f "${key}" ] || return 0
+    chmod 600 "${key}" 2>/dev/null || true
+    if id "${SERVICE_USER}" >/dev/null 2>&1; then
+        chown "${SERVICE_USER}:${SERVICE_USER}" "${key}" 2>/dev/null || true
     fi
 }
 
@@ -3060,6 +3075,7 @@ finish_change() {
     mkdir -p "${ETC_DIR}" "${OUTBOUNDS_DIR}" "${CREDENTIALS_DIR}" \
         "${WEB_ROOT}" "${LOG_DIR}" "${CACHE_DIR}" "${UNIT_DIR}" \
         "${PREFIX}/run" || ok=0
+    ensure_singbox_key_perms
     write_singbox_config "${CONFIG_PATH}" || ok=0
     if [ "${ok}" -eq 1 ]; then
         chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" 2>/dev/null || true
@@ -3196,7 +3212,13 @@ issue_certs() {
             --home "${ACME_HOME}" "${args[@]}" \
             --dns dns_cf --server letsencrypt --keylength ec-256 --force \
             || die "证书签发失败（${group}: ${domains}）。常见原因: Token 权限不足（需 Zone Read + Zone DNS Edit）、域名不在该 zone、Let's Encrypt 限流（同一组域名 168 小时最多 5 张）。"
+        # 续期时 acme 以 root 重写私钥文件；sing-box 要读的那把须先改回
+        # 服务用户属主再重启，否则 permission denied。
         local reload_cmd="systemctl reload singbox-lite-nginx.service 2>/dev/null || true; systemctl restart singbox-lite.service 2>/dev/null || true"
+        if { feature_enabled anytls || feature_enabled hy2; } \
+            && [ "${key}" = "$(camo_key_path)" ]; then
+            reload_cmd="chown ${SERVICE_USER}:${SERVICE_USER} ${key} 2>/dev/null || true; chmod 600 ${key} 2>/dev/null || true; ${reload_cmd}"
+        fi
         "${ACME_HOME}/acme.sh" --install-cert --home "${ACME_HOME}" \
             -d "${first}" \
             --fullchain-file "${cert}" --key-file "${key}" \
@@ -3895,6 +3917,7 @@ cmd_install() {
     fi
     gen_credentials direct all
     install_pending_outbounds
+    ensure_singbox_key_perms
     write_singbox_config "${CONFIG_PATH}"
     chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}"
     chmod 600 "${CONFIG_PATH}"
