@@ -4,8 +4,7 @@
 Origin Rule 与 ACME DNS-01 证书签发。一台入口机可同时跑多个协议，
 节点按「协议 × 出站」组合生成，用哪个节点就是哪个出站（直连或经中转 VPS）。
 
-- 目标仓库：<https://github.com/ahua80-arch/singbox>（代码审阅后推送；
-  推送前脚本自更新与下面的安装命令暂不可用）
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.1.6
 - 支持系统：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
 - 不使用 Docker，不带面板；装好后用快捷命令 `singbox` 管理
 - 模型是要么安装、要么卸载：没有备份/恢复、订阅链接、流量统计、
@@ -98,7 +97,22 @@ CDN 回源端口可以任意（只要未被占用，默认随机高位端口）�
 Cloudflare Origin Rule 把回源端口改写到该端口，并尝试加 Cache Bypass
 规则；只增删自己的规则，不动 Zone 里已有的其它规则。客户端看到的
 CDN 节点统一为优选域名 `cf.877774.xyz:443`，SNI / Host 仍是用户
-输入的 CDN 域名；优选域名失效时可在修改菜单里换。
+输入的 CDN 域名；优选域名失效时可在修改菜单里换，优选域名能不能用
+由用户导入节点自测。CDN 域名不能与节点域名合并：AnyTLS 直连与 CDN
+回源的 SNI 会相同，nginx 无法靠 SNI 分流，所以保持伪装 / 节点 / CDN
+三个子域名（可分两个主域名）。
+
+## 三域名黄云（橙云）
+
+节点端口为 443 时，节点、伪装、CDN 三个域名全部建橙云记录：节点
+域名只做 SNI / 证书名、客户端直连 IP 并不解析它，橙云可藏起源站 IP；
+伪装站经 Cloudflare 回源正常打开。改成自定义端口时节点 / 伪装域名
+自动翻回灰云（橙云回源到自定义端口会断），改端口时立即同步 DNS，
+存量安装下次 DDNS 也会自动翻。橙云要求对应 Zone 的 SSL 模式为
+Full (Strict)，脚本会自动设置并记录原值（伪装分主域名时两个 Zone
+分别记录、卸载分别恢复）；注意这是 Zone 级设置，会影响该域名下其它
+子域名的回源方式。证书走 DNS-01，与橙云 / 灰云无关。Hy2 是 UDP，
+不经 Cloudflare 代理，只借节点域名做 SNI / 证书，不受橙云影响。
 
 ## 出站与节点池
 
@@ -118,7 +132,10 @@ CDN 节点统一为优选域名 `cf.877774.xyz:443`，SNI / Host 仍是用户
 
 节点输出包含分享链接（v2rayN / Shadowrocket / Anywhere）与
 Clash Verge YAML，同时保存到 `/etc/singbox-lite/nodes.txt`（0600）。
-忘记节点时运行 `singbox` 选第 1 项即可查看。
+查看默认只出链接，避免刷屏：菜单第 1 项可选「节点链接 / Clash YAML」，
+命令行 `singbox show` 只链接、`singbox show yaml` 只 YAML、
+`singbox show all` 全量。中转 outbound JSON 只在纯中转机（只装
+SS2022）上显示，入口机不显示——需要时在中转机上运行脚本查看。
 
 ## 中转站部署
 
@@ -131,7 +148,7 @@ bash install.sh install-relay --yes
 
 端口默认自动选未占用的高位端口（20000–59999，TCP+UDP 都查），
 可加 `--ss-allow-ip 入口机IP` 只允许入口机连接。装好后
-`singbox show` 输出 outbound JSON（地址用本机 IPv4/IPv6），
+`singbox show outbound` 输出 outbound JSON（地址用本机 IPv4/IPv6），
 在入口机上导入：
 
 ```bash
@@ -177,9 +194,15 @@ SHA256 校验，保留状态与配置，失败保留旧脚本）。nginx 与 acm
 不随 sing-box 自动更新。
 
 卸载：确认后列明删除内容，可选删除 DNS 记录、脚本的 Origin/Cache
-规则、恢复 Zone SSL 原值、删除脚本加的防火墙规则；停服务并删除
-二进制、配置、证书、凭据、定时器、快捷命令、伪装站文件与日志，
-回到未安装状态。不删系统 nginx 包，不动无关服务。
+规则、恢复 Zone SSL 原值（含伪装 Zone）、删除脚本加的防火墙规则；
+停服务并删除二进制、配置、证书、凭据、定时器、快捷命令、伪装站
+文件与日志，回到未安装状态。不删系统 nginx 包，不动无关服务。
+卸载时可保留证书备份（交互默认保留，命令行 `--keep-cert`）到
+`/root/singbox-lite-cert-backup/`，重装时把证书放回原路径即可复用。
+
+证书复用：安装 / 修改时若已有证书 SAN 覆盖全部所需域名且 30 天内
+不过期，脚本直接复用不重签；安装回滚也会先备份证书。DDNS 与证书
+续期各有 systemd 定时器，状态在状态摘要里可见。
 
 ## 防火墙与安全说明
 
@@ -194,10 +217,15 @@ SHA256 校验，保留状态与配置，失败保留旧脚本）。nginx 与 acm
   （logrotate 与 journald 上限）。nginx stream 不向 sing-box 发
   PROXY protocol（sing-box 不支持接收），服务端日志里来源 IP
   可能显示为 127.0.0.1。
-- 灰云记录会暴露源站 IP，这是直连节点的固有特性；伪装站与节点
-  分主域名只能做到域名 / 证书层面不关联，藏不住源站 IP。
-- 伪装站是公司内部门户页（含登录框、通知、常用系统、帮助页），
-  登录框不收集、不传输凭据（前端拦截提交，只显示通用错误提示）。
+- 443 时三域名橙云，DNS 查不到源站 IP；自定义端口时节点 / 伪装
+  灰云会暴露源站 IP。伪装站与节点分主域名做到域名 / 证书层面不关联，
+  但节点链接里写着 IP 本身，直接探测 IP 仍能探到各后端。
+- 伪装站是英文公司内部门户页（登录框、公告、常用系统、帮助、404
+  多页，内联 SVG 图标插画无外部资源）。每台机器新安装时随机抽
+  公司名、配色、公告日期间隔与指标数字并存入状态，之后沿用不重抽，
+  避免多台机器同一伪装指纹；公告日期按当天相对生成，永远是最近的。
+  登录框不收集、不传输凭据（前端拦截提交，只显示通用错误提示）；
+  页脚联系邮箱为 `it-helpdesk@主域名`（只用主域名，不带伪装前缀）。
 - 证书由 acme.sh 经 DNS-01 签发并自动续期，续期后重载 nginx 并
   重启 sing-box；续期与 DDNS 状态在状态摘要里可见。注意 Let's
   Encrypt 对同一组域名的签发限流（exact-set 限制），不要短期内
@@ -214,9 +242,9 @@ bash test/integration-local.sh  # 本地 nginx + sing-box 集成（需 sing-box 
 `SING_BOX_BIN` 指定；找不到二进制时明确跳过。测试凭据只放 /tmp，
 不调用真实 Cloudflare 账号。
 
-仍需真实环境验证：Debian/Ubuntu systemd 实装与卸载、已有系统 nginx
-共存、真实 Cloudflare API（橙云回源任意端口、Origin/Cache 规则、
-Full (Strict) 恢复）、真实证书签发与续期、Reality 外部域名、
-Hy2 UDP、CDN 经优选域名、双机 SS2022 中转、脚本自更新（待代码
-推送到目标仓库后）、v2rayN / Clash Verge / Shadowrocket / Anywhere
-真机导入、IPv6 实机行为。
+已在测试机实测（v2.1.6）：入口机五协议 + 伪装站全功能、SNI 四路
+分流、Reality / AnyTLS / Hy2（含 UDP 与混淆）/ CDN 经优选域名实连、
+三域名黄云、伪装与节点分主域名双证书、证书复用、中转形态安装与
+卸载清理、自环 SS2022 出站绑定。仍需验证：真双机中转（出口变中转
+IP）、四客户端逐协议真机导入、IPv6 实机、已有系统 nginx 共存、
+生产部署。
