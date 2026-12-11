@@ -349,6 +349,40 @@ fi
 grep -q 'preventDefault' "${TMP}/www/assets/app.js" \
     && ok "登录框前端拦截提交" || bad "登录框前端拦截提交"
 
+# ---- 伪装站身份随机化 ----
+rand_ok=1
+for _ in $(seq 1 20); do
+    case " ${CAMO_COMPANIES[*]} " in
+        *" $(random_camo_company) "*) ;;
+        *) rand_ok=0 ;;
+    esac
+    case " ${CAMO_THEMES[*]} " in
+        *" $(random_camo_theme) "*) ;;
+        *) rand_ok=0 ;;
+    esac
+done
+[ "${rand_ok}" = "1" ] && [ "${#CAMO_COMPANIES[@]}" -ge 40 ] \
+    && ok "随机公司名/主题均在内置列表" || bad "随机公司名/主题均在内置列表"
+CFG_CAMO_COMPANY="Testpeak Systems"; CFG_CAMO_THEME="teal"
+write_camo_site "${TMP}/www-id"
+grep -q 'Testpeak Systems Portal</title>' "${TMP}/www-id/index.html" \
+    && grep -q 'Testpeak Internal' "${TMP}/www-id/index.html" \
+    && grep -q -- '--brand:#0f766e' "${TMP}/www-id/assets/style.css" \
+    && [ "${CFG_CAMO_COMPANY}" = "Testpeak Systems" ] \
+    && [ "${CFG_CAMO_THEME}" = "teal" ] \
+    && ok "伪装站用已存公司名与主题不重抽" || bad "伪装站用已存公司名与主题不重抽"
+write_env_file
+saved_company="${CFG_CAMO_COMPANY}"; saved_theme="${CFG_CAMO_THEME}"
+CFG_CAMO_COMPANY=""; CFG_CAMO_THEME=""
+read_env_file
+[ "${CFG_CAMO_COMPANY}" = "${saved_company}" ] \
+    && [ "${CFG_CAMO_THEME}" = "${saved_theme}" ] \
+    && ok "公司名/主题状态保存读取往返" || bad "公司名/主题状态保存读取往返"
+CFG_CAMO_COMPANY=""; CFG_CAMO_THEME=""
+ensure_camo_identity
+[ -n "${CFG_CAMO_COMPANY}" ] && [ -n "${CFG_CAMO_THEME}" ] \
+    && ok "存量无身份字段时抽取并待持久化" || bad "存量无身份字段时抽取并待持久化"
+
 # ---- units / logrotate ----
 write_units
 for u in singbox-lite.service singbox-lite-nginx.service \

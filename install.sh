@@ -21,7 +21,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="2.1.3"
+SCRIPT_VERSION="2.1.4"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -106,6 +106,7 @@ reset_cfg() {
     CFG_SSL_ORIGINAL="" CFG_SSL_CHANGED=0 CFG_FIREWALL_RULES=""
     CFG_CAMO_SSL_ORIGINAL="" CFG_CAMO_SSL_CHANGED=0
     CFG_SEPARATE_CAMO_ZONE=0
+    CFG_CAMO_COMPANY="" CFG_CAMO_THEME=""
 }
 reset_cfg
 
@@ -899,6 +900,8 @@ SSL_ORIGINAL=${CFG_SSL_ORIGINAL}
 SSL_CHANGED=${CFG_SSL_CHANGED}
 CAMO_SSL_ORIGINAL=${CFG_CAMO_SSL_ORIGINAL}
 CAMO_SSL_CHANGED=${CFG_CAMO_SSL_CHANGED}
+CAMO_COMPANY=${CFG_CAMO_COMPANY}
+CAMO_THEME=${CFG_CAMO_THEME}
 FIREWALL_RULES=${CFG_FIREWALL_RULES}
 EOF
     chmod 600 "${tmp}"
@@ -949,6 +952,8 @@ read_env_file() {
             SSL_CHANGED) CFG_SSL_CHANGED="${value}" ;;
             CAMO_SSL_ORIGINAL) CFG_CAMO_SSL_ORIGINAL="${value}" ;;
             CAMO_SSL_CHANGED) CFG_CAMO_SSL_CHANGED="${value}" ;;
+            CAMO_COMPANY) CFG_CAMO_COMPANY="${value}" ;;
+            CAMO_THEME) CFG_CAMO_THEME="${value}" ;;
             FIREWALL_RULES) CFG_FIREWALL_RULES="${value}" ;;
         esac
     done < "${ENV_PATH}"
@@ -2001,6 +2006,59 @@ ${http_block}
 EOF
 }
 
+# 伪装站身份：公司名与品牌色新安装时随机抽取并存入状态，
+# repair/修改/更新沿用已存值，避免多台机器同一伪装指纹。
+CAMO_COMPANIES=(
+    "Northpeak Technologies" "Blueharbor Systems" "Clearpath Networks"
+    "Ironwood Labs" "Silverpine Technologies" "Brightfield Systems"
+    "Copperline Networks" "Everline Technologies" "Falconridge Systems"
+    "Granitepeak Labs" "Harborlight Technologies" "Indigoworks Systems"
+    "Larkspur Technologies" "Meadowbrook Systems" "Northfield Networks"
+    "Oceanview Technologies" "Pinecrest Systems" "Quartzline Labs"
+    "Riverstone Technologies" "Summitfield Systems" "Timberline Networks"
+    "Umbraline Labs" "Valleyforge Technologies" "Westbrook Systems"
+    "Yellowpine Labs" "Zenithline Technologies" "Amberfield Systems"
+    "Beaconhill Networks" "Cedarline Systems" "Driftwood Labs"
+    "Elmridge Technologies" "Frostline Systems" "Goldenhour Networks"
+    "Highmeadow Technologies" "Ivoryline Labs" "Jetline Networks"
+    "Kestrel Technologies" "Longbridge Systems" "Maplecrest Labs"
+    "Novaline Technologies"
+)
+CAMO_THEMES=(blue teal indigo slate steel)
+
+random_index() {
+    # $1: 上界（不含）。/dev/urandom 取 2 字节取模，偏差可忽略。
+    local n
+    n="$(od -An -tu2 -N2 /dev/urandom | tr -d ' \n')"
+    [ -n "${n}" ] || n="${RANDOM}"
+    printf '%s' "$((n % $1))"
+}
+
+random_camo_company() {
+    printf '%s' "${CAMO_COMPANIES[$(random_index "${#CAMO_COMPANIES[@]}")]}"
+}
+
+random_camo_theme() {
+    printf '%s' "${CAMO_THEMES[$(random_index "${#CAMO_THEMES[@]}")]}"
+}
+
+ensure_camo_identity() {
+    # 已存名字/主题沿用不重抽；存量安装无此字段时在此抽取，
+    # 随后的 write_env_file 会把新值持久化。
+    [ -n "${CFG_CAMO_COMPANY:-}" ] || CFG_CAMO_COMPANY="$(random_camo_company)"
+    case " ${CAMO_THEMES[*]} " in
+        *" ${CFG_CAMO_THEME:-} "*) ;;
+        *) CFG_CAMO_THEME="$(random_camo_theme)" ;;
+    esac
+}
+
+html_escape() {
+    local v="$1"
+    v="${v//&/&amp;}"; v="${v//</&lt;}"; v="${v//>/&gt;}"
+    v="${v//\"/&quot;}"; v="${v//\'/&#39;}"
+    printf '%s' "${v}"
+}
+
 write_camo_site() {
     # $1: WEB_ROOT。公司内部门户多页（英文）；登录框纯前端演示，
     # 不收集、不传输任何输入（无表单提交、无网络请求）。
@@ -2012,12 +2070,26 @@ write_camo_site() {
         mail_domain="${CFG_CAMO_DOMAIN#*.}"
     fi
     [ -n "${mail_domain}" ] || mail_domain="example.internal"
+    ensure_camo_identity
+    local company company_short
+    company="$(html_escape "${CFG_CAMO_COMPANY}")"
+    company_short="$(html_escape "${CFG_CAMO_COMPANY%% *}")"
+    # 品牌色五套克制配色：brand / brand-dark / tint / hero 起色 / 页面底色
+    local brand brand_dark tint hero_from bg_from
+    case "${CFG_CAMO_THEME}" in
+        teal)   brand="#0f766e"; brand_dark="#0b5a54"; tint="#e0f2f1"; hero_from="#083f3a"; bg_from="#e0efed" ;;
+        indigo) brand="#4338ca"; brand_dark="#312e81"; tint="#e6e6fa"; hero_from="#23205e"; bg_from="#e6e7f5" ;;
+        slate)  brand="#475569"; brand_dark="#334155"; tint="#e8edf2"; hero_from="#1e293b"; bg_from="#e6eaef" ;;
+        steel)  brand="#0369a1"; brand_dark="#075985"; tint="#e0f2fe"; hero_from="#0c3a54"; bg_from="#e0edf5" ;;
+        *)      brand="#14539e"; brand_dark="#0d3f78"; tint="#e8f0f9"; hero_from="#0b2f5e"; bg_from="#e3ecf6" ;;
+    esac
     mkdir -p "${root}/assets"
-    cat > "${root}/assets/style.css" <<'EOF'
-:root{--ink:#1c2733;--muted:#5b6b7a;--brand:#14539e;--brand-dark:#0d3f78;--line:#d9e2ec;
---radius:10px;--gap:16px;--pad:20px;--fs:14px;--fs-sm:12.5px;--fs-h:16px}
+    printf ':root{--ink:#1c2733;--muted:#5b6b7a;--brand:%s;--brand-dark:%s;--tint:%s;--hero-from:%s;--bg-from:%s;--line:#d9e2ec;--radius:10px;--gap:16px;--pad:20px;--fs:14px;--fs-sm:12.5px;--fs-h:16px}\n' \
+        "${brand}" "${brand_dark}" "${tint}" "${hero_from}" "${bg_from}" \
+        > "${root}/assets/style.css"
+    cat >> "${root}/assets/style.css" <<'EOF'
 *{box-sizing:border-box}
-body{margin:0;font-family:"Segoe UI",system-ui,-apple-system,"Helvetica Neue",Arial,sans-serif;color:var(--ink);font-size:var(--fs);min-height:100vh;background:linear-gradient(160deg,#e3ecf6,#eef2f6 45%,#e8eef5)}
+body{margin:0;font-family:"Segoe UI",system-ui,-apple-system,"Helvetica Neue",Arial,sans-serif;color:var(--ink);font-size:var(--fs);min-height:100vh;background:linear-gradient(160deg,var(--bg-from),#eef2f6 45%,var(--bg-from))}
 header{position:relative;background:rgba(255,255,255,.95);border-bottom:1px solid var(--line)}
 .nav{max-width:1080px;margin:0 auto;padding:10px 20px;display:flex;gap:24px;align-items:center;flex-wrap:wrap}
 .logo{display:flex;align-items:center;gap:10px;font-weight:700;font-size:17px;color:var(--brand)}
@@ -2030,15 +2102,15 @@ header{position:relative;background:rgba(255,255,255,.95);border-bottom:1px soli
 .dot{width:8px;height:8px;border-radius:50%;background:#17a673;flex:none}
 .wrap{position:relative;max-width:1080px;margin:24px auto;padding:0 20px}
 /* unified icon system: 24x24 viewBox, stroke 2, fixed display sizes */
-.ic{width:40px;height:40px;border-radius:var(--radius);display:inline-flex;align-items:center;justify-content:center;color:var(--brand);background:#e8f0f9;flex:none}
+.ic{width:40px;height:40px;border-radius:var(--radius);display:inline-flex;align-items:center;justify-content:center;color:var(--brand);background:var(--tint);flex:none}
 .ic svg{width:20px;height:20px;flex:none;display:block}
 .ic-sm{width:32px;height:32px}
 .ic-sm svg{width:16px;height:16px}
-.hero{overflow:hidden;border-radius:var(--radius);color:#fff;margin-bottom:var(--gap);background:linear-gradient(115deg,#0b2f5e,#14539e)}
+.hero{overflow:hidden;border-radius:var(--radius);color:#fff;margin-bottom:var(--gap);background:linear-gradient(115deg,var(--hero-from),var(--brand))}
 .hero-in{display:grid;grid-template-columns:1.2fr .8fr;gap:var(--gap);align-items:center;padding:24px 28px}
 .hero h1{margin:0 0 8px;font-size:26px;line-height:1.25}
 .hero p{margin:0;color:rgba(255,255,255,.85);line-height:1.6;font-size:var(--fs);max-width:500px}
-.hero .tag{display:inline-block;font-size:11px;letter-spacing:2px;text-transform:uppercase;color:#bcd7ff;border:1px solid rgba(188,215,255,.45);border-radius:999px;padding:3px 10px;margin-bottom:12px}
+.hero .tag{display:inline-block;font-size:11px;letter-spacing:2px;text-transform:uppercase;color:rgba(255,255,255,.85);border:1px solid rgba(255,255,255,.45);border-radius:999px;padding:3px 10px;margin-bottom:12px}
 .hero-art{width:100%;max-width:300px;height:auto;display:block;margin:0 auto}
 @media(max-width:760px){.hero-in{grid-template-columns:1fr;padding:20px}.hero h1{font-size:22px}.hero-art{max-width:220px}}
 .grid{display:grid;grid-template-columns:340px 1fr;gap:var(--gap);align-items:stretch}
@@ -2047,7 +2119,7 @@ header{position:relative;background:rgba(255,255,255,.95);border-bottom:1px soli
 .card h2{margin:0 0 14px;font-size:var(--fs-h);display:flex;align-items:center;gap:10px}
 label{display:block;font-size:13px;color:var(--muted);margin:12px 0 5px}
 input{width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:15px;background:#fbfdff}
-input:focus{outline:2px solid rgba(20,83,158,.35);border-color:var(--brand)}
+input:focus{outline:2px solid color-mix(in srgb,var(--brand) 35%,transparent);border-color:var(--brand)}
 button{width:100%;margin-top:16px;padding:11px;border:0;border-radius:6px;background:var(--brand);color:#fff;font-size:15px;cursor:pointer}
 button:hover{background:var(--brand-dark)}
 .err{display:none;margin-top:12px;padding:9px 12px;background:#fdf0f0;border:1px solid #f0c9c9;border-radius:6px;color:#9c2b2b;font-size:13px}
@@ -2072,7 +2144,7 @@ td,th{border-bottom:1px solid var(--line);padding:9px 6px;text-align:left;vertic
 .sys .ic{margin-bottom:10px}
 .sys b{display:block;font-size:15px;margin-bottom:3px}
 .sys span{font-size:var(--fs-sm);color:var(--muted);line-height:1.5;display:block}
-.badge{display:inline-block;font-size:11px;font-weight:600;letter-spacing:.4px;border-radius:999px;padding:2px 9px;vertical-align:1px;margin-right:7px;background:#e8f0f9;color:var(--brand-dark)}
+.badge{display:inline-block;font-size:11px;font-weight:600;letter-spacing:.4px;border-radius:999px;padding:2px 9px;vertical-align:1px;margin-right:7px;background:var(--tint);color:var(--brand-dark)}
 .news{list-style:none;padding:0;line-height:1.55}
 .news li{padding:10px 0;border-bottom:1px solid var(--line)}
 .news li:last-child{border-bottom:0}
@@ -2114,27 +2186,27 @@ EOF
 <link rel=\"icon\" href=\"/favicon.svg?v=${SCRIPT_VERSION}\" type=\"image/svg+xml\">
 <link rel=\"stylesheet\" href=\"/assets/style.css?v=${SCRIPT_VERSION}\">"
     # SVG 图标库（内联 sprite，各页共用；无外部资源）
-    local sprite='<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
-<symbol id="i-logo" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#14539e"/><path d="M12 45 L32 15 L52 45 L41 45 L32 29 L23 45 Z" fill="#fff"/><circle cx="32" cy="49" r="3.4" fill="#fff"/></symbol>
-<symbol id="i-bell" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></symbol>
-<symbol id="i-grid" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
-<symbol id="i-mail" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-10 6L2 7"/></symbol>
-<symbol id="i-clock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
-<symbol id="i-receipt" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1z"/><path d="M8 7h8M8 11h8M8 15h5"/></symbol>
-<symbol id="i-kanban" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="3" width="5" height="18" rx="1"/><rect x="10" y="3" width="5" height="12" rx="1"/><rect x="17" y="3" width="5" height="15" rx="1" transform="translate(-1 0)"/></symbol>
-<symbol id="i-folder" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
-<symbol id="i-shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5z"/><path d="m9 12 2 2 4-4"/></symbol>
-<symbol id="i-key" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4.5"/><path d="m11.2 11.8 8.3-8.3M17 6l3 3M14 9l2.5 2.5"/></symbol>
-<symbol id="i-user" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5"/></symbol>
-<symbol id="i-users" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.4 2.9-5.5 6.5-5.5s6.5 2.1 6.5 5.5"/><path d="M16 5.2a3.5 3.5 0 0 1 0 5.9M18.5 14.9c1.8.8 3 2.4 3 5.1"/></symbol>
-<symbol id="i-globe" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.7 2.6 4 5.7 4 9s-1.3 6.4-4 9c-2.7-2.6-4-5.7-4-9s1.3-6.4 4-9z"/></symbol>
-<symbol id="i-server" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></symbol>
-<symbol id="i-building" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 21V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16"/><path d="M16 9h3a1 1 0 0 1 1 1v11"/><path d="M2 21h20M8 7h2M8 11h2M8 15h2M12 7h0M12 11h0"/></symbol>
-<symbol id="i-help" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.3A2.6 2.6 0 1 1 12 12.5V14"/><path d="M12 17.5h.01"/></symbol>
-<symbol id="i-wifi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2.5 9a15 15 0 0 1 19 0M5.5 12.5a10.5 10.5 0 0 1 13 0M8.6 16a6 6 0 0 1 6.8 0"/><path d="M12 19.5h.01"/></symbol>
-<symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5 9.5 18 20 6.5"/></symbol>
-</defs></svg>'
-    local nav="<header><div class=\"nav\"><span class=\"logo\"><svg aria-hidden=\"true\"><use href=\"#i-logo\"/></svg><span>Starbridge Technologies<small>Employee Portal</small></span></span>
+    local sprite="<svg width=\"0\" height=\"0\" style=\"position:absolute\" aria-hidden=\"true\"><defs>
+<symbol id=\"i-logo\" viewBox=\"0 0 64 64\"><rect width=\"64\" height=\"64\" rx=\"14\" fill=\"${brand}\"/><path d=\"M12 45 L32 15 L52 45 L41 45 L32 29 L23 45 Z\" fill=\"#fff\"/><circle cx=\"32\" cy=\"49\" r=\"3.4\" fill=\"#fff\"/></symbol>
+<symbol id=\"i-bell\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9\"/><path d=\"M13.7 21a2 2 0 0 1-3.4 0\"/></symbol>
+<symbol id=\"i-grid\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><rect x=\"3\" y=\"3\" width=\"7\" height=\"7\" rx=\"1.5\"/><rect x=\"14\" y=\"3\" width=\"7\" height=\"7\" rx=\"1.5\"/><rect x=\"3\" y=\"14\" width=\"7\" height=\"7\" rx=\"1.5\"/><rect x=\"14\" y=\"14\" width=\"7\" height=\"7\" rx=\"1.5\"/></symbol>
+<symbol id=\"i-mail\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"2\" y=\"4\" width=\"20\" height=\"16\" rx=\"2\"/><path d=\"m22 7-10 6L2 7\"/></symbol>
+<symbol id=\"i-clock\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M12 7v5l3 2\"/></symbol>
+<symbol id=\"i-receipt\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1z\"/><path d=\"M8 7h8M8 11h8M8 15h5\"/></symbol>
+<symbol id=\"i-kanban\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><rect x=\"3\" y=\"3\" width=\"5\" height=\"18\" rx=\"1\"/><rect x=\"10\" y=\"3\" width=\"5\" height=\"12\" rx=\"1\"/><rect x=\"17\" y=\"3\" width=\"5\" height=\"15\" rx=\"1\" transform=\"translate(-1 0)\"/></symbol>
+<symbol id=\"i-folder\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z\"/></symbol>
+<symbol id=\"i-shield\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5z\"/><path d=\"m9 12 2 2 4-4\"/></symbol>
+<symbol id=\"i-key\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"8\" cy=\"15\" r=\"4.5\"/><path d=\"m11.2 11.8 8.3-8.3M17 6l3 3M14 9l2.5 2.5\"/></symbol>
+<symbol id=\"i-user\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><circle cx=\"12\" cy=\"8\" r=\"4\"/><path d=\"M4 21c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5\"/></symbol>
+<symbol id=\"i-users\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><circle cx=\"9\" cy=\"8\" r=\"3.5\"/><path d=\"M2.5 20c0-3.4 2.9-5.5 6.5-5.5s6.5 2.1 6.5 5.5\"/><path d=\"M16 5.2a3.5 3.5 0 0 1 0 5.9M18.5 14.9c1.8.8 3 2.4 3 5.1\"/></symbol>
+<symbol id=\"i-globe\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M3 12h18M12 3c2.7 2.6 4 5.7 4 9s-1.3 6.4-4 9c-2.7-2.6-4-5.7-4-9s1.3-6.4 4-9z\"/></symbol>
+<symbol id=\"i-server\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><rect x=\"3\" y=\"4\" width=\"18\" height=\"7\" rx=\"2\"/><rect x=\"3\" y=\"13\" width=\"18\" height=\"7\" rx=\"2\"/><path d=\"M7 7.5h.01M7 16.5h.01\"/></symbol>
+<symbol id=\"i-building\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><path d=\"M4 21V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16\"/><path d=\"M16 9h3a1 1 0 0 1 1 1v11\"/><path d=\"M2 21h20M8 7h2M8 11h2M8 15h2M12 7h0M12 11h0\"/></symbol>
+<symbol id=\"i-help\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M9.5 9.3A2.6 2.6 0 1 1 12 12.5V14\"/><path d=\"M12 17.5h.01\"/></symbol>
+<symbol id=\"i-wifi\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><path d=\"M2.5 9a15 15 0 0 1 19 0M5.5 12.5a10.5 10.5 0 0 1 13 0M8.6 16a6 6 0 0 1 6.8 0\"/><path d=\"M12 19.5h.01\"/></symbol>
+<symbol id=\"i-check\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 12.5 9.5 18 20 6.5\"/></symbol>
+</defs></svg>"
+    local nav="<header><div class=\"nav\"><span class=\"logo\"><svg aria-hidden=\"true\"><use href=\"#i-logo\"/></svg><span>${company}<small>Employee Portal</small></span></span>
 <a href=\"/\">Home</a><a href=\"/notice.html\">Announcements</a><a href=\"/systems.html\">Systems</a><a href=\"/help.html\">Help Center</a><span class=\"spacer\"></span><span class=\"pill\"><span class=\"dot\"></span>All systems normal</span></div></header>"
     local foot="<div class=\"statusbar\"><div class=\"statusbar-in\">
 <span class=\"item\"><span class=\"dot\"></span><b>Service status</b></span>
@@ -2143,16 +2215,16 @@ EOF
 <span class=\"item\">VPN Gateway: Operational</span>
 <span class=\"item\">Campus Wi-Fi: Operational</span>
 </div></div>
-<footer>Starbridge Technologies &middot; Information Technology Department &middot; Internal system &mdash; authorized access only<br>
+<footer>${company} &middot; Information Technology Department &middot; Internal system &mdash; authorized access only<br>
 Service desk: weekdays 9:00&ndash;18:00 &middot; ext. 8001 &middot; <a href=\"mailto:it-helpdesk@${mail_domain}\">it-helpdesk@${mail_domain}</a><br>
-&copy; <span id=\"year\"></span> Starbridge Technologies. All rights reserved.</footer>
+&copy; <span id=\"year\"></span> ${company}. All rights reserved.</footer>
 <script src=\"/assets/app.js?v=${SCRIPT_VERSION}\"></script>"
     cat > "${root}/index.html" <<EOF
 <!DOCTYPE html>
 <html lang="en">
 <head>
 ${head}
-<title>Employee Sign In - Starbridge Technologies Portal</title>
+<title>Employee Sign In - ${company} Portal</title>
 </head>
 <body>
 ${sprite}
@@ -2160,7 +2232,7 @@ ${nav}
 <div class="wrap">
 <section class="hero"><div class="hero-in">
 <div>
-<span class="tag">Starbridge Internal</span>
+<span class="tag">${company_short} Internal</span>
 <h1>One portal for every<br>company system</h1>
 <p>Approvals, email, attendance, expenses and documents &mdash; sign in once with your company account and reach everything from here, on campus or on the road.</p>
 </div>
@@ -2225,7 +2297,7 @@ EOF
 <html lang="en">
 <head>
 ${head}
-<title>Announcements - Starbridge Technologies Portal</title>
+<title>Announcements - ${company} Portal</title>
 </head>
 <body>
 ${sprite}
@@ -2251,7 +2323,7 @@ EOF
 <html lang="en">
 <head>
 ${head}
-<title>Systems - Starbridge Technologies Portal</title>
+<title>Systems - ${company} Portal</title>
 </head>
 <body>
 ${sprite}
@@ -2277,7 +2349,7 @@ EOF
 <html lang="en">
 <head>
 ${head}
-<title>Help Center - Starbridge Technologies Portal</title>
+<title>Help Center - ${company} Portal</title>
 </head>
 <body>
 ${sprite}
@@ -2301,20 +2373,20 @@ EOF
 <html lang="en">
 <head>
 ${head}
-<title>Page Not Found - Starbridge Technologies Portal</title>
+<title>Page Not Found - ${company} Portal</title>
 </head>
 <body>
 ${sprite}
 ${nav}
 <div class="wrap"><section class="card"><div class="notfound">
 <svg viewBox="0 0 340 190" role="img" aria-label="Lost satellite illustration">
-<defs><linearGradient id="ng1" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#14539e"/><stop offset="1" stop-color="#6d4fc2"/></linearGradient></defs>
-<circle cx="170" cy="150" r="58" fill="none" stroke="#c9d9ec" stroke-width="2"/>
-<ellipse cx="170" cy="150" rx="58" ry="20" fill="none" stroke="#dbe7f5" stroke-width="2"/>
-<path d="M40 60 Q170 -30 300 60" fill="none" stroke="#14539e" stroke-width="2.4" stroke-dasharray="6 7" stroke-linecap="round"/>
-<g transform="rotate(-18 170 52)"><rect x="152" y="38" width="36" height="28" rx="6" fill="#14539e"/><rect x="106" y="44" width="38" height="16" rx="3" fill="#bcd7ff"/><rect x="196" y="44" width="38" height="16" rx="3" fill="#dbe7f5"/><path d="M114 44v16M124 44v16M134 44v16M204 44v16M214 44v16M224 44v16" stroke="rgba(255,255,255,.7)" stroke-width="1.6"/><circle cx="170" cy="52" r="5" fill="#fff"/></g>
-<g fill="#14539e"><circle cx="52" cy="120" r="3"/><circle cx="292" cy="112" r="3.4"/><circle cx="262" cy="34" r="2.6"/><circle cx="76" cy="30" r="2.6"/></g>
-<g fill="#6d4fc2"><path d="M96 92l2.4 5.6L104 100l-5.6 2.4L96 108l-2.4-5.6L88 100l5.6-2.4z"/><path d="M248 140l2 4.6 4.6 2-4.6 2-2 4.6-2-4.6-4.6-2 4.6-2z"/></g>
+<defs><linearGradient id="ng1" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="${brand}"/><stop offset="1" stop-color="${brand_dark}"/></linearGradient></defs>
+<circle cx="170" cy="150" r="58" fill="none" stroke="${tint}" stroke-width="2"/>
+<ellipse cx="170" cy="150" rx="58" ry="20" fill="none" stroke="${tint}" stroke-width="2"/>
+<path d="M40 60 Q170 -30 300 60" fill="none" stroke="${brand}" stroke-width="2.4" stroke-dasharray="6 7" stroke-linecap="round"/>
+<g transform="rotate(-18 170 52)"><rect x="152" y="38" width="36" height="28" rx="6" fill="${brand}"/><rect x="106" y="44" width="38" height="16" rx="3" fill="${tint}"/><rect x="196" y="44" width="38" height="16" rx="3" fill="${tint}"/><path d="M114 44v16M124 44v16M134 44v16M204 44v16M214 44v16M224 44v16" stroke="rgba(255,255,255,.7)" stroke-width="1.6"/><circle cx="170" cy="52" r="5" fill="#fff"/></g>
+<g fill="${brand}"><circle cx="52" cy="120" r="3"/><circle cx="292" cy="112" r="3.4"/><circle cx="262" cy="34" r="2.6"/><circle cx="76" cy="30" r="2.6"/></g>
+<g fill="${brand_dark}"><path d="M96 92l2.4 5.6L104 100l-5.6 2.4L96 108l-2.4-5.6L88 100l5.6-2.4z"/><path d="M248 140l2 4.6 4.6 2-4.6 2-2 4.6-2-4.6-4.6-2 4.6-2z"/></g>
 </svg>
 <div class="code">404</div>
 <h2 style="justify-content:center">Page Not Found</h2>
@@ -2328,8 +2400,8 @@ EOF
 User-agent: *
 Disallow: /
 EOF
-    cat > "${root}/favicon.svg" <<'EOF'
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#14539e"/><path d="M12 45 L32 15 L52 45 L41 45 L32 29 L23 45 Z" fill="#fff"/><circle cx="32" cy="49" r="3.4" fill="#fff"/></svg>
+    cat > "${root}/favicon.svg" <<EOF
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="${brand}"/><path d="M12 45 L32 15 L52 45 L41 45 L32 29 L23 45 Z" fill="#fff"/><circle cx="32" cy="49" r="3.4" fill="#fff"/></svg>
 EOF
     chmod -R a+rX "${root}"
 }
