@@ -1,0 +1,222 @@
+# singbox-lite
+
+轻量二进制部署脚本：sing-box + nginx，配合 Cloudflare API 做 DNS、DDNS、
+Origin Rule 与 ACME DNS-01 证书签发。一台入口机可同时跑多个协议，
+节点按「协议 × 出站」组合生成，用哪个节点就是哪个出站（直连或经中转 VPS）。
+
+- 目标仓库：<https://github.com/ahua80-arch/singbox>（代码审阅后推送；
+  推送前脚本自更新与下面的安装命令暂不可用）
+- 支持系统：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
+- 不使用 Docker，不带面板；装好后用快捷命令 `singbox` 管理
+- 模型是要么安装、要么卸载：没有备份/恢复、订阅链接、流量统计、
+  多用户管理、二维码与系统调优（BBR 等不在本脚本功能内）
+
+## 安装
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh)
+```
+
+交互流程（未安装时）：
+
+1. 预检：系统 / 架构 / root / 磁盘 / 时钟同步。
+2. 先输入 Cloudflare API Token（隐藏输入），验证后列出可用域名供选择。
+   只装 Reality 或只装 SS2022 时可回车跳过 Token。
+3. 询问伪装站与节点是否用同一主域名（默认同一；分开则各自选域名、
+   分开签证书，互不出现在对方证书 SAN 里）。
+4. 多选要装的协议：**默认全不选**，至少选一个协议（只选伪装站不算）。
+5. 节点 / 伪装 / CDN 名称只输前缀（如 `node`），脚本自动拼接所选域名；
+   Reality 域名由用户完整输入。
+6. 可选添加多个中转出站，每建一条立即询问绑定哪些已建节点（多选），
+   只生成绑定的组合，不做全展开。
+7. 权限与 DNS 冲突复查 → 确认汇总 → 确认后才下载二进制执行安装，
+   失败自动回滚，不留残缺状态。
+
+已安装后运行 `singbox`（或再次运行脚本）先显示状态摘要，菜单为：
+
+```text
+1) 查看现有节点
+2) 更新
+3) 修改
+4) 卸载
+0) 退出
+```
+
+残缺安装（状态文件 / 二进制 / systemd unit 对不上）会进入
+「修复 / 卸载清理」菜单。同一时间只允许一个实例运行（运行锁）。
+
+非交互安装（参数齐全时不进菜单；缺参数会报具体缺什么）：
+
+```bash
+export CF_TOKEN='你的 Cloudflare API Token'
+bash install.sh install --yes \
+  --with reality,anytls,hy2,cdn,camo \
+  --zone example.com \
+  --node-prefix node --camo-prefix www --cdn-prefix cdn \
+  --reality-domain www.microsoft.com \
+  --port 443 \
+  --outbound 'relay-hk=/root/relay-hk.json:anytls,hy2'
+```
+
+`--outbound` 可重复，格式 `名称=outbound JSON 文件:绑定协议列表`
+（绑定也可写 `all`）。其它常用参数：`--camo-zone`（伪装分主域名）、
+`--cdn-origin-port`、`--cdn-preferred-domain`、`--node-name-prefix`、
+`--public-ipv4/--public-ipv6`、`--firewall-auto`、`--ss-port`、
+`--ss-allow-ip`。完整列表见 `bash install.sh --help`。
+
+## 协议与端口
+
+| 协议 | 说明 | 对外端口 |
+|---|---|---|
+| Reality | VLESS + Reality，域名用户自备，脚本不做扫描 | 节点端口 TCP（默认 443） |
+| AnyTLS | 节点域名 + 正规证书 | 节点端口 TCP（默认 443） |
+| Hysteria2 | UDP，Salamander 混淆默认开，与 AnyTLS 共用节点域名和证书 | 节点端口 UDP（默认 443） |
+| CDN | VLESS + WebSocket + TLS，经 Cloudflare 橙云回源 | 客户端 443，回源端口任意 |
+| SS2022 | 只用在中转站上，入口机以出站方式连接 | 随机 20000–59999，可自定义 |
+| 伪装站 | 公司内部门户多页网站 | 节点端口 TCP（SNI 分流） |
+
+节点端口默认 443、可自定义；无论默认还是自定义都会查占用，
+被占用时显示占用进程并拒绝，不强占。已有的系统 nginx 若占用所需端口
+同样拒绝；不占端口则不碰它的配置。脚本自装 nginx 时会停用系统
+`nginx.service`，卸载不删 apt 包。
+
+TCP 节点端口由 nginx 做 SNI 分流（`ssl_preread`，不终结
+Reality/AnyTLS 的 TLS），内部后端只绑 `127.0.0.1`：
+
+| SNI | 去向 |
+|---|---|
+| Reality 域名 | sing-box VLESS + Reality |
+| 节点域名 | sing-box AnyTLS |
+| CDN 域名 | nginx HTTPS，秘密 WS 路径反代 sing-box，其余路径伪装站 |
+| 伪装域名 / 未知 SNI / 无 SNI | 伪装站；未启用伪装时普通 404 |
+
+Reality 域名扫描不是本脚本功能：域名全部由用户输入，能不能用由用户
+自己导入节点实测。脚本只做内部一致性校验（不能与节点 / 伪装 / CDN
+域名重复，不能解析到本机 IP）。
+
+CDN 回源端口可以任意（只要未被占用，默认随机高位端口），脚本通过
+Cloudflare Origin Rule 把回源端口改写到该端口，并尝试加 Cache Bypass
+规则；只增删自己的规则，不动 Zone 里已有的其它规则。客户端看到的
+CDN 节点统一为优选域名 `cf.877774.xyz:443`，SNI / Host 仍是用户
+输入的 CDN 域名；优选域名失效时可在修改菜单里换。
+
+## 出站与节点池
+
+- 出站池：`direct`（直连，始终存在、不可删，默认绑全部已启用协议）
+  加任意多个具名中转出站（如 `relay-hk`），每个是一份 sing-box
+  outbound JSON。
+- 不做协议 × 出站全展开：每建一条出站就问绑定哪些已建节点，
+  只生成绑定组合，如 `AnyTLS-direct`、`AnyTLS-relay-hk`。
+  绑定关系之后可在修改菜单调整；解绑后凭据保留，重新绑定可恢复。
+- 服务端按入站用户凭据（`auth_user`）路由到同名出站，没有全局切换；
+  未匹配用户直接拒绝，内网 / 保留地址段一律拦截。
+- 节点服务器地址用本机公网 IPv4 / IPv6（有哪个出哪个，名称带
+  `-v4` / `-v6` 后缀，可加节点名前缀），SNI / Host 仍为域名，
+  导入 v2rayN 等客户端做链式代理时不会产生 DNS 解析问题。
+  CDN 节点例外，用优选域名。公网 IP 变化后节点链接需重新导入，
+  状态摘要与 DDNS 状态会提示。
+
+节点输出包含分享链接（v2rayN / Shadowrocket / Anywhere）与
+Clash Verge YAML，同时保存到 `/etc/singbox-lite/nodes.txt`（0600）。
+忘记节点时运行 `singbox` 选第 1 项即可查看。
+
+## 中转站部署
+
+同一脚本，在中转 VPS 上只选 SS2022（无需域名与 Cloudflare API）：
+
+```bash
+bash install.sh install-relay --yes
+# 或交互运行脚本，只勾选 ss2022
+```
+
+端口默认自动选未占用的高位端口（20000–59999，TCP+UDP 都查），
+可加 `--ss-allow-ip 入口机IP` 只允许入口机连接。装好后
+`singbox show` 输出 outbound JSON（地址用本机 IPv4/IPv6），
+在入口机上导入：
+
+```bash
+singbox add-outbound relay-hk /root/relay-hk.json anytls,hy2
+```
+
+## Cloudflare API Token 权限
+
+在 Cloudflare 控制台创建 API Token，至少需要：
+
+- Zone / Zone / Read（列域名）
+- Zone / DNS / Edit（节点、伪装、CDN 记录与 DDNS、证书 DNS-01）
+
+装 CDN 时还需要 Zone / Origin Rules / Edit；Zone Settings / Edit
+（设置 Full (Strict)）与 Cache Rules / Edit 为可选，缺了不阻断安装，
+脚本会提示手动设置。权限判断用分层探针（验证 Token → 列域名 →
+读 DNS → 写测试 TXT 再删掉验证 DNS 写权限）；权限不足会指出具体缺
+哪个权限，并询问继续与否（选否直接退出不留文件，选是可改好权限
+重查或换 Token，重试有上限）。
+
+注意 Zone 级 SSL 模式是全 Zone 生效的设置，会影响该域名下其它
+子域名；脚本改之前会记录原值，卸载时询问是否恢复。已有 DNS 记录
+冲突会在安装前检查：CNAME 冲突或同名多条 A/AAAA 报错，已有单条
+A/AAAA 会被更新。
+
+## 修改、更新与卸载
+
+修改菜单（也可命令行）：增删协议、增删改出站与绑定、改节点端口、
+改 CDN 回源端口 / 优选域名、改 Reality 域名、改节点 / 伪装 / CDN
+前缀或主域名、换 Cloudflare Token（验证通过才替换）、重置凭据
+（含 CDN 秘密路径）、改节点名前缀。规则：
+
+- 删除协议保留凭据 / 绑定 / DNS / 证书，重新添加恢复原节点信息；
+  最后一个协议不能在修改里删，只能卸载。
+- 每次修改都走备份 → 变更 → 校验 → 重启，失败或中断自动回滚
+  （Cloudflare 侧已发生的 DNS / 规则变更不在回滚范围）。
+- 换域名会建新 DNS 记录并按需重签证书，旧记录保留并提示手动清理。
+
+更新菜单：更新 sing-box（官方 GitHub Release，校验发布方 digest，
+先用新二进制校验现有配置，通过才替换重启，失败保留旧版）；
+更新脚本自身（从目标仓库 raw 地址下载，语法与版本检查，可选
+SHA256 校验，保留状态与配置，失败保留旧脚本）。nginx 与 acme.sh
+不随 sing-box 自动更新。
+
+卸载：确认后列明删除内容，可选删除 DNS 记录、脚本的 Origin/Cache
+规则、恢复 Zone SSL 原值、删除脚本加的防火墙规则；停服务并删除
+二进制、配置、证书、凭据、定时器、快捷命令、伪装站文件与日志，
+回到未安装状态。不删系统 nginx 包，不动无关服务。
+
+## 防火墙与安全说明
+
+- 检测到 ufw / firewalld 运行时会询问是否自动放行所需端口
+  （TCP 与 UDP 分开列），脚本加的规则会被记录，卸载时可删。
+  云厂商安全组仍需手动放行：节点端口 TCP（Reality/AnyTLS/伪装）、
+  同号 UDP（Hy2）、CDN 回源端口 TCP、SS2022 端口 TCP+UDP。
+- Token 与凭据只存本机 0600 文件，不回显到菜单与日志；
+  节点链接本身含客户端凭据，注意保管。acme.sh 的账号配置里也会
+  保存 Cloudflare Token（DNS-01 需要），同样按 0600 处理。
+- sing-box 以专用低权限用户 `singboxlite` 运行；日志有大小限制
+  （logrotate 与 journald 上限）。nginx stream 不向 sing-box 发
+  PROXY protocol（sing-box 不支持接收），服务端日志里来源 IP
+  可能显示为 127.0.0.1。
+- 灰云记录会暴露源站 IP，这是直连节点的固有特性；伪装站与节点
+  分主域名只能做到域名 / 证书层面不关联，藏不住源站 IP。
+- 伪装站是公司内部门户页（含登录框、通知、常用系统、帮助页），
+  登录框不收集、不传输凭据（前端拦截提交，只显示通用错误提示）。
+- 证书由 acme.sh 经 DNS-01 签发并自动续期，续期后重载 nginx 并
+  重启 sing-box；续期与 DDNS 状态在状态摘要里可见。注意 Let's
+  Encrypt 对同一组域名的签发限流（exact-set 限制），不要短期内
+  反复重装或频繁换域名。
+
+## 本地测试
+
+```bash
+bash test/run-tests.sh          # 单元 / mock Cloudflare 测试
+bash test/integration-local.sh  # 本地 nginx + sing-box 集成（需 sing-box 二进制）
+```
+
+集成测试默认用 `/tmp/singbox-lite-work/sing-box`，可用
+`SING_BOX_BIN` 指定；找不到二进制时明确跳过。测试凭据只放 /tmp，
+不调用真实 Cloudflare 账号。
+
+仍需真实环境验证：Debian/Ubuntu systemd 实装与卸载、已有系统 nginx
+共存、真实 Cloudflare API（橙云回源任意端口、Origin/Cache 规则、
+Full (Strict) 恢复）、真实证书签发与续期、Reality 外部域名、
+Hy2 UDP、CDN 经优选域名、双机 SS2022 中转、脚本自更新（待代码
+推送到目标仓库后）、v2rayN / Clash Verge / Shadowrocket / Anywhere
+真机导入、IPv6 实机行为。

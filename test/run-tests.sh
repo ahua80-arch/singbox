@@ -1,0 +1,629 @@
+#!/usr/bin/env bash
+# singbox-lite 本地单元/模拟测试：不连真实 Cloudflare、不碰远程机器。
+# 用法: bash test/run-tests.sh
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/singbox-lite-test.XXXXXX")"
+PASS=0 FAIL=0
+cleanup() {
+    [ -n "${MOCK_PID:-}" ] && kill "${MOCK_PID}" 2>/dev/null
+    [ -n "${LISTEN_PID:-}" ] && kill "${LISTEN_PID}" 2>/dev/null
+    rm -rf "${TMP}"
+}
+trap cleanup EXIT
+
+ok()   { PASS=$((PASS + 1)); printf 'ok   %s\n' "$1"; }
+bad()  { FAIL=$((FAIL + 1)); printf 'FAIL %s\n' "$1"; }
+check() {
+    local desc="$1"; shift
+    if "$@" >/dev/null 2>&1; then ok "${desc}"; else bad "${desc}"; fi
+}
+
+# ---- mock Cloudflare API ----
+MOCK_PORT=18099
+printf '{"records": [], "next_id": 1, "rulesets": {}, "ssl": {}}' \
+    > "${TMP}/cf-state.json"
+: > "${TMP}/cf-requests.log"
+python3 "${SCRIPT_DIR}/test/mock_cf.py" "${MOCK_PORT}" \
+    "${TMP}/cf-state.json" "${TMP}/cf-requests.log" &
+MOCK_PID=$!
+for _ in $(seq 1 50); do
+    curl -fsS -H 'Authorization: Bearer test-token-dummy' \
+        "http://127.0.0.1:${MOCK_PORT}/zones" >/dev/null 2>&1 && break
+    sleep 0.1
+done
+
+export SINGBOX_LITE_PREFIX="${TMP}/prefix"
+export SINGBOX_CF_API_BASE="http://127.0.0.1:${MOCK_PORT}"
+mkdir -p "${SINGBOX_LITE_PREFIX}/etc/singbox-lite" \
+         "${SINGBOX_LITE_PREFIX}/etc/systemd/system" \
+         "${SINGBOX_LITE_PREFIX}/run"
+# shellcheck disable=SC1091,SC2034
+source "${SCRIPT_DIR}/install.sh"
+set +e  # install.sh 的 set -e 不应中断测试计数
+
+# ---- 基础校验 ----
+check "validate_port 合法" validate_port 443
+if validate_port 0; then bad "validate_port 拒绝 0"; else ok "validate_port 拒绝 0"; fi
+if validate_port 70000; then bad "validate_port 拒绝 70000"; else ok "validate_port 拒绝 70000"; fi
+check "validate_prefix 普通前缀" validate_prefix "node"
+check "validate_prefix 带点前缀" validate_prefix "a.b"
+check "validate_prefix @ 主域名" validate_prefix "@"
+if validate_prefix "bad prefix"; then bad "validate_prefix 拒绝空格"; else ok "validate_prefix 拒绝空格"; fi
+if validate_prefix "-bad"; then bad "validate_prefix 拒绝连字符开头"; else ok "validate_prefix 拒绝连字符开头"; fi
+check "validate_ipv4" validate_ipv4 "203.0.113.10"
+if validate_ipv4 "999.1.1.1"; then bad "validate_ipv4 拒绝越界"; else ok "validate_ipv4 拒绝越界"; fi
+check "validate_ipv6" validate_ipv6 "2001:db8::1"
+if validate_ipv6 "not-an-ip"; then bad "validate_ipv6 拒绝非法"; else ok "validate_ipv6 拒绝非法"; fi
+[ "$(detect_arch x86_64)" = "amd64" ] && ok "detect_arch amd64" || bad "detect_arch amd64"
+[ "$(detect_arch aarch64)" = "arm64" ] && ok "detect_arch arm64" || bad "detect_arch arm64"
+if (detect_arch riscv64) >/dev/null 2>&1; then bad "detect_arch 拒绝 riscv64"; else ok "detect_arch 拒绝 riscv64"; fi
+[ "$(join_domain node example.com)" = "node.example.com" ] \
+    && ok "join_domain 前缀拼接" || bad "join_domain 前缀拼接"
+[ "$(join_domain @ example.com)" = "example.com" ] \
+    && ok "join_domain @ 主域名" || bad "join_domain @ 主域名"
+[ "$(url_encode 'p@ss/w:rd?x=1&y')" = "p%40ss%2Fw%3Ard%3Fx%3D1%26y" ] \
+    && ok "url_encode 特殊字符" || bad "url_encode 特殊字符"
+
+# ---- 功能选择：默认全不选、至少一个协议 ----
+[ "$(normalize_features 'hy2,reality')" = "reality,hy2" ] \
+    && ok "normalize_features 顺序规范化" || bad "normalize_features 顺序规范化"
+if (normalize_features 'reality,bogus') >/dev/null 2>&1; then
+    bad "normalize_features 拒绝未知功能"
+else
+    ok "normalize_features 拒绝未知功能"
+fi
+if (validate_feature_selection 'camo') >/dev/null 2>&1; then
+    bad "只选 camo 应拒绝"
+else
+    ok "只选 camo 拒绝（至少一个协议）"
+fi
+check "选协议+camo 通过" validate_feature_selection "anytls,camo"
+
+# ---- load_input：前缀、任意 CDN 回源端口、缺参数报错 ----
+cat > "${TMP}/.env" <<'EOF'
+CLOUDFLARE_TOKEN=test-token-dummy
+ZONE_NAME=Example.COM
+NODE_PREFIX=node
+CAMO_PREFIX=www
+CDN_PREFIX=cdn
+FEATURES=reality,anytls,hy2,cdn,camo
+REALITY_DOMAIN=www.debian.org
+CDN_ORIGIN_PORT=23456
+PUBLIC_IPV4=203.0.113.10
+PUBLIC_IPV6=2001:db8::10
+NODE_NAME_PREFIX=hk1
+EOF
+SINGBOX_ENV_FILE="${TMP}/.env" load_input
+[ "${CFG_NODE_DOMAIN}" = "node.example.com" ] \
+    && ok "load_input 前缀拼节点域名" || bad "load_input 前缀拼节点域名"
+[ "${CFG_CDN_ORIGIN_PORT}" = "23456" ] \
+    && ok "load_input CDN 任意回源端口" || bad "load_input CDN 任意回源端口"
+[ "${CFG_CDN_PREFERRED_DOMAIN}" = "cf.877774.xyz" ] \
+    && ok "CDN 优选域名默认 cf.877774.xyz" || bad "CDN 优选域名默认"
+[ "${CFG_HY2_OBFS}" = "1" ] && ok "Hy2 混淆默认开" || bad "Hy2 混淆默认开"
+# 分主域名
+cat > "${TMP}/sep.env" <<'EOF'
+CLOUDFLARE_TOKEN=test-token-dummy
+ZONE_NAME=example.com
+CAMO_ZONE_NAME=example.org
+NODE_PREFIX=node
+CAMO_PREFIX=www
+FEATURES=anytls,camo
+EOF
+( SINGBOX_ENV_FILE="${TMP}/sep.env" load_input \
+    && [ "${CFG_CAMO_DOMAIN}" = "www.example.org" ] \
+    && [ "${CFG_SEPARATE_CAMO_ZONE}" = "1" ] ) \
+    && ok "load_input 伪装分主域名" || bad "load_input 伪装分主域名"
+# 缺 FEATURES 报错（默认全不选）
+printf 'CLOUDFLARE_TOKEN=test-token-dummy\n' > "${TMP}/nofeat.env"
+if (SINGBOX_ENV_FILE="${TMP}/nofeat.env" load_input) >/dev/null 2>&1; then
+    bad "缺 FEATURES 应报错"
+else
+    ok "缺 FEATURES 报错（默认全不选）"
+fi
+# 只选 camo 报错
+printf 'FEATURES=camo\n' > "${TMP}/camoonly.env"
+if (SINGBOX_ENV_FILE="${TMP}/camoonly.env" load_input) >/dev/null 2>&1; then
+    bad "FEATURES=camo 应报错"
+else
+    ok "FEATURES=camo 报错"
+fi
+# reality 缺域名报错；ss2022 单装无需 CF
+printf 'FEATURES=reality\n' > "${TMP}/reality-nodomain.env"
+if (SINGBOX_ENV_FILE="${TMP}/reality-nodomain.env" load_input) >/dev/null 2>&1; then
+    bad "reality 缺 REALITY_DOMAIN 应报错"
+else
+    ok "reality 缺域名报错"
+fi
+printf 'FEATURES=ss2022\n' > "${TMP}/relay.env"
+( SINGBOX_ENV_FILE="${TMP}/relay.env" load_input \
+    && [ "${CFG_FEATURES}" = "ss2022" ] ) \
+    && ok "ss2022 单装无需 CF/域名" || bad "ss2022 单装无需 CF/域名"
+# Reality 与自有域名冲突（大小写/尾点）
+cat > "${TMP}/clash.env" <<'EOF'
+CLOUDFLARE_TOKEN=test-token-dummy
+ZONE_NAME=example.com
+NODE_PREFIX=node
+FEATURES=reality,anytls
+REALITY_DOMAIN=NODE.example.com.
+EOF
+if (SINGBOX_ENV_FILE="${TMP}/clash.env" load_input) >/dev/null 2>&1; then
+    bad "Reality 与节点域名冲突应拒绝"
+else
+    ok "Reality 与节点域名冲突拒绝"
+fi
+
+# ---- 状态文件往返 ----
+SINGBOX_ENV_FILE="${TMP}/.env" load_input
+CFG_REALITY_PRIVATE_KEY="test-private-key"
+CFG_REALITY_PUBLIC_KEY="test-public-key"
+CFG_REALITY_SHORT_ID="0123456789abcdef"
+CFG_VERSION="1.14.9"
+write_env_file
+[ "$(stat -c '%a' "${ENV_PATH}")" = "600" ] \
+    && ok "状态文件权限 600" || bad "状态文件权限 600"
+mkdir -p "$(dirname "${BIN_PATH}")" "${UNIT_DIR}"
+printf '#!/bin/sh\nexit 0\n' > "${BIN_PATH}"; chmod +x "${BIN_PATH}"
+: > "${UNIT_DIR}/singbox-lite.service"
+[ "$(install_state)" = "installed" ] \
+    && ok "三态判断 installed" || bad "三态判断 installed"
+read_env_file
+[ "${CFG_NODE_DOMAIN}" = "node.example.com" ] \
+    && [ "${CFG_CDN_ORIGIN_PORT}" = "23456" ] \
+    && [ "${CFG_PUBLIC_IPV6}" = "2001:db8::10" ] \
+    && ok "状态文件往返" || bad "状态文件往返"
+
+# ---- 出站按需绑定 + 配置生成 ----
+CFG_FEATURES="reality,anytls,hy2,cdn,camo"
+CFG_HY2_OBFS=1
+CFG_HY2_OBFS_PASSWORD="test-obfs-password"
+CFG_SS_SERVER_PSK="dGVzdHNlcnZlcnBzaw=="
+gen_credentials direct all
+mkdir -p "${OUTBOUNDS_DIR}"
+cat > "${OUTBOUNDS_DIR}/relay-hk.json" <<'EOF'
+{"type":"shadowsocks","tag":"relay-hk","server":"203.0.113.50","server_port":8388,
+ "method":"2022-blake3-aes-128-gcm","password":"dGVzdA=="}
+EOF
+gen_credentials relay-hk "anytls,hy2"
+[ "$(outbound_bindings direct)" = "reality,anytls,hy2,cdn" ] \
+    && ok "direct 默认绑全部已启用协议" || bad "direct 默认绑定: $(outbound_bindings direct)"
+[ "$(outbound_bindings relay-hk)" = "anytls,hy2" ] \
+    && ok "中转出站按需绑定" || bad "中转出站按需绑定"
+if outbound_bound_to relay-hk reality; then
+    bad "relay-hk 不应绑定 reality"
+else
+    ok "relay-hk 未绑定 reality"
+fi
+write_singbox_config "${TMP}/config.json"
+python3 - "${TMP}/config.json" <<'PY' && ok "sing-box 配置只含绑定组合" || bad "sing-box 配置只含绑定组合"
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+inb = {i["tag"]: i for i in cfg["inbounds"]}
+assert [u["name"] for u in inb["vless-reality-in"]["users"]] == ["direct"]
+assert [u["name"] for u in inb["anytls-in"]["users"]] == ["direct", "relay-hk"]
+assert [u["name"] for u in inb["hysteria2-in"]["users"]] == ["direct", "relay-hk"]
+assert [u["name"] for u in inb["vless-cdn-in"]["users"]] == ["direct"]
+assert inb["hysteria2-in"]["obfs"]["type"] == "salamander"
+rules = cfg["route"]["rules"]
+assert "10.0.0.0/8" in rules[0]["ip_cidr"] and rules[0]["action"] == "reject"
+assert {"auth_user": ["relay-hk"], "outbound": "relay-hk"} in rules
+assert rules[-1] == {"action": "reject"}
+PY
+# SS2022 允许 IP 规则
+CFG_FEATURES="ss2022"
+CFG_SS_PORT=23456
+CFG_SS_ALLOW_IP="203.0.113.1"
+gen_credentials direct all
+write_singbox_config "${TMP}/config-ss.json"
+python3 - "${TMP}/config-ss.json" <<'PY' && ok "SS2022 允许 IP + 内网拦截" || bad "SS2022 允许 IP + 内网拦截"
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+rules = cfg["route"]["rules"]
+assert any(r.get("source_ip_cidr") == ["203.0.113.1/32"] and r.get("invert")
+           for r in rules), rules
+PY
+CFG_SS_ALLOW_IP=""
+CFG_FEATURES="reality,anytls,hy2,cdn,camo"
+
+# ---- 节点输出：IP 地址、绑定组合、CDN 优选域名 ----
+INFO="$(print_client_info)"
+printf '%s' "${INFO}" | grep -q '@203.0.113.10:443.*#hk1-Reality-direct-v4' \
+    && ok "Reality 节点用 IPv4 地址" || bad "Reality 节点用 IPv4 地址"
+printf '%s' "${INFO}" | grep -q '@\[2001:db8::10\]:443.*#hk1-AnyTLS-direct-v6' \
+    && ok "AnyTLS 节点用 IPv6 地址" || bad "AnyTLS 节点用 IPv6 地址"
+printf '%s' "${INFO}" | grep -q '#hk1-AnyTLS-relay-hk-v4' \
+    && ok "绑定组合节点存在" || bad "绑定组合节点存在"
+if printf '%s' "${INFO}" | grep -q 'Reality-relay-hk'; then
+    bad "未绑定组合不应出现 Reality-relay-hk"
+else
+    ok "未绑定组合不出现"
+fi
+printf '%s' "${INFO}" | grep -q '@cf.877774.xyz:443.*sni=cdn.example.com.*#hk1-CDN-direct' \
+    && ok "CDN 节点优选域名:443" || bad "CDN 节点优选域名:443"
+if printf '%s' "${INFO}" | grep -q 'CDN-relay-hk'; then
+    bad "未绑定 CDN 不应出现 CDN-relay-hk"
+else
+    ok "未绑定 CDN 不出现"
+fi
+printf '%s' "${INFO}" | grep -q 'server: 203.0.113.10' \
+    && printf '%s' "${INFO}" | grep -q 'server: cf.877774.xyz' \
+    && ok "Clash YAML 地址 IP/CDN 优选域名" || bad "Clash YAML 地址"
+save_client_info
+[ "$(stat -c '%a' "${NODES_PATH}")" = "600" ] \
+    && ok "节点结果文件 600" || bad "节点结果文件 600"
+
+# ---- nginx 配置 + 伪装站 ----
+if ! nginx_stream_module_line >/dev/null 2>&1; then
+    nginx_stream_module_line() { printf '# stream module (test stub)'; }
+fi
+CFG_CDN_PATH="/test-secret-path"
+write_nginx_config "${TMP}/nginx.conf"
+grep -q 'www.debian.org.*127.0.0.1:10444' "${TMP}/nginx.conf" \
+    && ok "nginx map Reality 路由" || bad "nginx map Reality 路由"
+grep -q 'node.example.com.*127.0.0.1:10443' "${TMP}/nginx.conf" \
+    && ok "nginx map AnyTLS 路由" || bad "nginx map AnyTLS 路由"
+grep -q 'listen 23456;' "${TMP}/nginx.conf" \
+    && ok "nginx CDN 回源端口监听" || bad "nginx CDN 回源端口监听"
+grep -q 'ssl_preread on' "${TMP}/nginx.conf" \
+    && ok "nginx ssl_preread" || bad "nginx ssl_preread"
+if grep -qE 'proxy_protocol on|ssl proxy_protocol' "${TMP}/nginx.conf"; then
+    bad "nginx 不发 proxy_protocol"
+else
+    ok "nginx 不发 proxy_protocol"
+fi
+grep -q 'X-Robots-Tag' "${TMP}/nginx.conf" \
+    && ok "nginx 安全响应头 noindex" || bad "nginx 安全响应头"
+# 分主域名双证书 server block
+CFG_SEPARATE_CAMO_ZONE=1
+CFG_CAMO_ZONE="example.org"
+CFG_CAMO_DOMAIN="www.example.org"
+write_nginx_config "${TMP}/nginx-sep.conf"
+grep -q 'camo-cert.pem' "${TMP}/nginx-sep.conf" \
+    && grep -q 'server_name www.example.org' "${TMP}/nginx-sep.conf" \
+    && grep -q 'server_name cdn.example.com' "${TMP}/nginx-sep.conf" \
+    && ok "分主域名双证书 server block" || bad "分主域名双证书 server block"
+[ "$(cert_groups | wc -l)" = "2" ] \
+    && ok "cert_groups 分开两组" || bad "cert_groups 分开两组"
+CFG_SEPARATE_CAMO_ZONE=0
+CFG_CAMO_ZONE="example.com"
+CFG_CAMO_DOMAIN="www.example.com"
+[ "$(cert_groups | wc -l)" = "1" ] \
+    && ok "cert_groups 同域名一组" || bad "cert_groups 同域名一组"
+
+write_camo_site "${TMP}/www"
+for page in index.html notice.html systems.html help.html 404.html robots.txt; do
+    [ -f "${TMP}/www/${page}" ] && ok "伪装站页面 ${page}" || bad "伪装站页面 ${page}"
+done
+grep -q '员工登录' "${TMP}/www/index.html" \
+    && grep -q '通知公告' "${TMP}/www/index.html" \
+    && ok "伪装站内部门户内容" || bad "伪装站内部门户内容"
+grep -q 'noindex' "${TMP}/www/index.html" \
+    && ok "伪装站 noindex" || bad "伪装站 noindex"
+if grep -qE 'action=|fetch\(|XMLHttpRequest|sendBeacon' \
+        "${TMP}/www/index.html" "${TMP}/www/assets/app.js"; then
+    bad "登录框不应收集/传输凭据"
+else
+    ok "登录框不收集/不传输凭据"
+fi
+grep -q 'preventDefault' "${TMP}/www/assets/app.js" \
+    && ok "登录框前端拦截提交" || bad "登录框前端拦截提交"
+
+# ---- units / logrotate ----
+write_units
+for u in singbox-lite.service singbox-lite-nginx.service \
+         singbox-lite-ddns.timer singbox-lite-renew.timer; do
+    [ -f "${UNIT_DIR}/${u}" ] && ok "unit ${u}" || bad "unit ${u}"
+done
+grep -q "User=${SERVICE_USER}" "${UNIT_DIR}/singbox-lite.service" \
+    && ok "sing-box 低权限服务用户" || bad "sing-box 低权限服务用户"
+grep -q 'maxsize 20M' "${LOGROTATE_PATH}" \
+    && ok "日志限大小 logrotate" || bad "日志限大小 logrotate"
+
+# ---- Cloudflare mock：探针/权限/DNS/规则/SSL ----
+CFG_TOKEN="test-token-dummy"
+check "cf_verify_token" cf_verify_token
+ZONES="$(cf_list_zones)"
+[ "$(printf '%s' "${ZONES}" | jq 'length')" = "2" ] \
+    && ok "cf_list_zones 列出域名" || bad "cf_list_zones 列出域名"
+[ "$(cf_zone_id_for example.org)" = "zone456" ] \
+    && ok "cf_zone_id_for 第二 zone" || bad "cf_zone_id_for 第二 zone"
+check "cf_probe_zone 全权限" cf_probe_zone zone123 1
+CFG_TOKEN="token-no-dns"
+if cf_probe_zone zone123 0; then
+    bad "token-no-dns 探针应失败"
+else
+    ok "token-no-dns 探针失败"
+fi
+case "${CF_MISSING_PERMISSIONS}" in
+    *"DNS Edit"*) ok "探针指出缺 DNS Edit" ;;
+    *) bad "探针指出缺 DNS Edit: ${CF_MISSING_PERMISSIONS}" ;;
+esac
+CFG_TOKEN="token-no-origin"
+if cf_probe_zone zone123 1; then
+    bad "token-no-origin 探针应失败"
+else
+    ok "token-no-origin 探针失败"
+fi
+case "${CF_MISSING_PERMISSIONS}" in
+    *"Origin Rules Edit"*) ok "探针指出缺 Origin Rules Edit" ;;
+    *) bad "探针指出缺 Origin Rules Edit: ${CF_MISSING_PERMISSIONS}" ;;
+esac
+CFG_TOKEN="token-no-settings"
+check "token-no-settings 探针不阻断" cf_probe_zone zone123 1
+case "${CF_OPTIONAL_MISSING}" in
+    *"Zone Settings Edit"*) ok "可选权限缺失提示" ;;
+    *) bad "可选权限缺失提示: ${CF_OPTIONAL_MISSING}" ;;
+esac
+CFG_TOKEN="test-token-dummy"
+cf_list_zones >/dev/null
+cf_upsert_domain_ips zone123 node.example.com false >/dev/null
+python3 - "${TMP}/cf-state.json" <<'PY' && ok "DNS A/AAAA 创建" || bad "DNS A/AAAA 创建"
+import json, sys
+recs = [r for r in json.load(open(sys.argv[1]))["records"]
+        if r["name"] == "node.example.com"]
+assert {r["type"] for r in recs} == {"A", "AAAA"}, recs
+assert all(r["proxied"] is False for r in recs)
+PY
+# 预置他人 Origin 规则，验证保留
+python3 - "${TMP}/cf-state.json" <<'PY'
+import json, sys
+state = json.load(open(sys.argv[1]))
+state.setdefault("rulesets", {})["zone123"] = [{
+    "id": "rs-other", "name": "Origin Rules", "kind": "zone",
+    "phase": "http_request_origin",
+    "rules": [{"ref": "other_rule", "expression": "http.host eq \"x.example.com\"",
+               "action": "route",
+               "action_parameters": {"origin": {"port": 9000}}}],
+}]
+json.dump(state, open(sys.argv[1], "w"))
+PY
+CFG_CDN_DOMAIN="cdn.example.com"
+CFG_CDN_ORIGIN_PORT=23456
+CFG_CDN_PATH="/test-secret-path"
+cf_set_cdn_rules zone123 >/dev/null
+python3 - "${TMP}/cf-state.json" <<'PY' && ok "Origin Rule 任意端口+保留他人规则" || bad "Origin Rule"
+import json, sys
+state = json.load(open(sys.argv[1]))
+rss = state["rulesets"]["zone123"]
+origin = [r for r in rss if r["phase"] == "http_request_origin"][0]
+refs = {r["ref"]: r for r in origin["rules"]}
+assert "other_rule" in refs, refs
+assert refs["singbox_lite_cdn_origin"]["action_parameters"]["origin"]["port"] == 23456
+cache = [r for r in rss if r["phase"] == "http_request_cache_settings"][0]
+assert cache["rules"][0]["action_parameters"]["cache"] is False
+PY
+cf_remove_cdn_rules zone123 >/dev/null
+python3 - "${TMP}/cf-state.json" <<'PY' && ok "删除自有规则保留他人" || bad "删除自有规则保留他人"
+import json, sys
+state = json.load(open(sys.argv[1]))
+origin = [r for r in state["rulesets"]["zone123"]
+          if r["phase"] == "http_request_origin"][0]
+assert [r["ref"] for r in origin["rules"]] == ["other_rule"]
+PY
+# SSL 原值记录与恢复
+CFG_SSL_ORIGINAL="" CFG_SSL_CHANGED=0 CFG_ZONE="example.com"
+cf_set_ssl_strict zone123 >/dev/null 2>&1
+[ "${CFG_SSL_ORIGINAL}" = "full" ] && [ "${CFG_SSL_CHANGED}" = "1" ] \
+    && ok "SSL 原值记录" || bad "SSL 原值记录"
+cf_restore_ssl_mode zone123 >/dev/null
+python3 - "${TMP}/cf-state.json" <<'PY' && ok "SSL 恢复原值" || bad "SSL 恢复原值"
+import json, sys
+assert json.load(open(sys.argv[1]))["ssl"]["zone123"] == "full"
+PY
+# CNAME 冲突
+python3 - "${TMP}/cf-state.json" <<'PY'
+import json, sys
+state = json.load(open(sys.argv[1]))
+state["records"].append({"id": "cname1", "type": "CNAME", "zone_id": "zone123",
+                         "name": "www.example.com",
+                         "content": "elsewhere.example.net",
+                         "proxied": False, "ttl": 300})
+json.dump(state, open(sys.argv[1], "w"))
+PY
+if (cf_check_dns_conflicts zone123 www.example.com) >/dev/null 2>&1; then
+    bad "CNAME 冲突应报错"
+else
+    ok "CNAME 冲突报错"
+fi
+# 错误 Token 不回显
+if (CFG_TOKEN="wrong-token-value" cf_verify_token) >"${TMP}/err.out" 2>&1; then
+    bad "错误 Token 应失败"
+else
+    ok "错误 Token 失败"
+fi
+if grep -q 'wrong-token-value' "${TMP}/err.out"; then
+    bad "错误信息不回显 Token"
+else
+    ok "错误信息不回显 Token"
+fi
+CFG_TOKEN="test-token-dummy"
+
+# ---- 端口占用 / 随机端口 ----
+python3 -c 'import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", 18751)); s.listen(1); time.sleep(30)' &
+LISTEN_PID=$!
+sleep 0.5
+if (check_port_free 18751 tcp 测试) 2>/dev/null; then
+    bad "占用端口应拒绝"
+else
+    ok "占用端口拒绝"
+fi
+OCC="$(port_occupant 18751 tcp || true)"
+case "${OCC}" in *python3*) ok "显示占用进程" ;; *) bad "占用进程未显示: ${OCC}" ;; esac
+kill "${LISTEN_PID}" 2>/dev/null; LISTEN_PID=""
+PICKED="$(pick_free_ss_port)"
+if [ "${PICKED}" -ge 20000 ] && [ "${PICKED}" -le 59999 ]; then
+    ok "SS2022 随机端口 20000-59999"
+else
+    bad "SS2022 随机端口范围: ${PICKED}"
+fi
+[ "$(resolve_cdn_origin_port 12345)" = "12345" ] \
+    && ok "CDN 回源任意端口" || bad "CDN 回源任意端口"
+if (resolve_cdn_origin_port 70000) >/dev/null 2>&1; then
+    bad "CDN 回源非法端口应拒绝"
+else
+    ok "CDN 回源非法端口拒绝"
+fi
+
+# ---- 出站管理命令（stub systemctl）----
+require_root() { :; }
+require_systemd() { :; }
+systemctl() { return 0; }
+ASSUME_YES=1
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "${KEY_PATH}" -out "${CERT_PATH}" -days 1 \
+    -subj "/CN=www.example.com" >/dev/null 2>&1
+CFG_FEATURES="reality,anytls,hy2,cdn,camo"
+write_env_file
+cat > "${TMP}/fake-sing-box" <<'STUB'
+#!/bin/sh
+if [ "$1" = "check" ] && [ -f "${FAIL_FLAG:-/nonexistent}" ]; then exit 1; fi
+if [ "$1" = "generate" ] && [ "$2" = "uuid" ]; then
+    cat /proc/sys/kernel/random/uuid; exit 0
+fi
+exit 0
+STUB
+chmod +x "${TMP}/fake-sing-box"
+BIN_PATH="${TMP}/fake-sing-box"
+cat > "${TMP}/jp.json" <<'EOF'
+{"type":"socks","server":"relay-jp.example.net","server_port":1080,"version":"5"}
+EOF
+cmd_add_outbound relay-jp "${TMP}/jp.json" "reality" >/dev/null
+[ "$(outbound_bindings relay-jp)" = "reality" ] \
+    && ok "add-outbound 指定绑定" || bad "add-outbound 指定绑定"
+[ "$(stat -c '%a' "${OUTBOUNDS_DIR}/relay-jp.json")" = "600" ] \
+    && ok "outbound 文件 600" || bad "outbound 文件 600"
+if (cmd_add_outbound direct "${TMP}/jp.json" all) >/dev/null 2>&1; then
+    bad "add-outbound 拒绝 direct"
+else
+    ok "add-outbound 拒绝 direct"
+fi
+if (cmd_add_outbound relay-x "${TMP}/jp.json" bogus) >/dev/null 2>&1; then
+    bad "add-outbound 拒绝非法绑定"
+else
+    ok "add-outbound 拒绝非法绑定"
+fi
+# 非交互缺 --bind 报错
+CLI_BIND_FEATURES=""
+if (ASSUME_YES=1 cmd_add_outbound relay-y "${TMP}/jp.json") >/dev/null 2>&1; then
+    bad "add-outbound 缺绑定应报错"
+else
+    ok "add-outbound 缺绑定报错"
+fi
+# 编辑保留凭据
+JP_UUID_BEFORE="$(cred_field relay-jp uuid)"
+cat > "${TMP}/jp2.json" <<'EOF'
+{"type":"socks","server":"198.51.100.9","server_port":2080,"version":"5"}
+EOF
+cmd_edit_outbound relay-jp "${TMP}/jp2.json" >/dev/null
+[ "$(cred_field relay-jp uuid)" = "${JP_UUID_BEFORE}" ] \
+    && ok "edit-outbound 保留凭据" || bad "edit-outbound 保留凭据"
+# 改绑定
+cmd_set_binding relay-jp "anytls,cdn" >/dev/null
+[ "$(outbound_bindings relay-jp)" = "anytls,cdn" ] \
+    && ok "set-binding 改绑定" || bad "set-binding 改绑定"
+# 回滚：check 失败不残留
+export FAIL_FLAG="${TMP}/fail-flag"
+touch "${FAIL_FLAG}"
+cat > "${TMP}/us.json" <<'EOF'
+{"type":"shadowsocks","server":"198.51.100.7","server_port":8388,
+ "method":"2022-blake3-aes-128-gcm","password":"dGVzdA=="}
+EOF
+if (cmd_add_outbound relay-us "${TMP}/us.json" all) >/dev/null 2>&1; then
+    bad "check 失败应报错"
+else
+    ok "check 失败报错"
+fi
+rm -f "${FAIL_FLAG}"
+[ ! -f "${OUTBOUNDS_DIR}/relay-us.json" ] \
+    && [ ! -f "${CREDENTIALS_DIR}/relay-us.json" ] \
+    && ok "回滚无残留" || bad "回滚无残留"
+# 删除出站
+cmd_remove_outbound relay-jp >/dev/null
+[ ! -f "${OUTBOUNDS_DIR}/relay-jp.json" ] \
+    && ok "remove-outbound 删除" || bad "remove-outbound 删除"
+if (cmd_remove_outbound direct) >/dev/null 2>&1; then
+    bad "direct 不可删"
+else
+    ok "direct 不可删"
+fi
+# 重置凭据
+OLD_PW="$(cred_field relay-hk anytls_password)"
+cmd_reset_credentials anytls relay-hk >/dev/null
+[ -n "$(cred_field relay-hk anytls_password)" ] \
+    && [ "$(cred_field relay-hk anytls_password)" != "${OLD_PW}" ] \
+    && ok "reset-credentials 换新凭据" || bad "reset-credentials 换新凭据"
+
+# ---- disable 最后一个协议拒绝 ----
+CFG_FEATURES="anytls,camo"
+write_env_file
+if (cmd_disable anytls) >/dev/null 2>&1; then
+    bad "禁用最后一个协议应拒绝"
+else
+    ok "禁用最后一个协议拒绝"
+fi
+CFG_FEATURES="reality,anytls,hy2,cdn,camo"
+write_env_file
+
+# ---- 交互：选协议默认全不选后重选、绑定多选、选 zone ----
+CFG_FEATURES=""
+printf '\n1 2 6\n' > "${TMP}/menu-input.txt"
+prompt_features_interactive < "${TMP}/menu-input.txt" > "${TMP}/menu-out.txt" 2>&1
+[ "${CFG_FEATURES}" = "reality,anytls,camo" ] \
+    && ok "交互选协议（空选重问）" || bad "交互选协议: ${CFG_FEATURES}"
+CFG_FEATURES="reality,anytls,hy2,cdn,camo"
+BIND_OUT="$(printf 'reality,cdn\n' | prompt_bindings relay-test 2>/dev/null)"
+[ "${BIND_OUT}" = "reality,cdn" ] \
+    && ok "交互绑定多选" || bad "交互绑定多选: ${BIND_OUT}"
+CFG_TOKEN="test-token-dummy"
+cf_list_zones >/dev/null
+ZONE_PICKED="$(printf '2\n' | choose_zone "" 2>/dev/null)"
+[ "${ZONE_PICKED}" = "example.org" ] \
+    && ok "交互列域名选 zone" || bad "交互列域名选 zone: ${ZONE_PICKED}"
+# Token 输入 + 验证
+TOKEN_OK=0
+printf 'test-token-dummy\n' > "${TMP}/token-input.txt"
+if prompt_token_and_zones < "${TMP}/token-input.txt" >/dev/null 2>&1; then
+    TOKEN_OK=1
+fi
+[ "${TOKEN_OK}" = "1" ] && ok "交互输入 Token 验证列域名" || bad "交互输入 Token"
+# 已安装菜单第一项查看节点（选 1 后退出）
+write_env_file
+MENU_OUT="$(printf '1\n0\n' | menu_installed 2>&1)"
+printf '%s' "${MENU_OUT}" | grep -q '1) 查看现有节点' \
+    && printf '%s' "${MENU_OUT}" | grep -q '节点池' \
+    && ok "已安装菜单第一项查看现有节点" || bad "已安装菜单第一项查看现有节点"
+
+# ---- 脚本自更新下载校验（file:// 测试通道）----
+cat > "${TMP}/new-install.sh" <<'EOF'
+#!/usr/bin/env bash
+SCRIPT_VERSION="9.9.9"
+echo new
+EOF
+NEW_VER="$(SINGBOX_LITE_ALLOW_FILE_UPDATE=1 \
+    SINGBOX_LITE_UPDATE_URL="file://${TMP}/new-install.sh" \
+    download_script_update "${TMP}/dl-install.sh" 2>/dev/null)"
+[ "${NEW_VER}" = "9.9.9" ] \
+    && ok "脚本自更新下载与版本解析" || bad "脚本自更新下载: ${NEW_VER}"
+case "${DEFAULT_UPDATE_URL}" in
+    *ahua80-arch/singbox/main/install.sh)
+        ok "自更新来源指向目标仓库" ;;
+    *) bad "自更新来源: ${DEFAULT_UPDATE_URL}" ;;
+esac
+
+# ---- 防火墙规则清单 ----
+CFG_FEATURES="reality,anytls,hy2,cdn,camo"
+CFG_PORT=443 CFG_CDN_ORIGIN_PORT=23456
+RULES="$(needed_firewall_rules | sort -u | tr '\n' ' ')"
+if printf '%s' "${RULES}" | grep -q '443/tcp' \
+    && printf '%s' "${RULES}" | grep -q '443/udp' \
+    && printf '%s' "${RULES}" | grep -q '23456/tcp' \
+    && printf '%s' "${RULES}" | grep -q '80/tcp'; then
+    ok "防火墙规则清单 TCP/UDP 分开"
+else
+    bad "防火墙规则清单: ${RULES}"
+fi
+
+printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
+[ "${FAIL}" -eq 0 ]

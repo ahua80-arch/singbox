@@ -1,0 +1,4601 @@
+#!/usr/bin/env bash
+# singbox-lite: 全二进制轻量版节点（sing-box + nginx），不用 Docker、不用面板。
+#
+# 五协议 + 伪装站，按需选装（默认一个都不选，至少选一个协议）：
+#   reality  VLESS+Reality，SNI 为用户输入的域名（不扫描、不验可用性）
+#   anytls   AnyTLS，正规证书
+#   hy2      Hysteria2 UDP，正规证书，Salamander 混淆默认开
+#   cdn      VLESS+WS 经 Cloudflare 橙云回源，任意回源端口 + Origin Rule，
+#            客户端统一显示优选域名 cf.877774.xyz:443
+#   ss2022   SS2022 多用户入站（中转站用，随机端口 20000-59999）
+#   camo     公司内部门户伪装站（登录框不收集、不传输任何输入）
+#
+# 出站池 = direct（常驻）+ 多条具名中转出站；出站按需绑定节点，
+# 只生成绑定的「协议 × 出站」组合，route 按 auth_user 路由。
+# 节点服务器地址用本机 IPv4/IPv6（CDN 例外用优选域名），SNI/Host 仍为域名，
+# 避免客户端链式代理时的 DNS 解析问题。
+#
+# 目标仓库: https://github.com/ahua80-arch/singbox
+# 设计: 要么安装、要么卸载干净；没有备份/恢复、订阅、流量统计、系统调优。
+# Token/凭据只存本机 0600 文件，不回显、不进日志。
+
+set -euo pipefail
+
+SCRIPT_VERSION="2.0.0"
+STATE_VERSION="2"
+REPO_URL="https://github.com/ahua80-arch/singbox"
+DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
+
+PREFIX="${SINGBOX_LITE_PREFIX:-}"
+OPT_DIR="${PREFIX}/opt/singbox-lite"
+BIN_PATH="${OPT_DIR}/bin/sing-box"
+ACME_HOME="${OPT_DIR}/acme"
+ETC_DIR="${PREFIX}/etc/singbox-lite"
+ENV_PATH="${ETC_DIR}/env"
+CONFIG_PATH="${ETC_DIR}/config.json"
+NGINX_CONF="${ETC_DIR}/nginx.conf"
+CERT_PATH="${ETC_DIR}/cert.pem"
+KEY_PATH="${ETC_DIR}/key.pem"
+CAMO_CERT_PATH="${ETC_DIR}/camo-cert.pem"
+CAMO_KEY_PATH="${ETC_DIR}/camo-key.pem"
+OUTBOUNDS_DIR="${ETC_DIR}/outbounds"
+CREDENTIALS_DIR="${ETC_DIR}/credentials"
+NODES_PATH="${ETC_DIR}/nodes.txt"
+DDNS_STATUS_PATH="${ETC_DIR}/ddns-status"
+RENEW_STATUS_PATH="${ETC_DIR}/renew-status"
+WEB_ROOT="${PREFIX}/var/www/singbox-lite"
+LOG_DIR="${PREFIX}/var/log/singbox-lite"
+CACHE_DIR="${PREFIX}/var/cache/singbox-lite"
+UNIT_DIR="${PREFIX}/etc/systemd/system"
+SHORTCUT_PATH="${PREFIX}/usr/local/bin/singbox"
+LOGROTATE_PATH="${PREFIX}/etc/logrotate.d/singbox-lite"
+LOCK_PATH="${PREFIX}/run/singbox-lite.lock"
+SERVICE_USER="singboxlite"
+OS_RELEASE_FILE="${SINGBOX_LITE_OS_RELEASE:-/etc/os-release}"
+GITHUB_API_LATEST="https://api.github.com/repos/SagerNet/sing-box/releases/latest"
+CF_API_BASE="${SINGBOX_CF_API_BASE:-https://api.cloudflare.com/client/v4}"
+ACME_VERSION="3.1.8"
+ACME_TARBALL_URL="https://github.com/acmesh-official/acme.sh/archive/refs/tags/${ACME_VERSION}.tar.gz"
+DEFAULT_CDN_PREFERRED_DOMAIN="cf.877774.xyz"
+
+DEFAULT_PORT=443
+INTERNAL_ANYTLS_PORT=10443
+INTERNAL_REALITY_PORT=10444
+INTERNAL_HTTPS_PORT=11443
+INTERNAL_CDN_WS_PORT=10446
+HTTP_PORT=80
+PROTOCOL_FEATURES="reality anytls hy2 cdn ss2022"
+
+ASSUME_YES=0
+DELETE_DNS=0
+WITH_FEATURES=""
+CLI_PORT=""
+CLI_CDN_ORIGIN_PORT=""
+CLI_BIND_FEATURES=""
+FIREWALL_AUTO_CLI=""
+INSTALL_ARMED=0
+INSTALL_OK=0
+TMP_DIR=""
+DL_TMP=""
+CREATED_USER=0
+DOWNLOADED_VERSION=""
+CHANGE_BACKUP=""
+CF_HTTP_CODE=""
+CF_ZONES_JSON="[]"
+CF_MISSING_PERMISSIONS=""
+CF_OPTIONAL_MISSING=""
+PENDING_OUTBOUND_NAMES=()
+PENDING_OUTBOUND_FILES=()
+PENDING_OUTBOUND_BINDINGS=()
+CLI_OUTBOUND_SPECS=()
+
+reset_cfg() {
+    CFG_TOKEN="" CFG_ZONE="" CFG_CAMO_ZONE="" CFG_ZONE_ID="" CFG_CAMO_ZONE_ID=""
+    CFG_NODE_PREFIX="" CFG_CAMO_PREFIX="" CFG_CDN_PREFIX=""
+    CFG_NODE_DOMAIN="" CFG_CAMO_DOMAIN="" CFG_CDN_DOMAIN=""
+    CFG_FEATURES="" CFG_PORT="${DEFAULT_PORT}"
+    CFG_CDN_ORIGIN_PORT="" CFG_CDN_PREFERRED_DOMAIN="${DEFAULT_CDN_PREFERRED_DOMAIN}"
+    CFG_CDN_PATH="" CFG_REALITY_TARGET=""
+    CFG_REALITY_UUID="" CFG_REALITY_PRIVATE_KEY="" CFG_REALITY_PUBLIC_KEY=""
+    CFG_REALITY_SHORT_ID=""
+    CFG_HY2_OBFS=1 CFG_HY2_OBFS_PASSWORD=""
+    CFG_SS_PORT="" CFG_SS_SERVER_PSK="" CFG_SS_ALLOW_IP=""
+    CFG_PUBLIC_IPV4="" CFG_PUBLIC_IPV6="" CFG_NODE_NAME_PREFIX=""
+    CFG_ACME_EMAIL="" CFG_VERSION="" CFG_USER_CREATED=0 CFG_NGINX_BY_US=0
+    CFG_SSL_ORIGINAL="" CFG_SSL_CHANGED=0 CFG_FIREWALL_RULES=""
+    CFG_SEPARATE_CAMO_ZONE=0
+}
+reset_cfg
+
+log()  { printf '%s\n' "$*"; }
+warn() { printf '警告: %s\n' "$*" >&2; }
+die()  { printf '错误: %s\n' "$*" >&2; exit 1; }
+
+cleanup_tmp() {
+    [ -n "${TMP_DIR}" ] && [ -d "${TMP_DIR}" ] && rm -rf "${TMP_DIR}"
+    TMP_DIR=""
+    [ -n "${DL_TMP}" ] && [ -d "${DL_TMP}" ] && rm -rf "${DL_TMP}"
+    DL_TMP=""
+    return 0
+}
+
+make_tmp() {
+    [ -n "${TMP_DIR}" ] && [ -d "${TMP_DIR}" ] && return 0
+    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/singbox-lite.XXXXXX")"
+}
+
+detect_arch() {
+    case "$1" in
+        x86_64|amd64)  printf 'amd64\n' ;;
+        aarch64|arm64) printf 'arm64\n' ;;
+        *) return 1 ;;
+    esac
+}
+
+detect_os() {
+    [ -r "${OS_RELEASE_FILE}" ] \
+        || die "读不到 ${OS_RELEASE_FILE}，无法确认系统类型。仅支持 Debian/Ubuntu + systemd。"
+    local id="" id_like="" line
+    while IFS= read -r line; do
+        case "${line}" in
+            ID=*)      id="${line#ID=}" ;;
+            ID_LIKE=*) id_like="${line#ID_LIKE=}" ;;
+        esac
+    done < "${OS_RELEASE_FILE}"
+    id="${id%\"}"; id="${id#\"}"
+    id_like="${id_like%\"}"; id_like="${id_like#\"}"
+    case " ${id} ${id_like} " in
+        *" debian "*|*" ubuntu "*) return 0 ;;
+        *) die "当前系统 (${id:-未知}) 不是 Debian/Ubuntu，本脚本不支持，已停止且未修改系统。" ;;
+    esac
+}
+
+require_root() {
+    [ "${EUID}" -eq 0 ] || die "需要 root 权限运行（例如 sudo $0）。"
+}
+
+require_systemd() {
+    command -v systemctl >/dev/null 2>&1 \
+        || die "找不到 systemctl，本脚本需要 systemd，已停止。"
+    if [ -z "${PREFIX}" ] && [ ! -d /run/systemd/system ]; then
+        die "systemd 没有在运行（/run/systemd/system 不存在），本脚本需要 systemd，已停止。"
+    fi
+}
+
+validate_port() {
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+validate_hostname() {
+    case "$1" in
+        ''|.*|*.|-*|*-|*..*|*[!A-Za-z0-9.-]*) return 1 ;;
+    esac
+    [ "${#1}" -le 253 ]
+}
+
+validate_prefix() {
+    [ "$1" = "@" ] && return 0
+    case "$1" in
+        ''|.*|*.|-*|*-|*..*|*[!A-Za-z0-9.-]*) return 1 ;;
+    esac
+    [ "${#1}" -le 200 ]
+}
+
+validate_ipv4() {
+    local IFS='.' part count=0
+    for part in $1; do
+        count=$((count + 1))
+        case "${part}" in ''|*[!0-9]*) return 1 ;; esac
+        [ "${part}" -le 255 ] || return 1
+    done
+    [ "${count}" -eq 4 ]
+}
+
+validate_ipv6() {
+    case "$1" in
+        *:*) ;;
+        *) return 1 ;;
+    esac
+    case "$1" in *[!0-9A-Fa-f:.]*) return 1 ;; esac
+    return 0
+}
+
+domain_in_zone() {
+    [ "$1" = "$2" ] && return 0
+    case "$1" in *".$2") return 0 ;; *) return 1 ;; esac
+}
+
+normalize_domain() {
+    local d
+    d="$(printf '%s' "$1" | tr 'A-Z' 'a-z')"
+    printf '%s' "${d%.}"
+}
+
+join_domain() {
+    if [ "$1" = "@" ] || [ -z "$1" ]; then
+        printf '%s' "$2"
+    else
+        printf '%s.%s' "$(normalize_domain "$1")" "$2"
+    fi
+}
+
+feature_enabled() {
+    case ",${CFG_FEATURES}," in *",$1,"*) return 0 ;; *) return 1 ;; esac
+}
+
+normalize_features() {
+    local input="$1" f out="" cleaned
+    cleaned="$(printf '%s' "${input}" | tr 'A-Z' 'a-z' | tr -d '[:space:]')"
+    local IFS=','
+    for f in ${cleaned}; do
+        [ -n "${f}" ] || continue
+        case "${f}" in
+            reality|anytls|hy2|cdn|ss2022|camo) ;;
+            *) die "未知功能: ${f}（可选 reality/anytls/hy2/cdn/ss2022/camo）。" ;;
+        esac
+    done
+    for f in reality anytls hy2 cdn ss2022 camo; do
+        case ",${cleaned}," in
+            *",${f},"*) out="${out:+${out},}${f}" ;;
+        esac
+    done
+    [ -n "${out}" ] || die "至少要选一个协议（reality/anytls/hy2/cdn/ss2022；只选伪装站 camo 不算）。"
+    printf '%s' "${out}"
+}
+
+validate_feature_selection() {
+    local f
+    for f in ${PROTOCOL_FEATURES}; do
+        case ",$1," in *",${f},"*) return 0 ;; esac
+    done
+    die "至少要选一个协议（reality/anytls/hy2/cdn/ss2022；只选伪装站 camo 不算），请重新选择。"
+}
+
+enabled_protocols() {
+    local f
+    for f in ${PROTOCOL_FEATURES}; do
+        feature_enabled "${f}" && printf '%s\n' "${f}"
+    done
+}
+
+needs_cf_cert() {
+    feature_enabled anytls || feature_enabled hy2 \
+        || feature_enabled cdn || feature_enabled camo
+}
+
+needs_nginx() {
+    feature_enabled reality || feature_enabled anytls \
+        || feature_enabled cdn || feature_enabled camo
+}
+
+separate_camo_cert() {
+    feature_enabled camo || return 1
+    [ "${CFG_SEPARATE_CAMO_ZONE:-0}" = "1" ] && return 0
+    [ -n "${CFG_CAMO_ZONE}" ] && [ -n "${CFG_ZONE}" ] \
+        && [ "${CFG_CAMO_ZONE}" != "${CFG_ZONE}" ]
+}
+
+reality_conflict_reason() {
+    local target d
+    target="$(normalize_domain "$1")"
+    for d in "${CFG_NODE_DOMAIN:-}" "${CFG_CAMO_DOMAIN:-}" "${CFG_CDN_DOMAIN:-}"; do
+        [ -n "${d}" ] || continue
+        if [ "${target}" = "$(normalize_domain "${d}")" ]; then
+            printf '与自有域名 %s 相同' "${d}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+domain_resolves_to_ip() {
+    [ -n "$2" ] || return 1
+    if validate_ipv6 "$2"; then
+        getent ahostsv6 "$1" 2>/dev/null | awk '{print $1}' | sort -u \
+            | grep -qix "$2"
+    else
+        getent ahostsv4 "$1" 2>/dev/null | awk '{print $1}' | sort -u \
+            | grep -qx "$2"
+    fi
+}
+
+validate_reality_target() {
+    local reason ip
+    validate_hostname "$1" || die "Reality 域名不合法: $1"
+    if reason="$(reality_conflict_reason "$1")"; then
+        die "Reality 域名 $1 与自有域名冲突（${reason}），SNI 分流会撞，已拒绝。请换一个域名。"
+    fi
+    for ip in "${CFG_PUBLIC_IPV4:-}" "${CFG_PUBLIC_IPV6:-}"; do
+        [ -n "${ip}" ] || continue
+        if domain_resolves_to_ip "$1" "${ip}"; then
+            die "Reality 域名 $1 解析到本机 IP ${ip}，会形成回环，已拒绝。"
+        fi
+    done
+}
+
+confirm() {
+    [ "${ASSUME_YES}" -eq 1 ] && return 0
+    if [ ! -t 0 ]; then
+        die "当前不是交互终端，且没有加 --yes，已停止。非交互运行请加 --yes 并给全参数。"
+    fi
+    local answer=""
+    printf '%s [y/N] ' "$1"
+    read -r answer || true
+    case "${answer}" in
+        y|Y|yes|YES|Yes) return 0 ;;
+        *) die "已取消，未做改动。" ;;
+    esac
+}
+
+ask_yes_no() {
+    local answer=""
+    if [ "$2" = "y" ]; then
+        printf '%s [Y/n] ' "$1"
+    else
+        printf '%s [y/N] ' "$1"
+    fi
+    read -r answer || true
+    case "${answer}" in
+        '') [ "$2" = "y" ] ;;
+        y|Y|yes|YES|Yes) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+port_in_use() {
+    local port="$1"
+    if command -v ss >/dev/null 2>&1; then
+        ss -tlnH 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]${port}\$"
+        return $?
+    fi
+    if (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
+        exec 3>&- 3<&-
+        return 0
+    fi
+    return 1
+}
+
+udp_port_in_use() {
+    local port="$1"
+    if command -v ss >/dev/null 2>&1; then
+        ss -ulnH 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]${port}\$"
+        return $?
+    fi
+    return 1
+}
+
+port_occupant() {
+    local flag="-tlnp"
+    [ "$2" = "udp" ] && flag="-ulnp"
+    ss ${flag} 2>/dev/null | grep -E "[:.]$1[[:space:]]" | head -n 1 \
+        | sed -n 's/.*users:(\(.*\))/\1/p'
+}
+
+check_port_free() {
+    local port="$1" proto="$2" what="$3" occupant=""
+    if [ "${proto}" = "udp" ]; then
+        udp_port_in_use "${port}" || return 0
+    else
+        port_in_use "${port}" || return 0
+    fi
+    occupant="$(port_occupant "${port}" "${proto}")"
+    die "端口 ${port}/${proto}（${what}）已被占用${occupant:+，占用进程: ${occupant}}。已拒绝，不强占。请先释放该端口或换端口。"
+}
+
+pick_free_port() {
+    local lo="$1" hi="$2" proto="${3:-tcp}" tries=0 candidate span
+    span=$((hi - lo + 1))
+    while [ "${tries}" -lt 80 ]; do
+        candidate=$((lo + RANDOM % span))
+        case "${candidate}" in
+            "${INTERNAL_ANYTLS_PORT}"|"${INTERNAL_REALITY_PORT}"|\
+            "${INTERNAL_HTTPS_PORT}"|"${INTERNAL_CDN_WS_PORT}"|"${HTTP_PORT}")
+                tries=$((tries + 1)); continue ;;
+        esac
+        if [ "${proto}" = "tcp" ] && port_in_use "${candidate}"; then
+            tries=$((tries + 1)); continue
+        fi
+        if [ "${proto}" = "udp" ] && udp_port_in_use "${candidate}"; then
+            tries=$((tries + 1)); continue
+        fi
+        if [ "${proto}" = "both" ] \
+            && { port_in_use "${candidate}" || udp_port_in_use "${candidate}"; }; then
+            tries=$((tries + 1)); continue
+        fi
+        printf '%s' "${candidate}"
+        return 0
+    done
+    return 1
+}
+
+pick_free_ss_port() {
+    pick_free_port 20000 59999 both
+}
+
+resolve_cdn_origin_port() {
+    local spec
+    spec="$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')"
+    case "${spec}" in
+        ''|random)
+            pick_free_port 20000 59999 tcp \
+                || die "CDN 回源随机端口多次冲突，请用 CDN_ORIGIN_PORT 手动指定一个未占用端口。" ;;
+        *)
+            validate_port "${spec}" \
+                || die "CDN 回源端口不合法: ${1}（应为 1-65535 的任意未占用端口，靠 Origin Rule 回源）。"
+            printf '%s' "${spec}" ;;
+    esac
+}
+
+url_encode() {
+    local s="$1" out="" c i
+    local LC_ALL=C
+    for ((i = 0; i < ${#s}; i++)); do
+        c="${s:i:1}"
+        case "${c}" in
+            [A-Za-z0-9.~_-]) out+="${c}" ;;
+            *) printf -v c '%%%02X' "'${c}"; out+="${c}" ;;
+        esac
+    done
+    printf '%s' "${out}"
+}
+
+json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\t'/\\t}"
+    printf '%s' "${s}"
+}
+
+gen_password() { openssl rand -hex 24; }
+gen_uuid() {
+    local uuid=""
+    if [ -x "${BIN_PATH}" ]; then
+        uuid="$("${BIN_PATH}" generate uuid 2>/dev/null || true)"
+    fi
+    [ -n "${uuid}" ] || uuid="$(cat /proc/sys/kernel/random/uuid)"
+    printf '%s' "${uuid}"
+}
+b64_encode() { printf '%s' "$1" | openssl base64 -A; }
+b64_decode() { printf '%s' "$1" | openssl base64 -d -A 2>/dev/null || true; }
+
+validate_outbound_name() {
+    case "$1" in
+        direct|proxy) return 1 ;;
+        ''|*[!A-Za-z0-9_-]*|-*|_*) return 1 ;;
+    esac
+    [ "${#1}" -le 32 ]
+}
+
+outbound_names() {
+    local f
+    [ -d "${OUTBOUNDS_DIR}" ] || return 0
+    for f in "${OUTBOUNDS_DIR}"/*.json; do
+        [ -e "${f}" ] || continue
+        basename "${f}" .json
+    done | sort
+}
+
+all_outbound_names() {
+    printf 'direct\n'
+    outbound_names
+}
+
+cred_field() {
+    jq -r --arg f "$2" '.[$f] // ""' "${CREDENTIALS_DIR}/$1.json" 2>/dev/null
+}
+
+normalize_bindings() {
+    local input="$1" f out="" cleaned
+    cleaned="$(printf '%s' "${input}" | tr 'A-Z' 'a-z' | tr -d '[:space:]')"
+    if [ "${cleaned}" = "all" ]; then
+        for f in ${PROTOCOL_FEATURES}; do
+            feature_enabled "${f}" && out="${out:+${out},}${f}"
+        done
+        [ -n "${out}" ] || die "当前没有已启用协议可绑定。"
+        printf '%s' "${out}"
+        return 0
+    fi
+    local IFS=','
+    for f in ${cleaned}; do
+        [ -n "${f}" ] || continue
+        case " ${PROTOCOL_FEATURES} " in
+            *" ${f} "*) ;;
+            *) die "绑定协议不合法: ${f}（可选 reality/anytls/hy2/cdn/ss2022）。" ;;
+        esac
+        feature_enabled "${f}" \
+            || die "协议 ${f} 当前未启用，不能绑定。已启用: ${CFG_FEATURES}"
+    done
+    unset IFS
+    for f in ${PROTOCOL_FEATURES}; do
+        case ",${cleaned}," in
+            *",${f},"*) out="${out:+${out},}${f}" ;;
+        esac
+    done
+    [ -n "${out}" ] || die "至少绑定一个已建节点（协议），或用 all 绑定全部已启用协议。"
+    printf '%s' "${out}"
+}
+
+outbound_bindings() {
+    local raw=""
+    if [ -f "${CREDENTIALS_DIR}/$1.json" ]; then
+        raw="$(cred_field "$1" bindings)"
+    fi
+    if [ -z "${raw}" ]; then
+        [ "$1" = "direct" ] && raw="all" || raw=""
+    fi
+    if [ "${raw}" = "all" ]; then
+        local f out=""
+        for f in ${PROTOCOL_FEATURES}; do
+            feature_enabled "${f}" && out="${out:+${out},}${f}"
+        done
+        printf '%s' "${out}"
+    else
+        printf '%s' "${raw}"
+    fi
+}
+
+outbound_bound_to() {
+    case ",$(outbound_bindings "$1")," in
+        *",$2,"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+bound_outbounds_for() {
+    local name
+    for name in $(all_outbound_names); do
+        outbound_bound_to "${name}" "$1" && printf '%s\n' "${name}"
+    done
+}
+
+gen_credentials() {
+    local name="$1" bindings="${2:-}"
+    mkdir -p "${CREDENTIALS_DIR}"
+    chmod 700 "${CREDENTIALS_DIR}"
+    local file="${CREDENTIALS_DIR}/${name}.json"
+    local uuid="" anytls_pw="" hy2_pw="" cdn_uuid="" ss_psk="" old_bindings=""
+    if [ -f "${file}" ]; then
+        uuid="$(cred_field "${name}" uuid)"
+        anytls_pw="$(cred_field "${name}" anytls_password)"
+        hy2_pw="$(cred_field "${name}" hy2_password)"
+        cdn_uuid="$(cred_field "${name}" cdn_uuid)"
+        ss_psk="$(cred_field "${name}" ss_user_psk)"
+        old_bindings="$(cred_field "${name}" bindings)"
+    fi
+    [ -n "${bindings}" ] || bindings="${old_bindings}"
+    [ -n "${bindings}" ] || { [ "${name}" = "direct" ] && bindings="all" || bindings=""; }
+    local effective="${bindings}"
+    if [ "${effective}" = "all" ]; then
+        effective="$(normalize_bindings all 2>/dev/null || printf '')"
+    fi
+    case ",${effective}," in *",reality,"*) [ -n "${uuid}" ] || uuid="$(gen_uuid)" ;; esac
+    case ",${effective}," in *",anytls,"*) [ -n "${anytls_pw}" ] || anytls_pw="$(gen_password)" ;; esac
+    case ",${effective}," in *",hy2,"*) [ -n "${hy2_pw}" ] || hy2_pw="$(gen_password)" ;; esac
+    case ",${effective}," in *",cdn,"*) [ -n "${cdn_uuid}" ] || cdn_uuid="$(gen_uuid)" ;; esac
+    case ",${effective}," in *",ss2022,"*) [ -n "${ss_psk}" ] || ss_psk="$(openssl rand -base64 16 | tr -d '\n')" ;; esac
+    jq -n --arg uuid "${uuid}" --arg anytls "${anytls_pw}" \
+        --arg hy2 "${hy2_pw}" --arg cdn "${cdn_uuid}" --arg ss "${ss_psk}" \
+        --arg bindings "${bindings}" \
+        '{uuid: $uuid, anytls_password: $anytls, hy2_password: $hy2,
+          cdn_uuid: $cdn, ss_user_psk: $ss, bindings: $bindings}' \
+        > "${file}.tmp"
+    chmod 600 "${file}.tmp"
+    mv "${file}.tmp" "${file}"
+}
+
+set_outbound_bindings() {
+    local normalized
+    normalized="$(normalize_bindings "$2")"
+    gen_credentials "$1" "${normalized}"
+}
+
+reset_credential_fields() {
+    local name="$1" proto="$2" file="${CREDENTIALS_DIR}/$1.json"
+    [ -f "${file}" ] || die "没有出站 ${name} 的凭据。"
+    local jq_expr='.'
+    case "${proto}" in
+        reality) jq_expr='.uuid = ""' ;;
+        anytls) jq_expr='.anytls_password = ""' ;;
+        hy2) jq_expr='.hy2_password = ""' ;;
+        cdn) jq_expr='.cdn_uuid = ""' ;;
+        ss2022) jq_expr='.ss_user_psk = ""' ;;
+        all) jq_expr='.uuid = "" | .anytls_password = "" | .hy2_password = ""
+                        | .cdn_uuid = "" | .ss_user_psk = ""' ;;
+        *) die "未知协议: ${proto}" ;;
+    esac
+    jq "${jq_expr}" "${file}" > "${file}.tmp"
+    chmod 600 "${file}.tmp"
+    mv "${file}.tmp" "${file}"
+    gen_credentials "${name}"
+}
+
+validate_outbound_json() {
+    local file="$1"
+    command -v jq >/dev/null 2>&1 || die "缺少 jq，无法校验 JSON。"
+    jq -e 'type == "object"' "${file}" >/dev/null 2>&1 \
+        || die "${file} 不是合法的 JSON 对象。应提供单个 sing-box outbound 对象，如 {\"type\":\"shadowsocks\",\"server\":\"203.0.113.1\",\"server_port\":23456,\"method\":\"2022-blake3-aes-128-gcm\",\"password\":\"...\"}。"
+    local otype server server_port
+    otype="$(jq -r '.type // ""' "${file}")"
+    case "${otype}" in
+        shadowsocks|anytls|vless|vmess|trojan|hysteria2|hysteria|tuic|socks|http|wireguard|ssh|naive|shadowtls) ;;
+        '') die "outbound JSON 缺少 type 字段。" ;;
+        *) die "不支持的 outbound type: ${otype}。" ;;
+    esac
+    server="$(jq -r '.server // ""' "${file}")"
+    server_port="$(jq -r '.server_port // ""' "${file}")"
+    if [ "${otype}" != "wireguard" ]; then
+        [ -n "${server}" ] || die "outbound JSON 缺少 server 字段。"
+        validate_port "${server_port}" \
+            || die "outbound JSON 的 server_port 不合法: ${server_port:-空}。"
+    fi
+    case "${otype}" in
+        shadowsocks)
+            jq -e '.method and .password' "${file}" >/dev/null \
+                || die "shadowsocks outbound 需要 method 与 password 字段。" ;;
+        vless|vmess)
+            jq -e '.uuid' "${file}" >/dev/null \
+                || die "${otype} outbound 需要 uuid 字段。" ;;
+        anytls|trojan|hysteria2|tuic)
+            jq -e '.password' "${file}" >/dev/null \
+                || die "${otype} outbound 需要 password 字段。" ;;
+    esac
+    printf '%s' "${otype}"
+}
+
+outbound_udp_note() {
+    case "$1" in
+        shadowsocks|anytls|hysteria2|hysteria|tuic)
+            printf 'UDP 原生支持' ;;
+        socks) printf 'UDP 需中转端支持 UDP ASSOCIATE，Hy2 经此出站可能不通' ;;
+        vless|vmess) printf 'UDP 需 UoT 支持，Hy2 经此出站可能不通' ;;
+        *) printf 'UDP 支持取决于出站协议，Hy2 经此出站请实测' ;;
+    esac
+}
+
+mask_host() {
+    case "$1" in
+        *.*.*.*)
+            case "$1" in
+                *[!0-9.]*) printf '*.%s' "${1#*.}" ;;
+                *) printf '%s.%s.*.*' \
+                    "$(printf '%s' "$1" | cut -d. -f1)" \
+                    "$(printf '%s' "$1" | cut -d. -f2)" ;;
+            esac ;;
+        *.*) printf '*.%s' "${1#*.}" ;;
+        *) printf '***' ;;
+    esac
+}
+
+declare -A FILE_INPUT=()
+parse_env_file() {
+    local file="$1" line key value
+    FILE_INPUT=()
+    [ -r "${file}" ] || return 0
+    while IFS= read -r line || [ -n "${line}" ]; do
+        line="${line%$'\r'}"
+        case "${line}" in ''|'#'*) continue ;; esac
+        case "${line}" in *=*) ;; *) continue ;; esac
+        key="${line%%=*}"; value="${line#*=}"
+        key="$(printf '%s' "${key}" | tr -d '[:space:]')"
+        value="${value#"${value%%[![:space:]]*}"}"
+        value="${value%"${value##*[![:space:]]}"}"
+        case "${value}" in
+            \"*\") value="${value#\"}"; value="${value%\"}" ;;
+            \'*\') value="${value#\'}"; value="${value%\'}" ;;
+        esac
+        case "${key}" in
+            CLOUDFLARE_TOKEN|ZONE_NAME|CAMO_ZONE_NAME|NODE_PREFIX|CAMO_PREFIX|\
+            CDN_PREFIX|NODE_DOMAIN|CAMO_DOMAIN|CDN_DOMAIN|FEATURES|SINGBOX_PORT|\
+            NODE_PORT|CDN_ORIGIN_PORT|CDN_PREFERRED_DOMAIN|REALITY_DOMAIN|\
+            REALITY_TARGET|PUBLIC_IPV4|PUBLIC_IPV6|NODE_NAME_PREFIX|SS_PORT|\
+            SS_ALLOW_IP|HY2_OBFS|ACME_EMAIL|FIREWALL_AUTO)
+                FILE_INPUT["${key}"]="${value}" ;;
+        esac
+    done < "${file}"
+}
+
+input_value() {
+    local name="$1"
+    if [ -n "${!name:-}" ]; then
+        printf '%s' "${!name}"
+    else
+        printf '%s' "${FILE_INPUT[${name}]:-}"
+    fi
+}
+
+derive_domains() {
+    if [ -z "${CFG_NODE_DOMAIN}" ] && [ -n "${CFG_NODE_PREFIX}" ] && [ -n "${CFG_ZONE}" ]; then
+        CFG_NODE_DOMAIN="$(join_domain "${CFG_NODE_PREFIX}" "${CFG_ZONE}")"
+    fi
+    if [ -z "${CFG_CDN_DOMAIN}" ] && [ -n "${CFG_CDN_PREFIX}" ] && [ -n "${CFG_ZONE}" ]; then
+        CFG_CDN_DOMAIN="$(join_domain "${CFG_CDN_PREFIX}" "${CFG_ZONE}")"
+    fi
+    local camo_zone="${CFG_CAMO_ZONE:-${CFG_ZONE}}"
+    if [ -z "${CFG_CAMO_DOMAIN}" ] && [ -n "${CFG_CAMO_PREFIX}" ] && [ -n "${camo_zone}" ]; then
+        CFG_CAMO_DOMAIN="$(join_domain "${CFG_CAMO_PREFIX}" "${camo_zone}")"
+    fi
+    [ -n "${CFG_CAMO_ZONE}" ] || CFG_CAMO_ZONE="${CFG_ZONE}"
+    if [ -n "${CFG_CAMO_ZONE}" ] && [ -n "${CFG_ZONE}" ] \
+        && [ "${CFG_CAMO_ZONE}" != "${CFG_ZONE}" ]; then
+        CFG_SEPARATE_CAMO_ZONE=1
+    fi
+}
+
+validate_cfg_domains() {
+    local d
+    for d in "${CFG_NODE_DOMAIN}" "${CFG_CAMO_DOMAIN}" "${CFG_CDN_DOMAIN}"; do
+        [ -n "${d}" ] || continue
+        validate_hostname "${d}" || die "域名不合法: ${d}"
+    done
+    if [ -n "${CFG_NODE_DOMAIN}" ] && [ "${CFG_NODE_DOMAIN}" = "${CFG_CAMO_DOMAIN}" ]; then
+        die "节点域名与伪装域名不能相同: ${CFG_NODE_DOMAIN}"
+    fi
+    if [ -n "${CFG_NODE_DOMAIN}" ] && [ "${CFG_NODE_DOMAIN}" = "${CFG_CDN_DOMAIN}" ]; then
+        die "节点域名与 CDN 域名不能相同: ${CFG_NODE_DOMAIN}"
+    fi
+    if [ -n "${CFG_CAMO_DOMAIN}" ] && [ "${CFG_CAMO_DOMAIN}" = "${CFG_CDN_DOMAIN}" ]; then
+        die "伪装域名与 CDN 域名不能相同: ${CFG_CAMO_DOMAIN}"
+    fi
+    if needs_cf_cert; then
+        [ -n "${CFG_TOKEN}" ] \
+            || die "所选功能 (${CFG_FEATURES}) 需要域名证书，缺少 CLOUDFLARE_TOKEN。Token 权限需 Zone Read + Zone DNS Edit（CDN 另需 Origin Rules Edit；Zone Settings Edit 与 Cache Rules Edit 可选，缺了只提示手动设置）。"
+        case "${CFG_TOKEN}" in
+            *[[:space:]]*) die "CLOUDFLARE_TOKEN 含空白字符，请检查是否复制完整。" ;;
+        esac
+        [ -n "${CFG_ZONE}" ] || die "缺少 ZONE_NAME（节点/CDN 主域名，如 example.com）。"
+        validate_hostname "${CFG_ZONE}" || die "ZONE_NAME 不合法: ${CFG_ZONE}"
+    fi
+    if feature_enabled anytls || feature_enabled hy2; then
+        [ -n "${CFG_NODE_DOMAIN}" ] \
+            || die "anytls/hy2 需要节点域名：给 NODE_PREFIX（如 node）或 NODE_DOMAIN。"
+        domain_in_zone "${CFG_NODE_DOMAIN}" "${CFG_ZONE}" \
+            || die "节点域名 (${CFG_NODE_DOMAIN}) 不在主域名 (${CFG_ZONE}) 之下。"
+    fi
+    if feature_enabled cdn; then
+        [ -n "${CFG_CDN_DOMAIN}" ] \
+            || die "cdn 需要 CDN 域名：给 CDN_PREFIX（如 cdn）或 CDN_DOMAIN。"
+        domain_in_zone "${CFG_CDN_DOMAIN}" "${CFG_ZONE}" \
+            || die "CDN 域名 (${CFG_CDN_DOMAIN}) 不在主域名 (${CFG_ZONE}) 之下。"
+    fi
+    if feature_enabled camo; then
+        [ -n "${CFG_CAMO_DOMAIN}" ] \
+            || die "camo 需要伪装域名：给 CAMO_PREFIX（如 www）或 CAMO_DOMAIN。"
+        domain_in_zone "${CFG_CAMO_DOMAIN}" "${CFG_CAMO_ZONE}" \
+            || die "伪装域名 (${CFG_CAMO_DOMAIN}) 不在伪装主域名 (${CFG_CAMO_ZONE}) 之下。"
+    fi
+    if feature_enabled reality; then
+        [ -n "${CFG_REALITY_TARGET}" ] \
+            || die "reality 需要 REALITY_DOMAIN（用户输入的完整域名，脚本不扫描、不验可用性）。"
+        validate_reality_target "${CFG_REALITY_TARGET}"
+    fi
+}
+
+load_input() {
+    local env_file="${SINGBOX_ENV_FILE:-.env}"
+    parse_env_file "${env_file}"
+    reset_cfg
+    CFG_TOKEN="$(input_value CLOUDFLARE_TOKEN)"
+    CFG_ZONE="$(normalize_domain "$(input_value ZONE_NAME)")"
+    CFG_CAMO_ZONE="$(normalize_domain "$(input_value CAMO_ZONE_NAME)")"
+    CFG_NODE_PREFIX="$(normalize_domain "$(input_value NODE_PREFIX)")"
+    CFG_CAMO_PREFIX="$(normalize_domain "$(input_value CAMO_PREFIX)")"
+    CFG_CDN_PREFIX="$(normalize_domain "$(input_value CDN_PREFIX)")"
+    CFG_NODE_DOMAIN="$(normalize_domain "$(input_value NODE_DOMAIN)")"
+    CFG_CAMO_DOMAIN="$(normalize_domain "$(input_value CAMO_DOMAIN)")"
+    CFG_CDN_DOMAIN="$(normalize_domain "$(input_value CDN_DOMAIN)")"
+    CFG_REALITY_TARGET="$(normalize_domain "$(input_value REALITY_DOMAIN)")"
+    [ -n "${CFG_REALITY_TARGET}" ] \
+        || CFG_REALITY_TARGET="$(normalize_domain "$(input_value REALITY_TARGET)")"
+    CFG_PORT="${CLI_PORT:-$(input_value SINGBOX_PORT)}"
+    [ -n "${CFG_PORT}" ] || CFG_PORT="$(input_value NODE_PORT)"
+    [ -n "${CFG_PORT}" ] || CFG_PORT="${DEFAULT_PORT}"
+    validate_port "${CFG_PORT}" || die "节点端口不合法: ${CFG_PORT}（应为 1-65535）。"
+    CFG_PUBLIC_IPV4="$(input_value PUBLIC_IPV4)"
+    CFG_PUBLIC_IPV6="$(input_value PUBLIC_IPV6)"
+    [ -z "${CFG_PUBLIC_IPV4}" ] || validate_ipv4 "${CFG_PUBLIC_IPV4}" \
+        || die "PUBLIC_IPV4 不合法: ${CFG_PUBLIC_IPV4}"
+    [ -z "${CFG_PUBLIC_IPV6}" ] || validate_ipv6 "${CFG_PUBLIC_IPV6}" \
+        || die "PUBLIC_IPV6 不合法: ${CFG_PUBLIC_IPV6}"
+    CFG_NODE_NAME_PREFIX="$(input_value NODE_NAME_PREFIX)"
+    case "${CFG_NODE_NAME_PREFIX}" in
+        *[!A-Za-z0-9_-]*) die "NODE_NAME_PREFIX 不合法: ${CFG_NODE_NAME_PREFIX}（字母/数字/连字符/下划线）" ;;
+    esac
+    CFG_ACME_EMAIL="$(input_value ACME_EMAIL)"
+    CFG_HY2_OBFS="$(input_value HY2_OBFS)"
+    [ -n "${CFG_HY2_OBFS}" ] || CFG_HY2_OBFS=1
+    case "${CFG_HY2_OBFS}" in 0|1) ;; *) die "HY2_OBFS 只能是 0 或 1（默认 1 开混淆）。" ;; esac
+    CFG_SS_PORT="$(input_value SS_PORT)"
+    if [ -n "${CFG_SS_PORT}" ]; then
+        validate_port "${CFG_SS_PORT}" || die "SS_PORT 不合法: ${CFG_SS_PORT}"
+    fi
+    CFG_SS_ALLOW_IP="$(input_value SS_ALLOW_IP)"
+    if [ -n "${CFG_SS_ALLOW_IP}" ] \
+        && ! validate_ipv4 "${CFG_SS_ALLOW_IP}" \
+        && ! validate_ipv6 "${CFG_SS_ALLOW_IP}"; then
+        die "SS_ALLOW_IP 不合法: ${CFG_SS_ALLOW_IP}"
+    fi
+    local pref
+    pref="$(input_value CDN_PREFERRED_DOMAIN)"
+    [ -n "${pref}" ] && CFG_CDN_PREFERRED_DOMAIN="$(normalize_domain "${pref}")"
+    validate_hostname "${CFG_CDN_PREFERRED_DOMAIN}" \
+        || die "CDN_PREFERRED_DOMAIN 不合法: ${CFG_CDN_PREFERRED_DOMAIN}"
+    local features_input="${WITH_FEATURES:-$(input_value FEATURES)}"
+    [ -n "${features_input}" ] \
+        || die "缺少要安装的协议：用 --with reality,anytls,hy2,cdn,ss2022,camo 或 FEATURES 指定（默认一个都不选，至少选一个协议；只选 camo 不算）。"
+    CFG_FEATURES="$(normalize_features "${features_input}")"
+    validate_feature_selection "${CFG_FEATURES}"
+    if feature_enabled cdn; then
+        local origin_spec="${CLI_CDN_ORIGIN_PORT:-$(input_value CDN_ORIGIN_PORT)}"
+        CFG_CDN_ORIGIN_PORT="$(resolve_cdn_origin_port "${origin_spec}")" || return 1
+    fi
+    local p
+    for p in "${CFG_NODE_PREFIX}" "${CFG_CAMO_PREFIX}" "${CFG_CDN_PREFIX}"; do
+        [ -n "${p}" ] || continue
+        validate_prefix "${p}" || die "子域名前缀不合法: ${p}（字母/数字/连字符/点，@ 表示主域名本身）"
+    done
+    derive_domains
+    validate_cfg_domains
+}
+
+write_env_file() {
+    mkdir -p "${ETC_DIR}"
+    chmod 700 "${ETC_DIR}"
+    local tmp="${ENV_PATH}.tmp"
+    umask 077
+    cat > "${tmp}" <<EOF
+STATE_VERSION=${STATE_VERSION}
+SCRIPT_VERSION=${SCRIPT_VERSION}
+CLOUDFLARE_TOKEN=${CFG_TOKEN}
+ZONE_NAME=${CFG_ZONE}
+CAMO_ZONE_NAME=${CFG_CAMO_ZONE}
+SEPARATE_CAMO_ZONE=${CFG_SEPARATE_CAMO_ZONE}
+NODE_PREFIX=${CFG_NODE_PREFIX}
+CAMO_PREFIX=${CFG_CAMO_PREFIX}
+CDN_PREFIX=${CFG_CDN_PREFIX}
+NODE_DOMAIN=${CFG_NODE_DOMAIN}
+CAMO_DOMAIN=${CFG_CAMO_DOMAIN}
+CDN_DOMAIN=${CFG_CDN_DOMAIN}
+FEATURES=${CFG_FEATURES}
+SINGBOX_PORT=${CFG_PORT}
+CDN_ORIGIN_PORT=${CFG_CDN_ORIGIN_PORT}
+CDN_PREFERRED_DOMAIN=${CFG_CDN_PREFERRED_DOMAIN}
+CDN_PATH=${CFG_CDN_PATH}
+REALITY_DOMAIN=${CFG_REALITY_TARGET}
+REALITY_UUID=${CFG_REALITY_UUID}
+REALITY_PRIVATE_KEY_B64=$(b64_encode "${CFG_REALITY_PRIVATE_KEY}")
+REALITY_PUBLIC_KEY=${CFG_REALITY_PUBLIC_KEY}
+REALITY_SHORT_ID=${CFG_REALITY_SHORT_ID}
+HY2_OBFS=${CFG_HY2_OBFS}
+HY2_OBFS_PASSWORD_B64=$(b64_encode "${CFG_HY2_OBFS_PASSWORD}")
+SS_PORT=${CFG_SS_PORT}
+SS_SERVER_PSK_B64=$(b64_encode "${CFG_SS_SERVER_PSK}")
+SS_ALLOW_IP=${CFG_SS_ALLOW_IP}
+PUBLIC_IPV4=${CFG_PUBLIC_IPV4}
+PUBLIC_IPV6=${CFG_PUBLIC_IPV6}
+NODE_NAME_PREFIX=${CFG_NODE_NAME_PREFIX}
+ACME_EMAIL=${CFG_ACME_EMAIL}
+VERSION=${CFG_VERSION}
+USER_CREATED=${CFG_USER_CREATED}
+NGINX_INSTALLED_BY_US=${CFG_NGINX_BY_US}
+SSL_ORIGINAL=${CFG_SSL_ORIGINAL}
+SSL_CHANGED=${CFG_SSL_CHANGED}
+FIREWALL_RULES=${CFG_FIREWALL_RULES}
+EOF
+    chmod 600 "${tmp}"
+    mv "${tmp}" "${ENV_PATH}"
+}
+
+read_env_file() {
+    [ -r "${ENV_PATH}" ] || die "读不到 ${ENV_PATH}，可能尚未安装。先运行: $0 install"
+    reset_cfg
+    local line key value
+    while IFS= read -r line || [ -n "${line}" ]; do
+        case "${line}" in *=*) ;; *) continue ;; esac
+        key="${line%%=*}"; value="${line#*=}"
+        case "${key}" in
+            CLOUDFLARE_TOKEN) CFG_TOKEN="${value}" ;;
+            ZONE_NAME) CFG_ZONE="${value}" ;;
+            CAMO_ZONE_NAME) CFG_CAMO_ZONE="${value}" ;;
+            SEPARATE_CAMO_ZONE) CFG_SEPARATE_CAMO_ZONE="${value}" ;;
+            NODE_PREFIX) CFG_NODE_PREFIX="${value}" ;;
+            CAMO_PREFIX) CFG_CAMO_PREFIX="${value}" ;;
+            CDN_PREFIX) CFG_CDN_PREFIX="${value}" ;;
+            NODE_DOMAIN) CFG_NODE_DOMAIN="${value}" ;;
+            CAMO_DOMAIN) CFG_CAMO_DOMAIN="${value}" ;;
+            CDN_DOMAIN) CFG_CDN_DOMAIN="${value}" ;;
+            FEATURES) CFG_FEATURES="${value}" ;;
+            SINGBOX_PORT) CFG_PORT="${value}" ;;
+            CDN_ORIGIN_PORT) CFG_CDN_ORIGIN_PORT="${value}" ;;
+            CDN_PREFERRED_DOMAIN) CFG_CDN_PREFERRED_DOMAIN="${value}" ;;
+            CDN_PATH) CFG_CDN_PATH="${value}" ;;
+            REALITY_DOMAIN) CFG_REALITY_TARGET="${value}" ;;
+            REALITY_UUID) CFG_REALITY_UUID="${value}" ;;
+            REALITY_PRIVATE_KEY_B64) CFG_REALITY_PRIVATE_KEY="$(b64_decode "${value}")" ;;
+            REALITY_PUBLIC_KEY) CFG_REALITY_PUBLIC_KEY="${value}" ;;
+            REALITY_SHORT_ID) CFG_REALITY_SHORT_ID="${value}" ;;
+            HY2_OBFS) CFG_HY2_OBFS="${value}" ;;
+            HY2_OBFS_PASSWORD_B64) CFG_HY2_OBFS_PASSWORD="$(b64_decode "${value}")" ;;
+            SS_PORT) CFG_SS_PORT="${value}" ;;
+            SS_SERVER_PSK_B64) CFG_SS_SERVER_PSK="$(b64_decode "${value}")" ;;
+            SS_ALLOW_IP) CFG_SS_ALLOW_IP="${value}" ;;
+            PUBLIC_IPV4) CFG_PUBLIC_IPV4="${value}" ;;
+            PUBLIC_IPV6) CFG_PUBLIC_IPV6="${value}" ;;
+            NODE_NAME_PREFIX) CFG_NODE_NAME_PREFIX="${value}" ;;
+            ACME_EMAIL) CFG_ACME_EMAIL="${value}" ;;
+            VERSION) CFG_VERSION="${value}" ;;
+            USER_CREATED) CFG_USER_CREATED="${value}" ;;
+            NGINX_INSTALLED_BY_US) CFG_NGINX_BY_US="${value}" ;;
+            SSL_ORIGINAL) CFG_SSL_ORIGINAL="${value}" ;;
+            SSL_CHANGED) CFG_SSL_CHANGED="${value}" ;;
+            FIREWALL_RULES) CFG_FIREWALL_RULES="${value}" ;;
+        esac
+    done < "${ENV_PATH}"
+    [ -n "${CFG_CDN_PREFERRED_DOMAIN}" ] \
+        || CFG_CDN_PREFERRED_DOMAIN="${DEFAULT_CDN_PREFERRED_DOMAIN}"
+    [ -n "${CFG_CAMO_ZONE}" ] || CFG_CAMO_ZONE="${CFG_ZONE}"
+}
+
+is_installed() {
+    [ -f "${ENV_PATH}" ] && [ -x "${BIN_PATH}" ] \
+        && [ -f "${UNIT_DIR}/singbox-lite.service" ]
+}
+
+has_partial_install() {
+    [ -e "${ENV_PATH}" ] || [ -e "${BIN_PATH}" ] || [ -e "${CONFIG_PATH}" ] \
+        || [ -e "${NGINX_CONF}" ] || [ -e "${UNIT_DIR}/singbox-lite.service" ] \
+        || [ -e "${SHORTCUT_PATH}" ]
+}
+
+install_state() {
+    if is_installed; then
+        printf 'installed'
+    elif has_partial_install; then
+        printf 'partial'
+    else
+        printf 'none'
+    fi
+}
+
+# ---------- 公网 IP / 预检 / 防火墙 ----------
+
+detect_public_ipv4() {
+    if [ -n "${CFG_PUBLIC_IPV4:-}" ]; then
+        printf '%s' "${CFG_PUBLIC_IPV4}"
+        return 0
+    fi
+    local url ip
+    for url in https://api.ipify.org https://icanhazip.com https://ifconfig.me/ip; do
+        ip="$(curl -4 -fsS --noproxy '*' --connect-timeout 5 --max-time 10 \
+            "${url}" 2>/dev/null | tr -d '[:space:]' || true)"
+        if validate_ipv4 "${ip}"; then
+            printf '%s' "${ip}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+detect_public_ipv6() {
+    if [ -n "${CFG_PUBLIC_IPV6:-}" ]; then
+        printf '%s' "${CFG_PUBLIC_IPV6}"
+        return 0
+    fi
+    local url ip
+    for url in https://api6.ipify.org https://icanhazip.com https://ifconfig.me/ip; do
+        ip="$(curl -6 -fsS --noproxy '*' --connect-timeout 5 --max-time 10 \
+            "${url}" 2>/dev/null | tr -d '[:space:]' || true)"
+        if validate_ipv6 "${ip}"; then
+            printf '%s' "${ip}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+detect_public_ip() { detect_public_ipv4; }
+
+preflight() {
+    require_root
+    detect_os
+    require_systemd
+    local arch
+    arch="$(detect_arch "$(uname -m)")" \
+        || die "不支持的架构: $(uname -m)（仅 amd64/arm64）。"
+    printf '%s' "${arch}"
+    local avail_kb
+    avail_kb="$(df -Pk "${PREFIX:-/}" 2>/dev/null | awk 'NR==2 {print $4}')"
+    if [ -n "${avail_kb}" ] && [ "${avail_kb}" -lt 512000 ]; then
+        die "磁盘可用空间不足 500MB（当前约 $((avail_kb / 1024))MB），已停止。"
+    fi
+    # 时钟同步：SS2022/证书/Reality 对时间敏感。
+    if command -v timedatectl >/dev/null 2>&1; then
+        local synced
+        synced="$(timedatectl show -p NTPSynchronized --value 2>/dev/null || printf '')"
+        if [ "${synced}" = "no" ]; then
+            warn "系统时钟未同步（NTP），SS2022/证书可能异常。"
+            if [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ] \
+                && ask_yes_no "现在开启 NTP 时间同步？" y; then
+                timedatectl set-ntp true 2>/dev/null \
+                    || warn "开启 NTP 失败，请手动检查时间同步服务。"
+            fi
+        fi
+    fi
+}
+
+firewall_backend() {
+    if command -v ufw >/dev/null 2>&1 \
+        && ufw status 2>/dev/null | grep -qi '^Status: active'; then
+        printf 'ufw'
+    elif command -v firewall-cmd >/dev/null 2>&1 \
+        && firewall-cmd --state 2>/dev/null | grep -qi '^running'; then
+        printf 'firewalld'
+    else
+        printf ''
+    fi
+}
+
+needed_firewall_rules() {
+    # 输出 "port/proto" 每行一条。
+    if needs_nginx; then printf '%s/tcp\n' "${CFG_PORT}"; fi
+    if feature_enabled cdn; then printf '%s/tcp\n' "${CFG_CDN_ORIGIN_PORT}"; fi
+    if feature_enabled camo; then printf '%s/tcp\n' "${HTTP_PORT}"; fi
+    if feature_enabled hy2; then printf '%s/udp\n' "${CFG_PORT}"; fi
+    if feature_enabled ss2022; then
+        printf '%s/tcp\n' "${CFG_SS_PORT}"
+        printf '%s/udp\n' "${CFG_SS_PORT}"
+    fi
+}
+
+apply_firewall_rules() {
+    # $1: 1=自动放行。记录脚本添加的规则到 CFG_FIREWALL_RULES 供卸载删除。
+    local auto="$1" backend rule port proto
+    backend="$(firewall_backend)"
+    [ -n "${backend}" ] || return 0
+    if [ "${auto}" != "1" ]; then
+        if [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ]; then
+            ask_yes_no "检测到 ${backend} 正在启用，自动放行所需端口？" y \
+                || return 0
+        else
+            return 0
+        fi
+    fi
+    local added=""
+    while IFS= read -r rule; do
+        [ -n "${rule}" ] || continue
+        port="${rule%/*}"; proto="${rule#*/}"
+        case ",${CFG_FIREWALL_RULES}," in
+            *",${backend}:${rule},"*) continue ;;
+        esac
+        if [ "${backend}" = "ufw" ]; then
+            ufw allow "${port}/${proto}" comment 'singbox-lite' >/dev/null 2>&1 \
+                || { warn "ufw 放行 ${rule} 失败，请手动放行。"; continue; }
+        else
+            firewall-cmd --permanent --add-port="${port}/${proto}" >/dev/null 2>&1 \
+                || { warn "firewalld 放行 ${rule} 失败，请手动放行。"; continue; }
+        fi
+        added="${added:+${added},}${backend}:${rule}"
+        log "防火墙: ${backend} 已放行 ${rule}"
+    done <<EOF
+$(needed_firewall_rules | sort -u)
+EOF
+    if [ "${backend}" = "firewalld" ] && [ -n "${added}" ]; then
+        firewall-cmd --reload >/dev/null 2>&1 || true
+    fi
+    if [ -n "${added}" ]; then
+        CFG_FIREWALL_RULES="${CFG_FIREWALL_RULES:+${CFG_FIREWALL_RULES},}${added}"
+    fi
+}
+
+remove_firewall_rules() {
+    [ -n "${CFG_FIREWALL_RULES}" ] || return 0
+    local entry backend rule port proto
+    local IFS=','
+    for entry in ${CFG_FIREWALL_RULES}; do
+        backend="${entry%%:*}"; rule="${entry#*:}"
+        port="${rule%/*}"; proto="${rule#*/}"
+        if [ "${backend}" = "ufw" ] && command -v ufw >/dev/null 2>&1; then
+            ufw delete allow "${port}/${proto}" >/dev/null 2>&1 || true
+        elif [ "${backend}" = "firewalld" ] && command -v firewall-cmd >/dev/null 2>&1; then
+            firewall-cmd --permanent --remove-port="${port}/${proto}" >/dev/null 2>&1 || true
+        fi
+    done
+    if command -v firewall-cmd >/dev/null 2>&1; then
+        firewall-cmd --reload >/dev/null 2>&1 || true
+    fi
+    CFG_FIREWALL_RULES=""
+}
+
+firewall_reminder() {
+    log "防火墙提醒: 请确认云厂商安全组已放行（脚本只能管本机 ufw/firewalld）:"
+    needs_nginx && log "  ${CFG_PORT}/TCP（Reality/AnyTLS/伪装站）"
+    if feature_enabled cdn; then
+        log "  ${CFG_CDN_ORIGIN_PORT}/TCP（CDN 回源，Cloudflare 经 Origin Rule 回源到此端口）"
+    fi
+    feature_enabled camo && log "  ${HTTP_PORT}/TCP（跳转伪装站）"
+    feature_enabled hy2 && log "  ${CFG_PORT}/UDP（Hysteria2）"
+    feature_enabled ss2022 && log "  ${CFG_SS_PORT}/TCP+UDP（SS2022 中转入站）"
+}
+
+# ---------- Cloudflare API ----------
+# Token 经 curl --config 文件传递，不出现在进程命令行；不回显、不写日志。
+
+cf_api_raw() {
+    # $1 方法, $2 路径, $3 body（可空）。成功输出响应并返回 0；
+    # 失败输出响应（可能为空）并返回 1，CF_HTTP_CODE 记录状态码。
+    local method="$1" path="$2" body="${3:-}"
+    local attempt=1 max_attempts=1
+    [ "${method}" = "GET" ] && max_attempts=3
+    local tmp_cfg tmp_out http_code response
+    tmp_cfg="$(mktemp "${TMPDIR:-/tmp}/singbox-lite-cf.XXXXXX")"
+    tmp_out="$(mktemp "${TMPDIR:-/tmp}/singbox-lite-cfout.XXXXXX")"
+    chmod 600 "${tmp_cfg}"
+    printf 'header = "Authorization: Bearer %s"\n' "${CFG_TOKEN}" > "${tmp_cfg}"
+    printf 'header = "Content-Type: application/json"\n' >> "${tmp_cfg}"
+    while :; do
+        local curl_args=(-sS --connect-timeout 10 --max-time 30
+            -K "${tmp_cfg}" -X "${method}" -o "${tmp_out}" -w '%{http_code}')
+        [ -n "${body}" ] && curl_args+=(--data "${body}")
+        http_code="$(curl "${curl_args[@]}" "${CF_API_BASE}${path}" 2>/dev/null \
+            || printf '000')"
+        response="$(cat "${tmp_out}" 2>/dev/null || true)"
+        if [ "${http_code}" = "429" ] || [ "${http_code#5}" != "${http_code}" ]; then
+            if [ "${attempt}" -lt "${max_attempts}" ]; then
+                sleep $((attempt * 2))
+                attempt=$((attempt + 1))
+                continue
+            fi
+        fi
+        break
+    done
+    rm -f "${tmp_cfg}" "${tmp_out}"
+    CF_HTTP_CODE="${http_code}"
+    printf '%s' "${response}"
+    if [ "${http_code}" = "000" ]; then
+        return 1
+    fi
+    printf '%s' "${response}" | jq -e '.success == true' >/dev/null 2>&1
+}
+
+cf_error_text() {
+    # $1: 响应 JSON。输出错误码/信息（不含 Token）。
+    local err
+    err="$(printf '%s' "$1" \
+        | jq -r '.errors[]? | "\(.code): \(.message)"' 2>/dev/null \
+        | head -n 3 | tr '\n' ';' || true)"
+    printf '%s' "${err:-响应无法解析}"
+}
+
+cf_api() {
+    local method="$1" path="$2" body="${3:-}" resp
+    if resp="$(cf_api_raw "${method}" "${path}" "${body}")"; then
+        printf '%s' "${resp}"
+        return 0
+    fi
+    if [ "${CF_HTTP_CODE}" = "000" ]; then
+        die "Cloudflare API 请求失败（网络不通或超时）: ${method} ${path}。检查网络后重试。"
+    fi
+    die "Cloudflare API 错误 (HTTP ${CF_HTTP_CODE}) ${method} ${path}: $(cf_error_text "${resp}")。检查 Token 权限（Zone Read + Zone DNS Edit，CDN 另需 Origin Rules Edit）。"
+}
+
+cf_verify_token() {
+    cf_api_raw GET "/user/tokens/verify" >/dev/null
+}
+
+cf_list_zones() {
+    # 输出全部 zone 的 JSON 数组（分页拉完），同时存 CF_ZONES_JSON。
+    local page=1 all="[]" resp count
+    while :; do
+        resp="$(cf_api GET "/zones?per_page=50&page=${page}")" || return 1
+        count="$(printf '%s' "${resp}" | jq '.result | length')"
+        all="$(printf '%s' "${resp}" | jq -c --argjson all "${all}" \
+            '$all + .result')"
+        [ "${count}" -lt 50 ] && break
+        page=$((page + 1))
+        [ "${page}" -gt 20 ] && break
+    done
+    CF_ZONES_JSON="${all}"
+    printf '%s' "${all}"
+}
+
+cf_zone_id_for() {
+    # $1: zone 名。用已列出的 CF_ZONES_JSON 查，查不到再按名查 API。
+    local id
+    id="$(printf '%s' "${CF_ZONES_JSON}" \
+        | jq -r --arg n "$1" '.[] | select(.name == $n) | .id' | head -n 1)"
+    if [ -z "${id}" ]; then
+        local resp
+        resp="$(cf_api GET "/zones?name=$(url_encode "$1")")"
+        id="$(printf '%s' "${resp}" | jq -r '.result[0].id // empty')"
+    fi
+    [ -n "${id}" ] \
+        || die "在 Cloudflare 找不到 zone: $1（Token 无权访问或域名未托管到 Cloudflare）。"
+    printf '%s' "${id}"
+}
+
+cf_zone_id() { cf_zone_id_for "${CFG_ZONE}"; }
+
+cf_probe_zone() {
+    # $1 zone_id, $2 是否需要 Origin Rules（1/0）。
+    # 分层探针：读 DNS -> 写测试 TXT 再删 -> Origin/Cache 规则列表 -> SSL 设置读。
+    # 必需权限缺失写入 CF_MISSING_PERMISSIONS 并返回 1；
+    # 可选权限（Zone Settings / Cache Rules）缺失写入 CF_OPTIONAL_MISSING 不阻断。
+    local zone_id="$1" need_origin="${2:-0}"
+    CF_MISSING_PERMISSIONS=""
+    CF_OPTIONAL_MISSING=""
+    if ! cf_api_raw GET "/zones/${zone_id}/dns_records?per_page=1" >/dev/null; then
+        CF_MISSING_PERMISSIONS="Zone DNS Read（读 DNS 记录）"
+        return 1
+    fi
+    local probe_name
+    probe_name="_singbox-lite-probe-$(openssl rand -hex 4)"
+    local body resp record_id
+    body="$(jq -cn --arg name "${probe_name}" \
+        '{type:"TXT",name:$name,content:"singbox-lite-probe",ttl:60}')"
+    if resp="$(cf_api_raw POST "/zones/${zone_id}/dns_records" "${body}")"; then
+        record_id="$(printf '%s' "${resp}" | jq -r '.result.id // empty')"
+        [ -n "${record_id}" ] \
+            && cf_api_raw DELETE "/zones/${zone_id}/dns_records/${record_id}" >/dev/null || true
+    else
+        CF_MISSING_PERMISSIONS="Zone DNS Edit（写 DNS 记录，建记录/DDNS/证书 DNS-01 都需要）"
+        return 1
+    fi
+    if [ "${need_origin}" = "1" ]; then
+        if ! cf_api_raw GET "/zones/${zone_id}/rulesets" >/dev/null; then
+            CF_MISSING_PERMISSIONS="Origin Rules Edit（CDN 回源端口改写需要）"
+            return 1
+        fi
+        if ! cf_api_raw GET "/zones/${zone_id}/settings/ssl" >/dev/null; then
+            CF_OPTIONAL_MISSING="${CF_OPTIONAL_MISSING}Zone Settings Edit（自动设 Full Strict 需要，可手动设置）;"
+        fi
+    fi
+    return 0
+}
+
+cf_find_records() {
+    local resp
+    resp="$(cf_api GET "/zones/$1/dns_records?type=$2&name=$(url_encode "$3")&per_page=100")"
+    printf '%s' "${resp}" | jq -c '.result'
+}
+
+cf_check_dns_conflicts() {
+    # $1 zone_id, 其余为域名。CNAME 冲突报错；已有 A/AAAA 提示将更新。
+    local zone_id="$1"; shift
+    local name cname_count a_count aaaa_count
+    for name in "$@"; do
+        [ -n "${name}" ] || continue
+        cname_count="$(cf_find_records "${zone_id}" CNAME "${name}" | jq 'length')"
+        [ "${cname_count}" = "0" ] \
+            || die "${name} 已有 CNAME 记录，与 A/AAAA 记录冲突。请先在 Cloudflare 删除该 CNAME 再重试。"
+        a_count="$(cf_find_records "${zone_id}" A "${name}" | jq 'length')"
+        aaaa_count="$(cf_find_records "${zone_id}" AAAA "${name}" | jq 'length')"
+        if [ "${a_count}" -gt 1 ] || [ "${aaaa_count}" -gt 1 ]; then
+            die "${name} 有多条 A/AAAA 记录（A=${a_count} AAAA=${aaaa_count}），无法确定更新哪条。请在 Cloudflare 清理到每种至多一条再重试。"
+        fi
+        if [ "${a_count}" = "1" ] || [ "${aaaa_count}" = "1" ]; then
+            log "Cloudflare: ${name} 已有 DNS 记录，安装时将更新为本机 IP。"
+        fi
+    done
+}
+
+cf_upsert_record() {
+    # $1 zone_id, $2 type(A/AAAA), $3 域名, $4 IP, $5 proxied
+    local zone_id="$1" rtype="$2" name="$3" ip="$4" proxied_want="${5:-false}"
+    local records count record_id current proxied body
+    records="$(cf_find_records "${zone_id}" "${rtype}" "${name}")"
+    count="$(printf '%s' "${records}" | jq 'length')"
+    body="$(jq -cn --arg type "${rtype}" --arg name "${name}" --arg ip "${ip}" \
+        --argjson proxied "${proxied_want}" \
+        '{type:$type,name:$name,content:$ip,ttl:300,proxied:$proxied}')"
+    if [ "${count}" = "0" ]; then
+        cf_api POST "/zones/${zone_id}/dns_records" "${body}" >/dev/null
+        log "Cloudflare: 已创建 ${rtype} 记录 ${name} -> ${ip}（$([ "${proxied_want}" = "true" ] && printf '橙云' || printf '灰云')）"
+    elif [ "${count}" = "1" ]; then
+        record_id="$(printf '%s' "${records}" | jq -r '.[0].id')"
+        current="$(printf '%s' "${records}" | jq -r '.[0].content')"
+        proxied="$(printf '%s' "${records}" | jq -r '.[0].proxied')"
+        if [ "${current}" = "${ip}" ] && [ "${proxied}" = "${proxied_want}" ]; then
+            log "Cloudflare: ${rtype} 记录 ${name} -> ${ip} 已是最新，未改动"
+        else
+            cf_api PUT "/zones/${zone_id}/dns_records/${record_id}" "${body}" >/dev/null
+            log "Cloudflare: 已更新 ${rtype} 记录 ${name} -> ${ip}（$([ "${proxied_want}" = "true" ] && printf '橙云' || printf '灰云')）"
+        fi
+    else
+        die "${name} 有 ${count} 条 ${rtype} 记录，无法确定更新哪条。请在 Cloudflare 清理到只剩一条再重试。"
+    fi
+}
+
+cf_upsert_a() { cf_upsert_record "$1" A "$2" "$3" "${4:-false}"; }
+
+cf_upsert_domain_ips() {
+    # $1 zone_id, $2 域名, $3 proxied。按本机 v4/v6 建 A/AAAA。
+    local zone_id="$1" name="$2" proxied="${3:-false}"
+    [ -n "${CFG_PUBLIC_IPV4}" ] \
+        && cf_upsert_record "${zone_id}" A "${name}" "${CFG_PUBLIC_IPV4}" "${proxied}"
+    [ -n "${CFG_PUBLIC_IPV6}" ] \
+        && cf_upsert_record "${zone_id}" AAAA "${name}" "${CFG_PUBLIC_IPV6}" "${proxied}"
+    return 0
+}
+
+cf_delete_domain_records() {
+    local zone_id="$1" name="$2" rtype records id
+    for rtype in A AAAA; do
+        records="$(cf_find_records "${zone_id}" "${rtype}" "${name}")"
+        for id in $(printf '%s' "${records}" | jq -r '.[].id'); do
+            cf_api DELETE "/zones/${zone_id}/dns_records/${id}" >/dev/null
+            log "Cloudflare: 已删除 ${rtype} 记录 ${name} (${id})"
+        done
+    done
+}
+
+cf_get_ssl_mode() {
+    local resp
+    resp="$(cf_api_raw GET "/zones/$1/settings/ssl")" || return 1
+    printf '%s' "${resp}" | jq -r '.result.value // empty'
+}
+
+cf_set_ssl_strict() {
+    # $1 zone_id。记录原值（卸载可恢复），尽力设 Full (Strict)。
+    local zone_id="$1" current=""
+    current="$(cf_get_ssl_mode "${zone_id}" || true)"
+    if [ "${current}" = "strict" ]; then
+        log "Cloudflare: zone SSL 模式已是 Full (Strict)。"
+        return 0
+    fi
+    if [ -n "${current}" ] && [ -z "${CFG_SSL_ORIGINAL}" ]; then
+        CFG_SSL_ORIGINAL="${current}"
+    fi
+    warn "将把 zone ${CFG_ZONE} 的 SSL 模式从 ${current:-未知} 改为 Full (Strict)。这是 Zone 级设置，会影响该域名下其他子域名。"
+    if cf_api_raw PATCH "/zones/${zone_id}/settings/ssl" '{"value":"strict"}' >/dev/null; then
+        CFG_SSL_CHANGED=1
+        log "Cloudflare: zone SSL 模式已设为 Full (Strict)（原值 ${CFG_SSL_ORIGINAL:-未知} 已记录，卸载时可恢复）。"
+    else
+        warn "未能自动设置 Cloudflare SSL 模式（Token 可能缺 Zone Settings Edit 权限）。请手动到 Cloudflare 面板 SSL/TLS -> 概述，把加密模式设为 Full (Strict)，否则 CDN 节点回源会失败。"
+    fi
+}
+
+cf_restore_ssl_mode() {
+    local zone_id="$1"
+    [ "${CFG_SSL_CHANGED}" = "1" ] && [ -n "${CFG_SSL_ORIGINAL}" ] || return 0
+    if cf_api_raw PATCH "/zones/${zone_id}/settings/ssl" \
+        "$(jq -cn --arg v "${CFG_SSL_ORIGINAL}" '{value:$v}')" >/dev/null; then
+        log "Cloudflare: zone SSL 模式已恢复为 ${CFG_SSL_ORIGINAL}。"
+        CFG_SSL_CHANGED=0
+    else
+        warn "恢复 zone SSL 模式失败，请手动到 Cloudflare 面板改回 ${CFG_SSL_ORIGINAL}。"
+    fi
+}
+
+# Rulesets 通用增删：只动自己 ref 的规则，保留他人规则。
+cf_ruleset_upsert_rule() {
+    # $1 zone_id, $2 phase, $3 rule JSON（含 ref）
+    local zone_id="$1" phase="$2" rule="$3"
+    local resp ruleset_id rules new_rules body
+    resp="$(cf_api GET "/zones/${zone_id}/rulesets")"
+    ruleset_id="$(printf '%s' "${resp}" | jq -r --arg phase "${phase}" \
+        '.result[] | select(.phase == $phase and .kind == "zone") | .id' | head -n 1)"
+    if [ -z "${ruleset_id}" ]; then
+        body="$(jq -cn --arg phase "${phase}" --argjson rule "${rule}" \
+            '{name:"singbox-lite",kind:"zone",phase:$phase,rules:[$rule]}')"
+        cf_api POST "/zones/${zone_id}/rulesets" "${body}" >/dev/null
+        return 0
+    fi
+    resp="$(cf_api GET "/zones/${zone_id}/rulesets/${ruleset_id}")"
+    rules="$(printf '%s' "${resp}" | jq -c '.result.rules // []')"
+    new_rules="$(printf '%s' "${rules}" | jq -c --argjson rule "${rule}" \
+        '[.[] | select(.ref != $rule.ref)] + [$rule]')"
+    body="$(jq -cn --argjson rules "${new_rules}" '{rules:$rules}')"
+    cf_api PUT "/zones/${zone_id}/rulesets/${ruleset_id}" "${body}" >/dev/null
+}
+
+cf_ruleset_remove_rule() {
+    # $1 zone_id, $2 phase, $3 ref
+    local zone_id="$1" phase="$2" ref="$3"
+    local resp ruleset_id rules new_rules body
+    resp="$(cf_api_raw GET "/zones/${zone_id}/rulesets")" || return 0
+    ruleset_id="$(printf '%s' "${resp}" | jq -r --arg phase "${phase}" \
+        '.result[] | select(.phase == $phase and .kind == "zone") | .id' | head -n 1)"
+    [ -n "${ruleset_id}" ] || return 0
+    resp="$(cf_api GET "/zones/${zone_id}/rulesets/${ruleset_id}")"
+    rules="$(printf '%s' "${resp}" | jq -c '.result.rules // []')"
+    new_rules="$(printf '%s' "${rules}" | jq -c --arg ref "${ref}" \
+        '[.[] | select(.ref != $ref)]')"
+    if [ "$(printf '%s' "${rules}" | jq 'length')" = \
+         "$(printf '%s' "${new_rules}" | jq 'length')" ]; then
+        return 0
+    fi
+    body="$(jq -cn --argjson rules "${new_rules}" '{rules:$rules}')"
+    cf_api PUT "/zones/${zone_id}/rulesets/${ruleset_id}" "${body}" >/dev/null
+    log "Cloudflare: 已删除 singbox-lite 的 ${phase} 规则 (${ref})，其他规则保留。"
+}
+
+cf_set_cdn_rules() {
+    # $1 zone_id。Origin Rule 改回源端口 + Cache Rule 秘密路径绕过缓存。
+    local zone_id="$1" origin_rule cache_rule
+    origin_rule="$(jq -cn --arg host "${CFG_CDN_DOMAIN}" \
+        --argjson port "${CFG_CDN_ORIGIN_PORT}" \
+        '{ref:"singbox_lite_cdn_origin",
+          description:"singbox-lite CDN origin port",
+          expression:("http.host eq \"" + $host + "\""),
+          action:"route",
+          action_parameters:{origin:{port:$port}}}')"
+    cf_ruleset_upsert_rule "${zone_id}" "http_request_origin" "${origin_rule}"
+    log "Cloudflare: Origin Rule 已设置（${CFG_CDN_DOMAIN} 回源端口 ${CFG_CDN_ORIGIN_PORT}，他人规则保留）。"
+    cache_rule="$(jq -cn --arg host "${CFG_CDN_DOMAIN}" --arg path "${CFG_CDN_PATH}" \
+        '{ref:"singbox_lite_cdn_cache",
+          description:"singbox-lite CDN cache bypass",
+          expression:("http.host eq \"" + $host + "\" and http.request.uri.path eq \"" + $path + "\""),
+          action:"set_cache_settings",
+          action_parameters:{cache:false}}')"
+    if (cf_ruleset_upsert_rule "${zone_id}" "http_request_cache_settings" \
+            "${cache_rule}") 2>/dev/null; then
+        log "Cloudflare: Cache Rule 已设置（CDN 秘密路径绕过缓存）。"
+    else
+        warn "未能设置 Cache Rule（Token 可能缺 Cache Rules Edit 权限）。如自建了缓存规则，请对 CDN 秘密路径手动设 Bypass。"
+    fi
+}
+
+cf_remove_cdn_rules() {
+    local zone_id="$1"
+    cf_ruleset_remove_rule "${zone_id}" "http_request_origin" "singbox_lite_cdn_origin"
+    cf_ruleset_remove_rule "${zone_id}" "http_request_cache_settings" "singbox_lite_cdn_cache"
+}
+
+cert_groups() {
+    # 每行: 组名|域名逗号列表|证书路径|私钥路径
+    local node_domains=""
+    if feature_enabled anytls || feature_enabled hy2; then
+        node_domains="${CFG_NODE_DOMAIN}"
+    fi
+    if feature_enabled cdn; then
+        node_domains="${node_domains:+${node_domains},}${CFG_CDN_DOMAIN}"
+    fi
+    if separate_camo_cert; then
+        [ -n "${node_domains}" ] \
+            && printf 'node|%s|%s|%s\n' "${node_domains}" "${CERT_PATH}" "${KEY_PATH}"
+        printf 'camo|%s|%s|%s\n' "${CFG_CAMO_DOMAIN}" "${CAMO_CERT_PATH}" "${CAMO_KEY_PATH}"
+    else
+        local all="${node_domains}"
+        if feature_enabled camo; then
+            all="${CFG_CAMO_DOMAIN}${all:+,${all}}"
+        fi
+        [ -n "${all}" ] && printf 'main|%s|%s|%s\n' "${all}" "${CERT_PATH}" "${KEY_PATH}"
+    fi
+}
+
+cert_domains() {
+    cert_groups | cut -d'|' -f2 | tr ',' '\n'
+}
+
+# ---------- 下载 sing-box / acme.sh / 脚本自身 ----------
+
+parse_release_asset() {
+    awk -v want="$1" '
+        function field_value(line) {
+            sub(/^[^:]*: *"/, "", line); sub(/".*$/, "", line); return line
+        }
+        /"name": *"/ { in_asset = (field_value($0) == want); next }
+        in_asset && /"digest": *"/ {
+            digest = field_value($0); sub(/^sha256:/, "", digest)
+        }
+        in_asset && /"browser_download_url": *"/ { url = field_value($0) }
+        END {
+            if (url != "" && digest != "") { print url " " digest; exit 0 }
+            exit 1
+        }
+    '
+}
+
+download_singbox() {
+    # 官方源下载，GitHub API asset digest (sha256) 校验；默认追最新版。
+    local arch="$1" dest="$2"
+    local api_json tag version asset parsed url digest tarball extract_dir found actual
+    DL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/singbox-lite-dl.XXXXXX")"
+    api_json="${DL_TMP}/release.json"
+    log "查询 sing-box 最新版..."
+    curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 60 \
+        -H 'Accept: application/vnd.github+json' \
+        -o "${api_json}" "${GITHUB_API_LATEST}" \
+        || die "访问 GitHub API 失败，检查网络后重试。"
+    tag="$(jq -r '.tag_name // empty' "${api_json}")"
+    [ -n "${tag}" ] || die "解析 GitHub API 响应失败：找不到 tag_name。"
+    version="${tag#v}"
+    asset="sing-box-${version}-linux-${arch}.tar.gz"
+    parsed="$(parse_release_asset "${asset}" < "${api_json}")" \
+        || die "最新版 ${tag} 里找不到 ${asset} 或其 sha256 digest，已停止（不安装未经校验的二进制）。"
+    url="${parsed%% *}"; digest="${parsed##* }"
+    case "${digest}" in *[!0-9a-f]*|'') die "GitHub API 返回的 digest 格式异常，已停止。" ;; esac
+    [ "${#digest}" -eq 64 ] || die "GitHub API 返回的 digest 长度异常，已停止。"
+    tarball="${DL_TMP}/${asset}"
+    log "下载 sing-box ${tag} (${arch})..."
+    curl -fL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 600 \
+        -o "${tarball}" "${url}" || die "下载失败: ${url}，检查网络后重试。"
+    actual="$(sha256sum "${tarball}" | awk '{print $1}')"
+    [ "${actual}" = "${digest}" ] \
+        || die "sha256 校验不通过（期望 ${digest}，实际 ${actual}），已停止，未安装任何文件。"
+    extract_dir="${DL_TMP}/extract"
+    mkdir -p "${extract_dir}"
+    tar -xzf "${tarball}" -C "${extract_dir}" || die "解压 ${asset} 失败，已停止。"
+    found="$(find "${extract_dir}" -maxdepth 2 -type f -name sing-box | head -n 1)"
+    [ -n "${found}" ] || die "压缩包里找不到 sing-box 二进制，已停止。"
+    chmod +x "${found}"
+    "${found}" version >/dev/null 2>&1 || die "下载的 sing-box 二进制无法运行，已停止。"
+    DOWNLOADED_VERSION="$("${found}" version | head -n 1 | awk '{print $3}')"
+    [ -n "${DOWNLOADED_VERSION}" ] || DOWNLOADED_VERSION="${version}"
+    mkdir -p "$(dirname "${dest}")"
+    cp "${found}" "${dest}"
+    chmod +x "${dest}"
+    rm -rf "${DL_TMP}"; DL_TMP=""
+}
+
+download_acme() {
+    local dest_dir="$1" tarball
+    DL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/singbox-lite-acme.XXXXXX")"
+    tarball="${DL_TMP}/acme.tar.gz"
+    log "下载 acme.sh ${ACME_VERSION}..."
+    curl -fL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 300 \
+        -o "${tarball}" "${ACME_TARBALL_URL}" || die "下载 acme.sh 失败，检查网络后重试。"
+    mkdir -p "${dest_dir}"
+    tar -xzf "${tarball}" -C "${dest_dir}" || die "解压 acme.sh 失败，已停止。"
+    [ -f "${dest_dir}/acme.sh-${ACME_VERSION}/acme.sh" ] \
+        || die "acme.sh 压缩包结构异常，已停止。"
+    [ -f "${dest_dir}/acme.sh-${ACME_VERSION}/dnsapi/dns_cf.sh" ] \
+        || die "acme.sh 缺少 dns_cf 插件，已停止。"
+    rm -rf "${DL_TMP}"; DL_TMP=""
+}
+
+script_version_of() {
+    sed -n 's/^SCRIPT_VERSION="\([^"]*\)".*/\1/p' "$1" | head -n 1
+}
+
+download_script_update() {
+    # $1: 输出路径。来源默认目标仓库 raw 地址，可用 SINGBOX_LITE_UPDATE_URL 覆盖；
+    # SINGBOX_LITE_UPDATE_SHA256 给了就强制校验。
+    local dest="$1" url="${SINGBOX_LITE_UPDATE_URL:-${DEFAULT_UPDATE_URL}}"
+    case "${url}" in
+        https://*) ;;
+        file://*)
+            [ "${SINGBOX_LITE_ALLOW_FILE_UPDATE:-0}" = "1" ] \
+                || die "脚本更新来源必须是 https 地址: ${url}" ;;
+        *) die "脚本更新来源必须是 https 地址: ${url}" ;;
+    esac
+    log "下载脚本更新: ${url}" >&2
+    curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120 \
+        -o "${dest}" "${url}" \
+        || die "下载脚本更新失败，检查网络后重试（仓库 ${REPO_URL}）。"
+    if [ -n "${SINGBOX_LITE_UPDATE_SHA256:-}" ]; then
+        local actual
+        actual="$(sha256sum "${dest}" | awk '{print $1}')"
+        [ "${actual}" = "${SINGBOX_LITE_UPDATE_SHA256}" ] \
+            || die "脚本更新 sha256 校验不通过，已停止，未替换旧脚本。"
+    fi
+    bash -n "${dest}" || die "下载的脚本语法校验失败，已停止，未替换旧脚本。"
+    local new_version
+    new_version="$(script_version_of "${dest}")"
+    [ -n "${new_version}" ] \
+        || die "下载的脚本缺少 SCRIPT_VERSION 标记，已停止，未替换旧脚本。"
+    printf '%s' "${new_version}"
+}
+
+# ---------- 配置生成 ----------
+
+users_json_for() {
+    # $1 协议, $2 凭据字段, $3 是否带 flow。只含绑定该协议的出站。
+    local proto="$1" field="$2" with_flow="${3:-0}"
+    local out="" sep="" name value
+    for name in $(bound_outbounds_for "${proto}"); do
+        value="$(cred_field "${name}" "${field}")"
+        [ -n "${value}" ] \
+            || die "出站 ${name} 绑定了 ${proto} 但缺少凭据，请先修复或重新绑定。"
+        if [ "${field}" = "uuid" ] || [ "${field}" = "cdn_uuid" ]; then
+            out="${out}${sep}
+        { \"name\": \"$(json_escape "${name}")\", \"uuid\": \"$(json_escape "${value}")\"$([ "${with_flow}" = "1" ] && printf ', \"flow\": \"xtls-rprx-vision\"') }"
+        else
+            out="${out}${sep}
+        { \"name\": \"$(json_escape "${name}")\", \"password\": \"$(json_escape "${value}")\" }"
+        fi
+        sep=","
+    done
+    printf '%s' "${out}"
+}
+
+write_singbox_config() {
+    local obfs_block=""
+    if feature_enabled hy2 && [ "${CFG_HY2_OBFS}" = "1" ] \
+        && [ -n "${CFG_HY2_OBFS_PASSWORD}" ]; then
+        obfs_block="\"obfs\": { \"type\": \"salamander\", \"password\": \"$(json_escape "${CFG_HY2_OBFS_PASSWORD}")\" },"
+    fi
+    local relay_block="" route_rules="" name f sep=""
+    for name in $(all_outbound_names); do
+        if [ -n "$(outbound_bindings "${name}")" ]; then
+            route_rules="${route_rules}${sep}
+      { \"auth_user\": [\"$(json_escape "${name}")\"], \"outbound\": \"$(json_escape "${name}")\" }"
+            sep=","
+        fi
+        if [ "${name}" != "direct" ]; then
+            f="${OUTBOUNDS_DIR}/${name}.json"
+            [ -f "${f}" ] || die "缺少出站文件 ${f}，无法生成配置。"
+            relay_block="${relay_block},
+    $(cat "${f}")"
+        fi
+    done
+    local ss_allow_rule=""
+    if feature_enabled ss2022 && [ -n "${CFG_SS_ALLOW_IP}" ]; then
+        local cidr="${CFG_SS_ALLOW_IP}"
+        validate_ipv6 "${cidr}" && cidr="${cidr}/128" || cidr="${cidr}/32"
+        ss_allow_rule="
+      { \"inbound\": [\"ss2022-in\"], \"source_ip_cidr\": [\"${cidr}\"], \"invert\": true, \"action\": \"reject\" },"
+    fi
+
+    local inbounds="" isep=""
+    if feature_enabled reality; then
+        inbounds="${inbounds}${isep}
+    {
+      \"type\": \"vless\",
+      \"tag\": \"vless-reality-in\",
+      \"listen\": \"127.0.0.1\",
+      \"listen_port\": ${INTERNAL_REALITY_PORT},
+      \"users\": [$(users_json_for reality uuid 1)
+      ],
+      \"tls\": {
+        \"enabled\": true,
+        \"server_name\": \"$(json_escape "${CFG_REALITY_TARGET}")\",
+        \"reality\": {
+          \"enabled\": true,
+          \"handshake\": { \"server\": \"$(json_escape "${CFG_REALITY_TARGET}")\", \"server_port\": 443 },
+          \"private_key\": \"$(json_escape "${CFG_REALITY_PRIVATE_KEY}")\",
+          \"short_id\": [\"$(json_escape "${CFG_REALITY_SHORT_ID}")\"]
+        }
+      }
+    }"
+        isep=","
+    fi
+    if feature_enabled anytls; then
+        inbounds="${inbounds}${isep}
+    {
+      \"type\": \"anytls\",
+      \"tag\": \"anytls-in\",
+      \"listen\": \"127.0.0.1\",
+      \"listen_port\": ${INTERNAL_ANYTLS_PORT},
+      \"users\": [$(users_json_for anytls anytls_password)
+      ],
+      \"tls\": {
+        \"enabled\": true,
+        \"server_name\": \"$(json_escape "${CFG_NODE_DOMAIN}")\",
+        \"certificate_path\": \"$(json_escape "${CERT_PATH}")\",
+        \"key_path\": \"$(json_escape "${KEY_PATH}")\"
+      }
+    }"
+        isep=","
+    fi
+    if feature_enabled hy2; then
+        inbounds="${inbounds}${isep}
+    {
+      \"type\": \"hysteria2\",
+      \"tag\": \"hysteria2-in\",
+      \"listen\": \"::\",
+      \"listen_port\": ${CFG_PORT},
+      ${obfs_block}
+      \"users\": [$(users_json_for hy2 hy2_password)
+      ],
+      \"masquerade\": \"https://$(json_escape "${CFG_CAMO_DOMAIN:-${CFG_NODE_DOMAIN}}")\",
+      \"tls\": {
+        \"enabled\": true,
+        \"server_name\": \"$(json_escape "${CFG_NODE_DOMAIN}")\",
+        \"certificate_path\": \"$(json_escape "${CERT_PATH}")\",
+        \"key_path\": \"$(json_escape "${KEY_PATH}")\"
+      }
+    }"
+        isep=","
+    fi
+    if feature_enabled cdn; then
+        inbounds="${inbounds}${isep}
+    {
+      \"type\": \"vless\",
+      \"tag\": \"vless-cdn-in\",
+      \"listen\": \"127.0.0.1\",
+      \"listen_port\": ${INTERNAL_CDN_WS_PORT},
+      \"users\": [$(users_json_for cdn cdn_uuid)
+      ],
+      \"transport\": {
+        \"type\": \"ws\",
+        \"path\": \"$(json_escape "${CFG_CDN_PATH}")\"
+      }
+    }"
+        isep=","
+    fi
+    if feature_enabled ss2022; then
+        inbounds="${inbounds}${isep}
+    {
+      \"type\": \"shadowsocks\",
+      \"tag\": \"ss2022-in\",
+      \"listen\": \"::\",
+      \"listen_port\": ${CFG_SS_PORT},
+      \"method\": \"2022-blake3-aes-128-gcm\",
+      \"password\": \"$(json_escape "${CFG_SS_SERVER_PSK}")\",
+      \"users\": [$(users_json_for ss2022 ss_user_psk)
+      ]
+    }"
+        isep=","
+    fi
+
+    cat > "$1" <<EOF
+{
+  "log": { "level": "warn", "timestamp": true },
+  "inbounds": [${inbounds}
+  ],
+  "outbounds": [
+    { "type": "direct", "tag": "direct" }${relay_block}
+  ],
+  "route": {
+    "rules": [
+      { "ip_cidr": ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+                    "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24",
+                    "192.0.2.0/24", "192.168.0.0/16", "198.51.100.0/24",
+                    "198.18.0.0/15", "203.0.113.0/24", "224.0.0.0/4",
+                    "240.0.0.0/4", "::1/128", "64:ff9b::/96", "100::/64",
+                    "2001:db8::/32", "fc00::/7", "fe80::/10", "ff00::/8"],
+        "action": "reject" },${ss_allow_rule}${route_rules},
+      { "action": "reject" }
+    ],
+    "final": "direct"
+  }
+}
+EOF
+}
+
+nginx_stream_module_line() {
+    if [ -f /etc/nginx/modules-enabled/50-mod-stream.conf ]; then
+        printf 'include /etc/nginx/modules-enabled/50-mod-stream.conf;'
+    elif [ -f /usr/lib/nginx/modules/ngx_stream_module.so ]; then
+        printf 'load_module /usr/lib/nginx/modules/ngx_stream_module.so;'
+    else
+        return 1
+    fi
+}
+
+write_nginx_config() {
+    local module_line
+    module_line="$(nginx_stream_module_line)" \
+        || die "找不到 nginx stream 模块（libnginx-mod-stream 未安装或路径异常），已停止。"
+    local map_lines="" default_backend
+    if needs_cf_cert; then
+        default_backend="127.0.0.1:${INTERNAL_HTTPS_PORT}"
+    elif feature_enabled reality; then
+        default_backend="127.0.0.1:${INTERNAL_REALITY_PORT}"
+    else
+        default_backend="127.0.0.1:${INTERNAL_HTTPS_PORT}"
+    fi
+    if feature_enabled reality; then
+        map_lines="${map_lines}
+        ${CFG_REALITY_TARGET}  127.0.0.1:${INTERNAL_REALITY_PORT};"
+    fi
+    if feature_enabled anytls; then
+        map_lines="${map_lines}
+        ${CFG_NODE_DOMAIN}  127.0.0.1:${INTERNAL_ANYTLS_PORT};"
+    fi
+    if feature_enabled camo; then
+        map_lines="${map_lines}
+        ${CFG_CAMO_DOMAIN}  127.0.0.1:${INTERNAL_HTTPS_PORT};"
+    fi
+    if feature_enabled cdn; then
+        map_lines="${map_lines}
+        ${CFG_CDN_DOMAIN}  127.0.0.1:${INTERNAL_HTTPS_PORT};"
+    fi
+
+    local http_block=""
+    if needs_cf_cert; then
+        local cdn_location=""
+        if feature_enabled cdn; then
+            cdn_location="
+        location = ${CFG_CDN_PATH} {
+            proxy_pass http://127.0.0.1:${INTERNAL_CDN_WS_PORT};
+            proxy_http_version 1.1;
+            proxy_set_header Upgrade \$http_upgrade;
+            proxy_set_header Connection \"upgrade\";
+            proxy_set_header Host \$host;
+            proxy_set_header X-Real-IP \$remote_addr;
+            proxy_read_timeout 1h;
+            proxy_send_timeout 1h;
+        }"
+        fi
+        local security_headers="
+        add_header X-Content-Type-Options \"nosniff\" always;
+        add_header X-Frame-Options \"SAMEORIGIN\" always;
+        add_header Referrer-Policy \"same-origin\" always;
+        add_header Permissions-Policy \"camera=(), microphone=(), geolocation=()\" always;
+        add_header X-Robots-Tag \"noindex, nofollow\" always;
+        add_header Strict-Transport-Security \"max-age=31536000\" always;"
+        local servers=""
+        if separate_camo_cert; then
+            # 分主域名：伪装站与 CDN 各一张证书，SNI 选 server block。
+            servers="
+    server {
+        listen 127.0.0.1:${INTERNAL_HTTPS_PORT} ssl default_server;
+        server_name ${CFG_CAMO_DOMAIN};
+        ssl_certificate ${CAMO_CERT_PATH};
+        ssl_certificate_key ${CAMO_KEY_PATH};
+        ssl_protocols TLSv1.2 TLSv1.3;
+        root ${WEB_ROOT};
+        index index.html;
+        error_page 404 /404.html;${security_headers}
+        location / { try_files \$uri \$uri/ =404; }
+    }"
+            if feature_enabled cdn; then
+                servers="${servers}
+    server {
+        listen 127.0.0.1:${INTERNAL_HTTPS_PORT} ssl;
+        server_name ${CFG_CDN_DOMAIN};
+        ssl_certificate ${CERT_PATH};
+        ssl_certificate_key ${KEY_PATH};
+        ssl_protocols TLSv1.2 TLSv1.3;
+        root ${WEB_ROOT};
+        index index.html;
+        error_page 404 /404.html;${security_headers}
+        location / { try_files \$uri \$uri/ =404; }${cdn_location}
+    }"
+            fi
+        else
+            local server_names="_"
+            [ -n "${CFG_CAMO_DOMAIN}" ] && server_names="${CFG_CAMO_DOMAIN} ${server_names}"
+            [ -n "${CFG_CDN_DOMAIN}" ] && server_names="${CFG_CDN_DOMAIN} ${server_names}"
+            local root_location
+            if feature_enabled camo || feature_enabled cdn; then
+                root_location="
+        root ${WEB_ROOT};
+        index index.html;
+        error_page 404 /404.html;
+        location / { try_files \$uri \$uri/ =404; }"
+            else
+                # 无伪装站：默认 SNI 返回普通 404。
+                root_location="
+        location / { return 404; }"
+            fi
+            servers="
+    server {
+        listen 127.0.0.1:${INTERNAL_HTTPS_PORT} ssl default_server;
+        server_name ${server_names};
+        ssl_certificate ${CERT_PATH};
+        ssl_certificate_key ${KEY_PATH};
+        ssl_protocols TLSv1.2 TLSv1.3;${security_headers}${root_location}${cdn_location}
+    }"
+        fi
+        local redirect_block=""
+        if feature_enabled camo; then
+            redirect_block="
+    server {
+        listen ${HTTP_PORT};
+        listen [::]:${HTTP_PORT};
+        server_name _;
+        return 301 https://${CFG_CAMO_DOMAIN}\$request_uri;
+    }"
+        fi
+        http_block="
+http {
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+    server_tokens off;
+    access_log ${LOG_DIR}/nginx-access.log;
+    client_body_temp_path ${CACHE_DIR}/client_body;
+    proxy_temp_path ${CACHE_DIR}/proxy;
+    fastcgi_temp_path ${CACHE_DIR}/fastcgi;
+    uwsgi_temp_path ${CACHE_DIR}/uwsgi;
+    scgi_temp_path ${CACHE_DIR}/scgi;
+    sendfile on;
+${servers}${redirect_block}
+}"
+    fi
+
+    # CDN 回源端口独立监听（Origin Rule 把回源端口改到这里）；
+    # 与节点端口相同则共用，不重复 listen。
+    local cdn_listen=""
+    if feature_enabled cdn && [ "${CFG_CDN_ORIGIN_PORT}" != "${CFG_PORT}" ]; then
+        cdn_listen="
+        listen ${CFG_CDN_ORIGIN_PORT};
+        listen [::]:${CFG_CDN_ORIGIN_PORT};"
+    fi
+    cat > "$1" <<EOF
+# singbox-lite 专用 nginx 实例，由 install.sh 生成，勿手改（重装会覆盖）。
+${module_line}
+user www-data;
+worker_processes auto;
+pid ${PREFIX}/run/singbox-lite-nginx.pid;
+error_log ${LOG_DIR}/nginx-error.log warn;
+
+events {
+    worker_connections 1024;
+}
+
+stream {
+    map \$ssl_preread_server_name \$singbox_lite_backend {${map_lines}
+        default             ${default_backend};
+    }
+    server {
+        listen ${CFG_PORT};
+        listen [::]:${CFG_PORT};${cdn_listen}
+        ssl_preread on;
+        proxy_pass \$singbox_lite_backend;
+        proxy_connect_timeout 5s;
+        proxy_timeout 1h;
+    }
+}
+${http_block}
+EOF
+}
+
+write_camo_site() {
+    # $1: WEB_ROOT。公司内部门户多页；登录框纯前端演示，
+    # 不收集、不传输任何输入（无表单提交、无网络请求）。
+    local root="$1"
+    mkdir -p "${root}/assets"
+    cat > "${root}/assets/style.css" <<'EOF'
+:root{--ink:#1c2733;--muted:#5b6b7a;--brand:#14539e;--line:#d9e2ec;--bg:#eef2f6}
+*{box-sizing:border-box}body{margin:0;font-family:"PingFang SC","Microsoft YaHei",system-ui,sans-serif;color:var(--ink);background:var(--bg)}
+header{background:#fff;border-bottom:1px solid var(--line)}
+.nav{max-width:1080px;margin:0 auto;padding:14px 20px;display:flex;gap:28px;align-items:center}
+.logo{font-weight:700;font-size:19px;color:var(--brand)}
+.nav a{color:var(--ink);text-decoration:none;font-size:15px}
+.nav a:hover{color:var(--brand)}
+.wrap{max-width:1080px;margin:28px auto;padding:0 20px}
+.grid{display:grid;grid-template-columns:340px 1fr;gap:20px}
+@media(max-width:760px){.grid{grid-template-columns:1fr}}
+.card{background:#fff;border:1px solid var(--line);border-radius:10px;padding:22px}
+.card h2{margin:0 0 14px;font-size:17px}
+label{display:block;font-size:13px;color:var(--muted);margin:12px 0 5px}
+input{width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:15px}
+button{width:100%;margin-top:16px;padding:11px;border:0;border-radius:6px;background:var(--brand);color:#fff;font-size:15px;cursor:pointer}
+.err{display:none;margin-top:12px;padding:9px 12px;background:#fdf0f0;border:1px solid #f0c9c9;border-radius:6px;color:#9c2b2b;font-size:13px}
+ul{margin:0;padding-left:18px;line-height:2}
+a{color:var(--brand);text-decoration:none}a:hover{text-decoration:underline}
+.meta{color:var(--muted);font-size:13px}
+footer{max-width:1080px;margin:10px auto 36px;padding:0 20px;color:var(--muted);font-size:13px;line-height:1.9}
+table{width:100%;border-collapse:collapse;font-size:14px}
+td,th{border-bottom:1px solid var(--line);padding:9px 6px;text-align:left}
+EOF
+    cat > "${root}/assets/app.js" <<'EOF'
+// 内部系统登录页前端校验：统一提示，不发送任何输入。
+document.addEventListener('DOMContentLoaded', function () {
+  var form = document.getElementById('login-form');
+  if (!form) return;
+  form.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var pw = document.getElementById('password');
+    var err = document.getElementById('login-error');
+    if (pw) pw.value = '';
+    if (err) err.style.display = 'block';
+  });
+  var y = document.getElementById('year');
+  if (y) y.textContent = new Date().getFullYear();
+});
+EOF
+    local head='<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/style.css">'
+    local nav='<header><div class="nav"><span class="logo">星桥科技 · 内部工作台</span>
+<a href="/">首页</a><a href="/notice.html">通知公告</a><a href="/systems.html">常用系统</a><a href="/help.html">帮助中心</a></div></header>'
+    local foot='<footer>星桥科技有限公司 信息技术部 · 内部系统，未经授权禁止访问<br>
+服务台：工作日 9:00–18:00 · 分机 8001 · it-helpdesk@example.internal<br>
+&copy; <span id="year"></span> 星桥科技有限公司</footer>
+<script src="/assets/app.js"></script>'
+    cat > "${root}/index.html" <<EOF
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+${head}
+<title>员工登录 - 星桥科技内部工作台</title>
+</head>
+<body>
+${nav}
+<div class="wrap"><div class="grid">
+<section class="card">
+<h2>员工登录</h2>
+<p class="meta">请使用公司统一账号登录。首次登录请先在帮助中心查看账号开通说明。</p>
+<form id="login-form" autocomplete="off">
+<label for="username">工号 / 统一账号</label>
+<input id="username" name="username" type="text" autocomplete="username" placeholder="例如：zhangsan">
+<label for="password">密码</label>
+<input id="password" name="password" type="password" autocomplete="current-password" placeholder="请输入密码">
+<button type="submit">登 录</button>
+<div class="err" id="login-error">账号或密码错误，请核对后重试。连续失败 5 次账号将被锁定 15 分钟。</div>
+</form>
+<p class="meta">忘记密码？请联系服务台重置，或查看<a href="/help.html">帮助中心</a>。</p>
+</section>
+<section class="card">
+<h2>通知公告</h2>
+<ul>
+<li><a href="/notice.html">关于办公网络升级维护的通知</a> <span class="meta">信息技术部</span></li>
+<li><a href="/notice.html">新员工入职账号开通流程更新</a> <span class="meta">人力资源部</span></li>
+<li><a href="/notice.html">差旅报销单据提交规范（2026 版）</a> <span class="meta">财务部</span></li>
+<li><a href="/notice.html">会议室预订系统使用说明</a> <span class="meta">行政部</span></li>
+<li><a href="/notice.html">信息安全提醒：警惕钓鱼邮件</a> <span class="meta">信息技术部</span></li>
+</ul>
+<h2 style="margin-top:26px">常用入口</h2>
+<ul>
+<li><a href="/systems.html">OA 办公系统</a> · <a href="/systems.html">邮件系统</a> · <a href="/systems.html">考勤系统</a></li>
+<li><a href="/systems.html">报销系统</a> · <a href="/systems.html">项目管理</a> · <a href="/systems.html">文档中心</a></li>
+</ul>
+</section>
+</div></div>
+${foot}
+</body>
+</html>
+EOF
+    cat > "${root}/notice.html" <<EOF
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+${head}
+<title>通知公告 - 星桥科技内部工作台</title>
+</head>
+<body>
+${nav}
+<div class="wrap"><section class="card">
+<h2>通知公告</h2>
+<table>
+<tr><th>标题</th><th>发布部门</th><th>日期</th></tr>
+<tr><td>关于办公网络升级维护的通知</td><td>信息技术部</td><td>2026-12-08</td></tr>
+<tr><td>新员工入职账号开通流程更新</td><td>人力资源部</td><td>2026-12-02</td></tr>
+<tr><td>差旅报销单据提交规范（2026 版）</td><td>财务部</td><td>2026-11-25</td></tr>
+<tr><td>会议室预订系统使用说明</td><td>行政部</td><td>2026-11-18</td></tr>
+<tr><td>信息安全提醒：警惕钓鱼邮件</td><td>信息技术部</td><td>2026-11-11</td></tr>
+</table>
+<p style="line-height:1.9">为提升办公网络稳定性，信息技术部计划于近期对核心交换设备进行升级维护。维护期间园区有线与无线网络可能出现短时中断，请各部门提前保存工作文档，避免在维护窗口内安排重要线上会议。如遇网络异常，请联系服务台分机 8001。</p>
+</section></div>
+${foot}
+</body>
+</html>
+EOF
+    cat > "${root}/systems.html" <<EOF
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+${head}
+<title>常用系统 - 星桥科技内部工作台</title>
+</head>
+<body>
+${nav}
+<div class="wrap"><section class="card">
+<h2>常用系统</h2>
+<table>
+<tr><th>系统</th><th>用途</th><th>负责部门</th></tr>
+<tr><td>OA 办公系统</td><td>审批、公文、流程</td><td>信息技术部</td></tr>
+<tr><td>邮件系统</td><td>公司邮箱</td><td>信息技术部</td></tr>
+<tr><td>考勤系统</td><td>打卡、请假、加班</td><td>人力资源部</td></tr>
+<tr><td>报销系统</td><td>差旅与日常报销</td><td>财务部</td></tr>
+<tr><td>项目管理</td><td>任务与里程碑</td><td>研发管理部</td></tr>
+<tr><td>文档中心</td><td>制度与模板</td><td>行政部</td></tr>
+</table>
+<p class="meta">以上系统均需登录后访问。账号权限问题请联系对应负责部门。</p>
+</section></div>
+${foot}
+</body>
+</html>
+EOF
+    cat > "${root}/help.html" <<EOF
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+${head}
+<title>帮助中心 - 星桥科技内部工作台</title>
+</head>
+<body>
+${nav}
+<div class="wrap"><section class="card">
+<h2>帮助中心</h2>
+<ul>
+<li>账号开通：新员工入职后由人力资源部统一开通，初始密码通过短信发送。</li>
+<li>忘记密码：携带工牌到信息技术部服务台重置，或拨打分机 8001 核实身份后重置。</li>
+<li>账号锁定：连续输错密码 5 次锁定 15 分钟，锁定期间请勿反复尝试。</li>
+<li>权限申请：各系统权限由直属主管审批后开通，审批单在 OA 系统提交。</li>
+<li>网络问题：先重启电脑与网线连接，仍异常请记录报错截图联系服务台。</li>
+</ul>
+</section></div>
+${foot}
+</body>
+</html>
+EOF
+    cat > "${root}/404.html" <<EOF
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+${head}
+<title>页面不存在 - 星桥科技内部工作台</title>
+</head>
+<body>
+${nav}
+<div class="wrap"><section class="card">
+<h2>页面不存在</h2>
+<p>您访问的页面可能已下线或地址有误，请返回<a href="/">首页</a>重新进入。</p>
+</section></div>
+${foot}
+</body>
+</html>
+EOF
+    cat > "${root}/robots.txt" <<'EOF'
+User-agent: *
+Disallow: /
+EOF
+    cat > "${root}/favicon.svg" <<'EOF'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="12" fill="#14539e"/><path d="M14 44 L32 16 L50 44 L40 44 L32 30 L24 44 Z" fill="#fff"/></svg>
+EOF
+    chmod -R a+rX "${root}"
+}
+
+write_units() {
+    mkdir -p "${UNIT_DIR}"
+    cat > "${UNIT_DIR}/singbox-lite.service" <<EOF
+[Unit]
+Description=singbox-lite sing-box
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+ExecStart=${BIN_PATH} run -c ${CONFIG_PATH}
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=200
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    cat > "${UNIT_DIR}/singbox-lite-nginx.service" <<EOF
+[Unit]
+Description=singbox-lite nginx (SNI stream + camouflage site)
+After=network-online.target singbox-lite.service
+Wants=network-online.target
+
+[Service]
+Type=forking
+PIDFile=${PREFIX}/run/singbox-lite-nginx.pid
+ExecStartPre=/usr/sbin/nginx -t -c ${NGINX_CONF} -q
+ExecStart=/usr/sbin/nginx -c ${NGINX_CONF}
+ExecReload=/usr/sbin/nginx -c ${NGINX_CONF} -s reload
+ExecStop=/usr/sbin/nginx -c ${NGINX_CONF} -s quit
+Restart=on-failure
+RestartSec=3s
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=200
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    cat > "${UNIT_DIR}/singbox-lite-ddns.service" <<EOF
+[Unit]
+Description=singbox-lite DDNS update (Cloudflare A/AAAA records)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=${OPT_DIR}/install.sh ddns
+EOF
+    cat > "${UNIT_DIR}/singbox-lite-ddns.timer" <<EOF
+[Unit]
+Description=singbox-lite DDNS timer
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+RandomizedDelaySec=30s
+
+[Install]
+WantedBy=timers.target
+EOF
+    cat > "${UNIT_DIR}/singbox-lite-renew.service" <<EOF
+[Unit]
+Description=singbox-lite certificate renewal (acme.sh)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=${OPT_DIR}/install.sh renew-cert
+EOF
+    cat > "${UNIT_DIR}/singbox-lite-renew.timer" <<EOF
+[Unit]
+Description=singbox-lite certificate renewal timer
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+    mkdir -p "$(dirname "${LOGROTATE_PATH}")"
+    cat > "${LOGROTATE_PATH}" <<EOF
+${LOG_DIR}/*.log {
+    weekly
+    rotate 4
+    maxsize 20M
+    compress
+    missingok
+    notifempty
+    copytruncate
+}
+EOF
+}
+
+# ---------- 节点输出 ----------
+
+node_name() {
+    # $1 协议显示名, $2 出站名, $3 后缀（v4/v6/空）
+    local prefix=""
+    [ -n "${CFG_NODE_NAME_PREFIX}" ] && prefix="${CFG_NODE_NAME_PREFIX}-"
+    if [ -n "$3" ]; then
+        printf '%s%s-%s-%s' "${prefix}" "$1" "$2" "$3"
+    else
+        printf '%s%s-%s' "${prefix}" "$1" "$2"
+    fi
+}
+
+print_client_info() {
+    local links="" yaml="" group_names=""
+    local name proto addr suffix display
+    # 直连协议：地址用本机 v4/v6，SNI/Host 仍为域名。
+    for proto in reality anytls hy2 ss2022; do
+        feature_enabled "${proto}" || continue
+        case "${proto}" in
+            reality) display="Reality" ;;
+            anytls) display="AnyTLS" ;;
+            hy2) display="Hy2" ;;
+            ss2022) display="SS2022" ;;
+        esac
+        for name in $(bound_outbounds_for "${proto}"); do
+            local variants=""
+            [ -n "${CFG_PUBLIC_IPV4}" ] && variants="${variants} v4:${CFG_PUBLIC_IPV4}"
+            [ -n "${CFG_PUBLIC_IPV6}" ] && variants="${variants} v6:${CFG_PUBLIC_IPV6}"
+            [ -n "${variants}" ] || variants=" v4:YOUR_SERVER_IP"
+            local variant
+            for variant in ${variants}; do
+                suffix="${variant%%:*}"; addr="${variant#*:}"
+                local link_addr="${addr}" yaml_addr="${addr}"
+                if [ "${suffix}" = "v6" ]; then link_addr="[${addr}]"; fi
+                local nname
+                nname="$(node_name "${display}" "${name}" "${suffix}")"
+                case "${proto}" in
+                    reality)
+                        local uuid
+                        uuid="$(cred_field "${name}" uuid)"
+                        links="${links}
+vless://${uuid}@${link_addr}:${CFG_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${CFG_REALITY_TARGET}&fp=chrome&pbk=${CFG_REALITY_PUBLIC_KEY}&sid=${CFG_REALITY_SHORT_ID}&type=tcp&headerType=none#${nname}"
+                        yaml="${yaml}
+  - name: ${nname}
+    type: vless
+    server: ${yaml_addr}
+    port: ${CFG_PORT}
+    uuid: ${uuid}
+    network: tcp
+    tls: true
+    udp: true
+    flow: xtls-rprx-vision
+    servername: ${CFG_REALITY_TARGET}
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: ${CFG_REALITY_PUBLIC_KEY}
+      short-id: ${CFG_REALITY_SHORT_ID}"
+                        ;;
+                    anytls)
+                        local pw
+                        pw="$(cred_field "${name}" anytls_password)"
+                        links="${links}
+anytls://$(url_encode "${pw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_NODE_DOMAIN}&fp=chrome#${nname}"
+                        yaml="${yaml}
+  - name: ${nname}
+    type: anytls
+    server: ${yaml_addr}
+    port: ${CFG_PORT}
+    password: \"${pw}\"
+    sni: ${CFG_NODE_DOMAIN}
+    client-fingerprint: chrome
+    udp: true"
+                        ;;
+                    hy2)
+                        local hpw
+                        hpw="$(cred_field "${name}" hy2_password)"
+                        if [ "${CFG_HY2_OBFS}" = "1" ] && [ -n "${CFG_HY2_OBFS_PASSWORD}" ]; then
+                            links="${links}
+hysteria2://$(url_encode "${hpw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_NODE_DOMAIN}&obfs=salamander&obfs-password=$(url_encode "${CFG_HY2_OBFS_PASSWORD}")#${nname}"
+                        else
+                            links="${links}
+hysteria2://$(url_encode "${hpw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_NODE_DOMAIN}#${nname}"
+                        fi
+                        yaml="${yaml}
+  - name: ${nname}
+    type: hysteria2
+    server: ${yaml_addr}
+    port: ${CFG_PORT}
+    password: \"${hpw}\"
+    sni: ${CFG_NODE_DOMAIN}"
+                        if [ "${CFG_HY2_OBFS}" = "1" ] && [ -n "${CFG_HY2_OBFS_PASSWORD}" ]; then
+                            yaml="${yaml}
+    obfs: salamander
+    obfs-password: \"${CFG_HY2_OBFS_PASSWORD}\""
+                        fi
+                        ;;
+                    ss2022)
+                        local ss_user ss_userinfo
+                        ss_user="$(cred_field "${name}" ss_user_psk)"
+                        ss_userinfo="$(printf '%s' \
+                            "2022-blake3-aes-128-gcm:${CFG_SS_SERVER_PSK}:${ss_user}" \
+                            | openssl base64 -A | tr '+/' '-_' | tr -d '=')"
+                        links="${links}
+ss://${ss_userinfo}@${link_addr}:${CFG_SS_PORT}#${nname}"
+                        yaml="${yaml}
+  - name: ${nname}
+    type: ss
+    server: ${yaml_addr}
+    port: ${CFG_SS_PORT}
+    cipher: 2022-blake3-aes-128-gcm
+    password: \"${CFG_SS_SERVER_PSK}:${ss_user}\"
+    udp: true"
+                        ;;
+                esac
+                group_names="${group_names}
+      - ${nname}"
+            done
+        done
+    done
+    # CDN：统一优选域名:443，SNI/Host 为用户 CDN 域名。
+    if feature_enabled cdn; then
+        for name in $(bound_outbounds_for cdn); do
+            local cdn_uuid enc_path nname
+            cdn_uuid="$(cred_field "${name}" cdn_uuid)"
+            enc_path="$(url_encode "${CFG_CDN_PATH}")"
+            nname="$(node_name CDN "${name}" "")"
+            links="${links}
+vless://${cdn_uuid}@${CFG_CDN_PREFERRED_DOMAIN}:443?encryption=none&security=tls&sni=${CFG_CDN_DOMAIN}&fp=chrome&type=ws&host=${CFG_CDN_DOMAIN}&path=${enc_path}#${nname}"
+            yaml="${yaml}
+  - name: ${nname}
+    type: vless
+    server: ${CFG_CDN_PREFERRED_DOMAIN}
+    port: 443
+    uuid: ${cdn_uuid}
+    network: ws
+    tls: true
+    udp: true
+    servername: ${CFG_CDN_DOMAIN}
+    client-fingerprint: chrome
+    ws-opts:
+      path: \"${CFG_CDN_PATH}\"
+      headers:
+        Host: ${CFG_CDN_DOMAIN}"
+            group_names="${group_names}
+      - ${nname}"
+        done
+    fi
+
+    cat <<EOF
+
+==================== 节点池 ====================
+功能: ${CFG_FEATURES}
+出站绑定:
+EOF
+    for name in $(all_outbound_names); do
+        printf '  %s -> %s\n' "${name}" "$(outbound_bindings "${name}")"
+    done
+    printf '只列实际绑定的组合；选哪个节点，流量就从哪个出站出去。\n'
+    printf '服务器地址为本机 IP（v4/v6 分开出节点），SNI/Host 为域名。\n'
+    feature_enabled camo && printf '伪装站: https://%s/\n' "${CFG_CAMO_DOMAIN}"
+    feature_enabled reality && printf 'Reality SNI: %s（域名能不能用请导入节点实测）\n' "${CFG_REALITY_TARGET}"
+    if feature_enabled cdn; then
+        printf 'CDN 节点: %s:443（优选域名，SNI/Host 为 %s；回源端口 %s）\n' \
+            "${CFG_CDN_PREFERRED_DOMAIN}" "${CFG_CDN_DOMAIN}" "${CFG_CDN_ORIGIN_PORT}"
+    fi
+    cat <<EOF
+
+--- 节点链接 ---${links}
+
+--- Clash Verge (Mihomo) YAML 片段 ---
+proxies:${yaml}
+proxy-groups:
+  - name: Singbox-Lite
+    type: select
+    proxies:${group_names}
+
+导入说明:
+- Clash Verge: YAML 片段加进配置（Mihomo 需较新版本）。
+- v2rayN / Shadowrocket / Anywhere: 导入节点链接（需较新版本）。
+- 地址用 IP、SNI 用域名，做链式代理时不用解析入口域名。
+EOF
+    if feature_enabled ss2022; then
+        printf '\n--- 中转 outbound JSON（复制到入口机，add-outbound 时选绑定节点）---\n'
+        for name in $(bound_outbounds_for ss2022); do
+            local variant addr suffix
+            local variants=""
+            [ -n "${CFG_PUBLIC_IPV4}" ] && variants="${variants} v4:${CFG_PUBLIC_IPV4}"
+            [ -n "${CFG_PUBLIC_IPV6}" ] && variants="${variants} v6:${CFG_PUBLIC_IPV6}"
+            [ -n "${variants}" ] || variants=" v4:YOUR_SERVER_IP"
+            for variant in ${variants}; do
+                suffix="${variant%%:*}"; addr="${variant#*:}"
+                printf '# 出站 %s（%s 地址）\n' "${name}" "${suffix}"
+                cat <<EOF
+{
+  "type": "shadowsocks",
+  "server": "${addr}",
+  "server_port": ${CFG_SS_PORT},
+  "method": "2022-blake3-aes-128-gcm",
+  "password": "${CFG_SS_SERVER_PSK}:$(cred_field "${name}" ss_user_psk)"
+}
+EOF
+            done
+        done
+    fi
+    printf '====================================================\n'
+}
+
+save_client_info() {
+    mkdir -p "${ETC_DIR}"
+    print_client_info > "${NODES_PATH}.tmp"
+    chmod 600 "${NODES_PATH}.tmp"
+    mv "${NODES_PATH}.tmp" "${NODES_PATH}"
+}
+
+status_summary() {
+    printf 'singbox-lite 脚本 %s / sing-box %s\n' \
+        "${SCRIPT_VERSION}" "${CFG_VERSION:-未知}"
+    printf '已装协议: %s\n' "${CFG_FEATURES}"
+    local name
+    for name in $(all_outbound_names); do
+        printf '出站 %s 绑定: %s\n' "${name}" "$(outbound_bindings "${name}")"
+    done
+    printf '节点端口: %s  本机 IPv4: %s  IPv6: %s\n' \
+        "${CFG_PORT}" "${CFG_PUBLIC_IPV4:-无}" "${CFG_PUBLIC_IPV6:-无}"
+    [ -n "${CFG_NODE_DOMAIN}" ] && printf '节点域名: %s\n' "${CFG_NODE_DOMAIN}"
+    [ -n "${CFG_CAMO_DOMAIN}" ] && printf '伪装域名: %s\n' "${CFG_CAMO_DOMAIN}"
+    [ -n "${CFG_CDN_DOMAIN}" ] && printf 'CDN 域名: %s（回源端口 %s，优选 %s:443）\n' \
+        "${CFG_CDN_DOMAIN}" "${CFG_CDN_ORIGIN_PORT}" "${CFG_CDN_PREFERRED_DOMAIN}"
+    local svc
+    for svc in singbox-lite.service singbox-lite-nginx.service \
+               singbox-lite-ddns.timer singbox-lite-renew.timer; do
+        printf '%s: %s\n' "${svc}" \
+            "$(systemctl is-active "${svc}" 2>/dev/null || printf '未知')"
+    done
+    local cert
+    for cert in "${CERT_PATH}" "${CAMO_CERT_PATH}"; do
+        if [ -f "${cert}" ]; then
+            printf '证书 %s 到期: %s\n' "$(basename "${cert}")" \
+                "$(openssl x509 -in "${cert}" -noout -enddate 2>/dev/null | cut -d= -f2)"
+        fi
+    done
+    [ -f "${DDNS_STATUS_PATH}" ] \
+        && printf 'DDNS 上次结果: %s\n' "$(cat "${DDNS_STATUS_PATH}")"
+    [ -f "${RENEW_STATUS_PATH}" ] \
+        && printf '证书续期上次结果: %s\n' "$(cat "${RENEW_STATUS_PATH}")"
+    printf '日志: journalctl -u singbox-lite -u singbox-lite-nginx\n'
+    # IP 变化提示（探测失败不吵）
+    local now4 now6
+    now4="$(detect_public_ipv4 2>/dev/null || true)"
+    now6="$(detect_public_ipv6 2>/dev/null || true)"
+    if { [ -n "${now4}" ] && [ "${now4}" != "${CFG_PUBLIC_IPV4}" ]; } \
+        || { [ -n "${now6}" ] && [ "${now6}" != "${CFG_PUBLIC_IPV6}" ]; }; then
+        warn "公网 IP 已变化（现 IPv4=${now4:-无} IPv6=${now6:-无}），DDNS 会更新 DNS，节点链接地址需重新导入（查看现有节点）。"
+    fi
+}
+
+# ---------- 变更事务（备份/回滚） ----------
+
+begin_change() {
+    make_tmp
+    CHANGE_BACKUP="${TMP_DIR}/change-backup"
+    rm -rf "${CHANGE_BACKUP}"
+    mkdir -p "${CHANGE_BACKUP}"
+    [ -d "${ETC_DIR}" ] && cp -a "${ETC_DIR}" "${CHANGE_BACKUP}/etc"
+    [ -d "${WEB_ROOT}" ] && cp -a "${WEB_ROOT}" "${CHANGE_BACKUP}/web"
+    mkdir -p "${CHANGE_BACKUP}/units"
+    local u
+    for u in "${UNIT_DIR}"/singbox-lite*; do
+        [ -e "${u}" ] && cp -a "${u}" "${CHANGE_BACKUP}/units/"
+    done
+    return 0
+}
+
+rollback_change() {
+    [ -n "${CHANGE_BACKUP}" ] && [ -d "${CHANGE_BACKUP}" ] || return 0
+    warn "变更失败，正在回滚旧配置..."
+    if [ -d "${CHANGE_BACKUP}/etc" ]; then
+        rm -rf "${ETC_DIR}"
+        cp -a "${CHANGE_BACKUP}/etc" "${ETC_DIR}"
+    fi
+    if [ -d "${CHANGE_BACKUP}/web" ]; then
+        rm -rf "${WEB_ROOT}"
+        cp -a "${CHANGE_BACKUP}/web" "${WEB_ROOT}"
+    fi
+    systemctl restart singbox-lite.service >/dev/null 2>&1 || true
+    systemctl reload singbox-lite-nginx.service >/dev/null 2>&1 || true
+    CHANGE_BACKUP=""
+}
+
+finish_change() {
+    # 重生成配置、校验、重启；失败回滚并 die。
+    local ok=1
+    mkdir -p "${ETC_DIR}" "${OUTBOUNDS_DIR}" "${CREDENTIALS_DIR}" \
+        "${WEB_ROOT}" "${LOG_DIR}" "${CACHE_DIR}" "${UNIT_DIR}" \
+        "${PREFIX}/run" || ok=0
+    write_singbox_config "${CONFIG_PATH}" || ok=0
+    if [ "${ok}" -eq 1 ]; then
+        chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" 2>/dev/null || true
+        chmod 600 "${CONFIG_PATH}" || ok=0
+    fi
+    if [ "${ok}" -eq 1 ] && needs_nginx; then
+        write_nginx_config "${NGINX_CONF}" || ok=0
+        chmod 644 "${NGINX_CONF}" 2>/dev/null || true
+        if feature_enabled camo || feature_enabled cdn; then
+            write_camo_site "${WEB_ROOT}" || ok=0
+        fi
+    fi
+    if [ "${ok}" -eq 1 ]; then
+        write_units || ok=0
+        write_env_file || ok=0
+    fi
+    if [ "${ok}" -eq 1 ] && needs_nginx; then
+        /usr/sbin/nginx -t -c "${NGINX_CONF}" -q || ok=0
+    fi
+    if [ "${ok}" -eq 1 ]; then
+        "${BIN_PATH}" check -c "${CONFIG_PATH}" || ok=0
+    fi
+    if [ "${ok}" -eq 1 ]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl restart singbox-lite.service || ok=0
+        systemctl is-active --quiet singbox-lite.service || ok=0
+    fi
+    if [ "${ok}" -eq 1 ]; then
+        if needs_nginx; then
+            systemctl enable --now singbox-lite-nginx.service >/dev/null 2>&1 || ok=0
+            systemctl reload singbox-lite-nginx.service >/dev/null 2>&1 || ok=0
+        else
+            systemctl disable --now singbox-lite-nginx.service >/dev/null 2>&1 || true
+        fi
+        if needs_cf_cert; then
+            systemctl enable --now singbox-lite-ddns.timer \
+                singbox-lite-renew.timer >/dev/null 2>&1 || true
+        else
+            systemctl disable --now singbox-lite-ddns.timer \
+                singbox-lite-renew.timer >/dev/null 2>&1 || true
+        fi
+    fi
+    if [ "${ok}" -ne 1 ]; then
+        rollback_change
+        die "变更失败，已回滚旧配置。用 journalctl -u singbox-lite -u singbox-lite-nginx 查看原因。"
+    fi
+    CHANGE_BACKUP=""
+    save_client_info
+}
+
+rollback_install() {
+    warn "安装失败，正在清理本次安装写入的本机文件..."
+    systemctl disable --now singbox-lite.service singbox-lite-nginx.service \
+        singbox-lite-ddns.timer singbox-lite-renew.timer >/dev/null 2>&1 || true
+    rm -f "${UNIT_DIR}/singbox-lite.service" "${UNIT_DIR}/singbox-lite-nginx.service" \
+        "${UNIT_DIR}/singbox-lite-ddns.service" "${UNIT_DIR}/singbox-lite-ddns.timer" \
+        "${UNIT_DIR}/singbox-lite-renew.service" "${UNIT_DIR}/singbox-lite-renew.timer" \
+        "${LOGROTATE_PATH}" "${SHORTCUT_PATH}"
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    remove_firewall_rules
+    local d
+    for d in "${OPT_DIR}" "${ETC_DIR}" "${WEB_ROOT}" "${LOG_DIR}" "${CACHE_DIR}"; do
+        case "${d}" in */singbox-lite) rm -rf "${d}" ;; esac
+    done
+    if [ "${CREATED_USER}" -eq 1 ] && id "${SERVICE_USER}" >/dev/null 2>&1; then
+        userdel "${SERVICE_USER}" >/dev/null 2>&1 || true
+    fi
+    warn "本机已清理。Cloudflare DNS 记录/Origin Rule 与已签证书是外部副作用，未回滚（证书计入 LE 限流）。"
+}
+
+on_exit_trap() {
+    local rc=$?
+    if [ "${INSTALL_ARMED}" -eq 1 ] && [ "${INSTALL_OK}" -ne 1 ]; then
+        rollback_install
+    elif [ -n "${CHANGE_BACKUP}" ] && [ "${rc}" -ne 0 ]; then
+        rollback_change
+    fi
+    cleanup_tmp
+    return 0
+}
+
+# ---------- 证书 ----------
+
+issue_certs() {
+    # 按 cert_groups 签发（分主域名时两张）。acme.sh 须已装到 ACME_HOME。
+    local group domains cert key first d
+    while IFS='|' read -r group domains cert key; do
+        [ -n "${group}" ] || continue
+        local args=()
+        first=""
+        local IFS=','
+        for d in ${domains}; do
+            args+=(-d "${d}")
+            [ -n "${first}" ] || first="${d}"
+        done
+        unset IFS
+        log "签发证书（${group}，DNS-01，SAN: ${domains}）..."
+        log "提示: Let's Encrypt 同一组域名 7 天最多签 5 张，勿反复重装/增删证书类功能。"
+        CF_Token="${CFG_TOKEN}" "${ACME_HOME}/acme.sh" --issue \
+            --home "${ACME_HOME}" "${args[@]}" \
+            --dns dns_cf --server letsencrypt --keylength ec-256 --force \
+            || die "证书签发失败（${group}: ${domains}）。常见原因: Token 权限不足（需 Zone Read + Zone DNS Edit）、域名不在该 zone、Let's Encrypt 限流（同一组域名 168 小时最多 5 张）。"
+        local reload_cmd="systemctl reload singbox-lite-nginx.service 2>/dev/null || true; systemctl restart singbox-lite.service 2>/dev/null || true"
+        "${ACME_HOME}/acme.sh" --install-cert --home "${ACME_HOME}" \
+            -d "${first}" \
+            --fullchain-file "${cert}" --key-file "${key}" \
+            --reloadcmd "${reload_cmd}" >/dev/null \
+            || die "证书安装到 ${ETC_DIR} 失败。"
+        chmod 644 "${cert}"
+        chmod 600 "${key}"
+        if [ "${group}" != "camo" ]; then
+            chown "${SERVICE_USER}:${SERVICE_USER}" "${key}" 2>/dev/null || true
+        else
+            chown root:root "${key}" 2>/dev/null || true
+        fi
+    done <<EOF
+$(cert_groups)
+EOF
+}
+
+ensure_acme() {
+    [ -x "${ACME_HOME}/acme.sh" ] && return 0
+    make_tmp
+    download_acme "${TMP_DIR}/acme-src"
+    local src="${TMP_DIR}/acme-src/acme.sh-${ACME_VERSION}/acme.sh"
+    if [ -n "${CFG_ACME_EMAIL}" ]; then
+        "${src}" --install --home "${ACME_HOME}" --nocron --noprofile \
+            -m "${CFG_ACME_EMAIL}" >/dev/null || die "acme.sh 安装失败。"
+    else
+        "${src}" --install --home "${ACME_HOME}" --nocron --noprofile >/dev/null \
+            || die "acme.sh 安装失败。"
+    fi
+    chmod 700 "${ACME_HOME}"
+    "${ACME_HOME}/acme.sh" --set-default-ca --server letsencrypt \
+        --home "${ACME_HOME}" >/dev/null || die "acme.sh 设置默认 CA 失败。"
+}
+
+ensure_apt_deps() {
+    local nginx_preexisting=0
+    if needs_nginx; then
+        if dpkg-query -W -f='${Status}' nginx 2>/dev/null \
+            | grep -q 'install ok installed'; then
+            nginx_preexisting=1
+        fi
+        if systemctl is-active --quiet nginx.service 2>/dev/null; then
+            # 已有 nginx 不强占：只在它占了我们要用的端口时拒绝。
+            local p
+            for p in "${CFG_PORT}" "${HTTP_PORT}" "${CFG_CDN_ORIGIN_PORT}"; do
+                [ -n "${p}" ] || continue
+                if port_in_use "${p}"; then
+                    die "系统 nginx.service 正在运行且占用端口 ${p}。已停止，未改动它。请先释放该端口、停掉系统 nginx，或换节点端口后重试。"
+                fi
+            done
+            log "检测到系统 nginx 正在运行（未占用所需端口），不改动它的配置。"
+        fi
+    fi
+    log "apt 安装依赖..."
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq || die "apt-get update 失败，检查网络/软件源后重试。"
+    if needs_nginx; then
+        apt-get install -y -qq nginx libnginx-mod-stream curl ca-certificates \
+            openssl jq tar iproute2 logrotate >/dev/null \
+            || die "apt 安装依赖失败，检查网络/软件源后重试。"
+        if [ "${nginx_preexisting}" -eq 0 ]; then
+            CFG_NGINX_BY_US=1
+            systemctl stop nginx.service >/dev/null 2>&1 || true
+            systemctl disable nginx.service >/dev/null 2>&1 || true
+        fi
+        nginx_stream_module_line >/dev/null \
+            || die "nginx stream 模块不可用（libnginx-mod-stream 未正确安装），已停止。"
+    else
+        apt-get install -y -qq curl ca-certificates openssl jq tar iproute2 \
+            logrotate >/dev/null \
+            || die "apt 安装依赖失败，检查网络/软件源后重试。"
+    fi
+}
+
+check_install_ports() {
+    if needs_nginx; then
+        check_port_free "${CFG_PORT}" tcp "nginx SNI 分流"
+        check_port_free "${INTERNAL_ANYTLS_PORT}" tcp "AnyTLS 内部入站"
+        check_port_free "${INTERNAL_REALITY_PORT}" tcp "Reality 内部入站"
+        check_port_free "${INTERNAL_HTTPS_PORT}" tcp "伪装站 HTTPS 内部"
+        check_port_free "${INTERNAL_CDN_WS_PORT}" tcp "CDN WS 内部入站"
+    fi
+    if feature_enabled cdn && [ "${CFG_CDN_ORIGIN_PORT}" != "${CFG_PORT}" ]; then
+        check_port_free "${CFG_CDN_ORIGIN_PORT}" tcp "CDN 回源"
+    fi
+    feature_enabled camo && check_port_free "${HTTP_PORT}" tcp "80 跳转"
+    feature_enabled hy2 && check_port_free "${CFG_PORT}" udp "Hysteria2"
+    if feature_enabled ss2022; then
+        check_port_free "${CFG_SS_PORT}" tcp "SS2022 入站"
+        check_port_free "${CFG_SS_PORT}" udp "SS2022 入站"
+    fi
+}
+
+prepare_secrets() {
+    # $1: sing-box 二进制路径（生成 Reality 密钥用）
+    if feature_enabled hy2 && [ "${CFG_HY2_OBFS}" = "1" ] \
+        && [ -z "${CFG_HY2_OBFS_PASSWORD}" ]; then
+        CFG_HY2_OBFS_PASSWORD="$(gen_password)"
+    fi
+    if [ "${CFG_HY2_OBFS}" != "1" ]; then
+        CFG_HY2_OBFS_PASSWORD=""
+    fi
+    if feature_enabled cdn && [ -z "${CFG_CDN_PATH}" ]; then
+        CFG_CDN_PATH="/$(openssl rand -hex 16)"
+    fi
+    if feature_enabled ss2022; then
+        [ -n "${CFG_SS_SERVER_PSK}" ] \
+            || CFG_SS_SERVER_PSK="$(openssl rand -base64 16 | tr -d '\n')"
+        if [ -z "${CFG_SS_PORT}" ]; then
+            CFG_SS_PORT="$(pick_free_ss_port)" \
+                || die "随机 SS2022 端口多次冲突，请用 SS_PORT 手动指定。"
+        fi
+    fi
+    if feature_enabled reality && [ -z "${CFG_REALITY_PRIVATE_KEY}" ]; then
+        local keypair
+        keypair="$("$1" generate reality-keypair)" \
+            || die "生成 Reality 密钥对失败。"
+        CFG_REALITY_PRIVATE_KEY="$(printf '%s\n' "${keypair}" \
+            | sed -n 's/^PrivateKey:[[:space:]]*//p')"
+        CFG_REALITY_PUBLIC_KEY="$(printf '%s\n' "${keypair}" \
+            | sed -n 's/^PublicKey:[[:space:]]*//p')"
+        [ -n "${CFG_REALITY_PRIVATE_KEY}" ] && [ -n "${CFG_REALITY_PUBLIC_KEY}" ] \
+            || die "解析 Reality 密钥对失败。"
+        CFG_REALITY_UUID="$("$1" generate uuid)" || die "生成 UUID 失败。"
+        CFG_REALITY_SHORT_ID="$(openssl rand -hex 8)"
+    fi
+}
+
+install_pending_outbounds() {
+    local i name file bindings otype
+    for i in "${!PENDING_OUTBOUND_NAMES[@]}"; do
+        name="${PENDING_OUTBOUND_NAMES[${i}]}"
+        file="${PENDING_OUTBOUND_FILES[${i}]}"
+        bindings="${PENDING_OUTBOUND_BINDINGS[${i}]}"
+        otype="$(validate_outbound_json "${file}")"
+        jq --arg tag "${name}" '.tag = $tag' "${file}" > "${TMP_DIR}/ob-${name}.json"
+        install -m 0600 "${TMP_DIR}/ob-${name}.json" "${OUTBOUNDS_DIR}/${name}.json"
+        local normalized_bindings
+        normalized_bindings="$(normalize_bindings "${bindings}")" \
+            || die "绑定协议不合法，已取消。"
+        gen_credentials "${name}" "${normalized_bindings}"
+        log "中转出站 ${name}（${otype}）绑定: $(outbound_bindings "${name}")；$(outbound_udp_note "${otype}")"
+    done
+}
+
+parse_cli_outbound_specs() {
+    # --outbound name=file:reality,anytls（可重复）
+    PENDING_OUTBOUND_NAMES=()
+    PENDING_OUTBOUND_FILES=()
+    PENDING_OUTBOUND_BINDINGS=()
+    local spec name rest file bindings
+    for spec in "${CLI_OUTBOUND_SPECS[@]:-}"; do
+        [ -n "${spec}" ] || continue
+        name="${spec%%=*}"; rest="${spec#*=}"
+        file="${rest%:*}"; bindings="${rest##*:}"
+        if [ "${file}" = "${rest}" ] || [ -z "${bindings}" ]; then
+            die "--outbound 格式应为 name=file:协议列表，如 --outbound relay-hk=hk.json:reality,anytls（或 :all）。"
+        fi
+        validate_outbound_name "${name}" \
+            || die "出站名字不合法: ${name}（不能是 direct）。"
+        [ -r "${file}" ] || die "读不到出站文件: ${file}"
+        PENDING_OUTBOUND_NAMES+=("${name}")
+        PENDING_OUTBOUND_FILES+=("${file}")
+        PENDING_OUTBOUND_BINDINGS+=("${bindings}")
+    done
+}
+
+# ---------- 交互输入 ----------
+
+prompt_token_and_zones() {
+    # 提前输入 CF API：验证 -> 列域名。权限不足指出缺哪项，y/n 继续，
+    # y 可选改好重判或换 Token，重试上限 3 次。回车跳过返回 1。
+    local attempt=0
+    while [ "${attempt}" -lt 3 ]; do
+        attempt=$((attempt + 1))
+        local token=""
+        printf 'Cloudflare API Token（隐藏输入；只装 Reality/SS2022 可回车跳过）: '
+        read -r -s token || true
+        printf '\n'
+        if [ -z "${token}" ]; then
+            CFG_TOKEN=""
+            return 1
+        fi
+        CFG_TOKEN="${token}"
+        if ! cf_verify_token; then
+            warn "Token 验证失败：可能无效/过期，或缺 Zone Read 权限。"
+            if ask_yes_no "继续尝试？" y; then
+                continue
+            fi
+            die "已退出，未写入任何文件。"
+        fi
+        if ! cf_list_zones >/dev/null; then
+            warn "列出域名失败：Token 可能缺 Zone Read 权限。"
+            if ask_yes_no "继续尝试？" y; then
+                continue
+            fi
+            die "已退出，未写入任何文件。"
+        fi
+        if [ "$(printf '%s' "${CF_ZONES_JSON}" | jq 'length')" = "0" ]; then
+            warn "该 Token 下没有可用域名（Zone Read 权限或域名托管有问题）。"
+            if ask_yes_no "继续尝试？" y; then
+                continue
+            fi
+            die "已退出，未写入任何文件。"
+        fi
+        return 0
+    done
+    die "Token 验证重试超过 3 次，已退出，未写入任何文件。"
+}
+
+choose_zone() {
+    # $1: 用途说明。输出选中的 zone 名。
+    local count i name
+    count="$(printf '%s' "${CF_ZONES_JSON}" | jq 'length')"
+    if [ "${count}" = "1" ]; then
+        name="$(printf '%s' "${CF_ZONES_JSON}" | jq -r '.[0].name')"
+        log "可用域名只有一个，自动选用: ${name}" >&2
+        printf '%s' "${name}"
+        return 0
+    fi
+    printf '选择%s主域名:\n' "$1" >&2
+    i=0
+    while IFS= read -r name; do
+        i=$((i + 1))
+        printf '  %d) %s\n' "${i}" "${name}" >&2
+    done <<EOF
+$(printf '%s' "${CF_ZONES_JSON}" | jq -r '.[].name')
+EOF
+    local choice=""
+    while :; do
+        printf '输入编号: ' >&2
+        read -r choice || true
+        case "${choice}" in
+            ''|*[!0-9]*) printf '请输入 1-%s 的编号。\n' "${count}" >&2 ;;
+            *)
+                if [ "${choice}" -ge 1 ] && [ "${choice}" -le "${count}" ]; then
+                    printf '%s' "${CF_ZONES_JSON}" \
+                        | jq -r --argjson i "$((choice - 1))" '.[$i].name'
+                    return 0
+                fi
+                printf '请输入 1-%s 的编号。\n' "${count}" >&2 ;;
+        esac
+    done
+}
+
+probe_selected_zones_or_retry() {
+    # 探针所选 zone；必需权限缺失时指出缺哪项并问继续 y/n（上限 3 次）。
+    local attempt=0 need_origin=0
+    feature_enabled cdn && need_origin=1
+    while [ "${attempt}" -lt 3 ]; do
+        attempt=$((attempt + 1))
+        CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
+        if ! cf_probe_zone "${CFG_ZONE_ID}" "${need_origin}"; then
+            warn "主域名 ${CFG_ZONE} 权限不足，缺: ${CF_MISSING_PERMISSIONS}"
+            if ! ask_yes_no "继续？（y=改好权限后重新判断或换 Token；n=退出不留文件）" n; then
+                die "已退出，未写入任何文件。"
+            fi
+            local choice=""
+            printf '1) 已改好权限，重新判断\n2) 重新输入 Token\n选择: '
+            read -r choice || true
+            if [ "${choice}" = "2" ]; then
+                prompt_token_and_zones \
+                    || die "未输入 Token 且所选功能需要域名，已退出，未写入任何文件。"
+                CFG_ZONE="$(choose_zone "节点/CDN ")"
+                if [ "${CFG_SEPARATE_CAMO_ZONE}" = "1" ]; then
+                    CFG_CAMO_ZONE="$(choose_zone "伪装站 ")"
+                else
+                    CFG_CAMO_ZONE="${CFG_ZONE}"
+                fi
+                derive_domains
+            fi
+            continue
+        fi
+        [ -n "${CF_OPTIONAL_MISSING}" ] \
+            && warn "可选权限缺失（不阻断）: ${CF_OPTIONAL_MISSING}"
+        if separate_camo_cert; then
+            CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
+            if ! cf_probe_zone "${CFG_CAMO_ZONE_ID}" 0; then
+                warn "伪装主域名 ${CFG_CAMO_ZONE} 权限不足，缺: ${CF_MISSING_PERMISSIONS}"
+                if ! ask_yes_no "继续？（改好权限后重新判断）" n; then
+                    die "已退出，未写入任何文件。"
+                fi
+                continue
+            fi
+        fi
+        return 0
+    done
+    die "权限判断重试超过 3 次，已退出，未写入任何文件。"
+}
+
+prompt_features_interactive() {
+    while :; do
+        cat <<'EOF'
+选择要安装的协议（可多选，逗号或空格分隔；默认一个都不选）:
+  1) reality  VLESS+Reality（SNI 用你输入的域名，不扫描）
+  2) anytls   AnyTLS（正规证书）
+  3) hy2      Hysteria2（UDP，正规证书，混淆默认开）
+  4) cdn      VLESS+WS 套 Cloudflare CDN 回源
+  5) ss2022   SS2022 入站（中转站用）
+  6) camo     伪装站（公司内部门户页）
+EOF
+        local answer="" picked="" token
+        printf '输入编号（如 1 2 3 6）: '
+        read -r answer || true
+        for token in $(printf '%s' "${answer}" | tr ',' ' '); do
+            case "${token}" in
+                1|reality) picked="${picked:+${picked},}reality" ;;
+                2|anytls) picked="${picked:+${picked},}anytls" ;;
+                3|hy2) picked="${picked:+${picked},}hy2" ;;
+                4|cdn) picked="${picked:+${picked},}cdn" ;;
+                5|ss2022) picked="${picked:+${picked},}ss2022" ;;
+                6|camo) picked="${picked:+${picked},}camo" ;;
+                *) printf '不认识的选项: %s\n' "${token}" ;;
+            esac
+        done
+        if [ -z "${picked}" ]; then
+            printf '至少选一个协议（只选伪装站不算），请重新选择。\n'
+            continue
+        fi
+        CFG_FEATURES="$(normalize_features "${picked}")"
+        local has_proto=0 f
+        for f in ${PROTOCOL_FEATURES}; do
+            feature_enabled "${f}" && has_proto=1
+        done
+        if [ "${has_proto}" -ne 1 ]; then
+            printf '至少选一个协议（只选伪装站不算），请重新选择。\n'
+            continue
+        fi
+        return 0
+    done
+}
+
+prompt_prefix() {
+    # $1 用途, $2 主域名, $3 默认前缀。输出前缀。
+    local answer=""
+    while :; do
+        printf '%s名称前缀（只输前缀，完整域名为 %s；@ 表示主域名本身）[%s]: ' \
+            "$1" "<前缀>.$2" "$3" >&2
+        read -r answer || true
+        [ -n "${answer}" ] || answer="$3"
+        answer="$(normalize_domain "${answer}")"
+        if validate_prefix "${answer}"; then
+            printf '%s' "${answer}"
+            return 0
+        fi
+        printf '前缀不合法（字母/数字/连字符/点），请重输。\n' >&2
+    done
+}
+
+prompt_bindings() {
+    # $1: 出站名。问绑定已建的哪些节点（多选编号或协议名，all=全部）。
+    local answer="" picked="" token
+    printf '出站 %s 绑定哪些已建节点？（可多选，逗号或空格分隔；all=全部已启用协议）\n' "$1" >&2
+    local i=0 proto
+    for proto in $(enabled_protocols); do
+        i=$((i + 1))
+        printf '  %s\n' "${proto}" >&2
+    done
+    while :; do
+        printf '输入协议名（如 reality,anytls）: ' >&2
+        read -r answer || true
+        answer="$(printf '%s' "${answer}" | tr 'A-Z' 'a-z')"
+        if [ "${answer}" = "all" ]; then
+            printf 'all'
+            return 0
+        fi
+        picked=""
+        for token in $(printf '%s' "${answer}" | tr ',' ' '); do
+            case " ${PROTOCOL_FEATURES} " in
+                *" ${token} "*) picked="${picked:+${picked},}${token}" ;;
+                *) printf '不认识的协议: %s\n' "${token}" >&2 ;;
+            esac
+        done
+        if [ -n "${picked}" ]; then
+            # 校验都已启用
+            local ok=1 f
+            local IFS=','
+            for f in ${picked}; do
+                feature_enabled "${f}" || { ok=0; printf '协议 %s 未启用，不能绑定。\n' "${f}" >&2; }
+            done
+            unset IFS
+            [ "${ok}" -eq 1 ] && { printf '%s' "${picked}"; return 0; }
+        fi
+        printf '至少绑定一个已建节点，请重新输入。\n' >&2
+    done
+}
+
+prompt_outbounds_interactive() {
+    PENDING_OUTBOUND_NAMES=()
+    PENDING_OUTBOUND_FILES=()
+    PENDING_OUTBOUND_BINDINGS=()
+    make_tmp
+    while ask_yes_no "添加一条中转出站？（direct 已常驻默认绑全部；可装好后再加）" n; do
+        local name="" file="" bindings="" otype
+        while :; do
+            printf '出站名（如 relay-hk）: '
+            read -r name || true
+            if validate_outbound_name "${name}"; then
+                local dup=0 existing
+                for existing in "${PENDING_OUTBOUND_NAMES[@]:-}"; do
+                    [ "${existing}" = "${name}" ] && dup=1
+                done
+                [ "${dup}" -eq 0 ] && break
+                printf '出站名 %s 已添加过，换一个。\n' "${name}"
+            else
+                printf '出站名不合法（字母/数字/连字符/下划线，不能是 direct）。\n'
+            fi
+        done
+        printf 'outbound JSON 文件路径（留空则粘贴 JSON，空行结束）: '
+        read -r file || true
+        if [ -z "${file}" ]; then
+            file="${TMP_DIR}/pending-${name}.json"
+            : > "${file}"
+            printf '粘贴 JSON（空行结束）:\n'
+            local line
+            while IFS= read -r line; do
+                [ -n "${line}" ] || break
+                printf '%s\n' "${line}" >> "${file}"
+            done
+        fi
+        [ -r "${file}" ] || { warn "读不到文件 ${file}，跳过这条出站。"; continue; }
+        otype="$(validate_outbound_json "${file}")" || continue
+        bindings="$(prompt_bindings "${name}")"
+        PENDING_OUTBOUND_NAMES+=("${name}")
+        PENDING_OUTBOUND_FILES+=("${file}")
+        PENDING_OUTBOUND_BINDINGS+=("${bindings}")
+        log "已记录出站 ${name}（${otype}，绑定 ${bindings}；$(outbound_udp_note "${otype}")）"
+    done
+}
+
+interactive_install_input() {
+    reset_cfg
+    # 1) 提前输入 CF API 并列域名
+    local have_token=0
+    if prompt_token_and_zones; then
+        have_token=1
+        if ask_yes_no "伪装站和节点用同一域名？" y; then
+            CFG_ZONE="$(choose_zone "")"
+            CFG_CAMO_ZONE="${CFG_ZONE}"
+            CFG_SEPARATE_CAMO_ZONE=0
+        else
+            CFG_ZONE="$(choose_zone "节点/CDN ")"
+            CFG_CAMO_ZONE="$(choose_zone "伪装站 ")"
+            CFG_SEPARATE_CAMO_ZONE=1
+            [ "${CFG_ZONE}" != "${CFG_CAMO_ZONE}" ] \
+                || die "伪装站与节点选了同一个主域名 ${CFG_ZONE}，分开签证书无意义。已退出，未写入任何文件。"
+        fi
+    fi
+    # 2) 选协议（默认全不选）
+    prompt_features_interactive
+    if needs_cf_cert && [ "${have_token}" -ne 1 ]; then
+        log "所选功能需要域名证书，补输入 Cloudflare API。"
+        prompt_token_and_zones \
+            || die "未输入 Token 且所选功能需要域名，已退出，未写入任何文件。"
+        if ask_yes_no "伪装站和节点用同一域名？" y; then
+            CFG_ZONE="$(choose_zone "")"
+            CFG_CAMO_ZONE="${CFG_ZONE}"
+            CFG_SEPARATE_CAMO_ZONE=0
+        else
+            CFG_ZONE="$(choose_zone "节点/CDN ")"
+            CFG_CAMO_ZONE="$(choose_zone "伪装站 ")"
+            CFG_SEPARATE_CAMO_ZONE=1
+        fi
+    fi
+    # 3) 按协议收集输入（前缀）
+    if feature_enabled anytls || feature_enabled hy2; then
+        CFG_NODE_PREFIX="$(prompt_prefix "节点" "${CFG_ZONE}" "node")"
+    fi
+    if feature_enabled cdn; then
+        CFG_CDN_PREFIX="$(prompt_prefix "CDN" "${CFG_ZONE}" "cdn")"
+        local origin_answer=""
+        printf 'CDN 回源端口（任意未占用端口，回车随机）: '
+        read -r origin_answer || true
+        CFG_CDN_ORIGIN_PORT="$(resolve_cdn_origin_port "${origin_answer}")"
+    fi
+    if feature_enabled camo; then
+        CFG_CAMO_PREFIX="$(prompt_prefix "伪装站" "${CFG_CAMO_ZONE}" "www")"
+    fi
+    if feature_enabled reality; then
+        while :; do
+            printf 'Reality 域名（完整域名，你自己选；脚本不扫描、能不能用导入节点实测）: '
+            read -r CFG_REALITY_TARGET || true
+            CFG_REALITY_TARGET="$(normalize_domain "${CFG_REALITY_TARGET}")"
+            if validate_hostname "${CFG_REALITY_TARGET}"; then
+                break
+            fi
+            printf '域名不合法，请重输。\n'
+        done
+    fi
+    local port_answer=""
+    printf '节点端口 [%s]: ' "${DEFAULT_PORT}"
+    read -r port_answer || true
+    [ -n "${port_answer}" ] && CFG_PORT="${port_answer}"
+    validate_port "${CFG_PORT}" || die "节点端口不合法: ${CFG_PORT}"
+    if feature_enabled ss2022; then
+        local ss_answer=""
+        printf 'SS2022 端口（回车随机 20000-59999）: '
+        read -r ss_answer || true
+        if [ -n "${ss_answer}" ]; then
+            validate_port "${ss_answer}" || die "SS2022 端口不合法: ${ss_answer}"
+            CFG_SS_PORT="${ss_answer}"
+        fi
+        printf 'SS2022 只允许哪个入口 IP 连接（回车不限制）: '
+        read -r CFG_SS_ALLOW_IP || true
+        if [ -n "${CFG_SS_ALLOW_IP}" ] \
+            && ! validate_ipv4 "${CFG_SS_ALLOW_IP}" \
+            && ! validate_ipv6 "${CFG_SS_ALLOW_IP}"; then
+            die "入口 IP 不合法: ${CFG_SS_ALLOW_IP}"
+        fi
+    fi
+    local prefix_answer=""
+    printf '节点名前缀（可选，如 hk1，回车不用）: '
+    read -r prefix_answer || true
+    case "${prefix_answer}" in
+        *[!A-Za-z0-9_-]*) die "节点名前缀不合法: ${prefix_answer}" ;;
+    esac
+    CFG_NODE_NAME_PREFIX="${prefix_answer}"
+    derive_domains
+    validate_cfg_domains
+    # 4) 权限探针 + DNS 冲突提前查
+    if needs_cf_cert; then
+        probe_selected_zones_or_retry
+        derive_domains
+        validate_cfg_domains
+        cf_check_dns_conflicts "${CFG_ZONE_ID}" \
+            "${CFG_NODE_DOMAIN}" "${CFG_CDN_DOMAIN}"
+        if separate_camo_cert; then
+            cf_check_dns_conflicts "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}"
+        elif feature_enabled camo; then
+            cf_check_dns_conflicts "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}"
+        fi
+    fi
+    # 5) 可选多条中转出站
+    prompt_outbounds_interactive
+}
+
+install_summary_and_confirm() {
+    log "将安装 singbox-lite（全二进制），功能: ${CFG_FEATURES}"
+    feature_enabled reality && log "  Reality: ${CFG_PORT}/TCP，SNI=${CFG_REALITY_TARGET}（用户输入）"
+    feature_enabled anytls && log "  AnyTLS: ${CFG_NODE_DOMAIN}:${CFG_PORT}（正规证书）"
+    feature_enabled hy2 && log "  Hysteria2: UDP ${CFG_PORT}（正规证书，混淆 $([ "${CFG_HY2_OBFS}" = "1" ] && printf '开' || printf '关')）"
+    feature_enabled cdn && log "  CDN: ${CFG_CDN_DOMAIN} 橙云回源端口 ${CFG_CDN_ORIGIN_PORT}，客户端 ${CFG_CDN_PREFERRED_DOMAIN}:443"
+    feature_enabled ss2022 && log "  SS2022: TCP+UDP ${CFG_SS_PORT:-随机}（中转站用）"
+    feature_enabled camo && log "  伪装站: https://${CFG_CAMO_DOMAIN}/（公司内部门户页）"
+    needs_cf_cert && log "  主域名: ${CFG_ZONE}；伪装主域名: ${CFG_CAMO_ZONE}$(separate_camo_cert && printf '（证书分开签）')"
+    local i
+    for i in "${!PENDING_OUTBOUND_NAMES[@]}"; do
+        log "  中转出站 ${PENDING_OUTBOUND_NAMES[${i}]} 绑定: ${PENDING_OUTBOUND_BINDINGS[${i}]}"
+    done
+    confirm "确认安装？"
+}
+
+cmd_install() {
+    local arch
+    arch="$(preflight)"
+    case "$(install_state)" in
+        installed)
+            die "已经安装过了。运行 singbox 进菜单（1 查看现有节点），或 $0 show / update / uninstall。" ;;
+        partial)
+            die "检测到残缺安装。运行 singbox 选择修复或卸载清理，或先 $0 uninstall 再 install。" ;;
+    esac
+    local interactive=0
+    if [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ] && [ -z "${WITH_FEATURES}" ]; then
+        interactive=1
+    fi
+    if [ "${interactive}" -eq 1 ]; then
+        interactive_install_input
+    else
+        load_input
+        parse_cli_outbound_specs
+        if needs_cf_cert; then
+            cf_verify_token \
+                || die "Cloudflare Token 验证失败：可能无效/过期，或缺 Zone Read 权限。"
+            cf_list_zones >/dev/null \
+                || die "列出 Cloudflare 域名失败：Token 可能缺 Zone Read 权限。"
+            CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
+            local need_origin=0
+            feature_enabled cdn && need_origin=1
+            if ! cf_probe_zone "${CFG_ZONE_ID}" "${need_origin}"; then
+                die "主域名 ${CFG_ZONE} 权限不足，缺: ${CF_MISSING_PERMISSIONS}。请给 Token 补上该权限后重试。"
+            fi
+            [ -n "${CF_OPTIONAL_MISSING}" ] \
+                && warn "可选权限缺失（不阻断）: ${CF_OPTIONAL_MISSING}"
+            if separate_camo_cert; then
+                CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
+                if ! cf_probe_zone "${CFG_CAMO_ZONE_ID}" 0; then
+                    die "伪装主域名 ${CFG_CAMO_ZONE} 权限不足，缺: ${CF_MISSING_PERMISSIONS}。"
+                fi
+            fi
+            cf_check_dns_conflicts "${CFG_ZONE_ID}" \
+                "${CFG_NODE_DOMAIN}" "${CFG_CDN_DOMAIN}"
+            if separate_camo_cert; then
+                cf_check_dns_conflicts "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}"
+            elif feature_enabled camo; then
+                cf_check_dns_conflicts "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}"
+            fi
+        fi
+    fi
+
+    # 公网 IP（节点地址输出 + DNS 记录）
+    CFG_PUBLIC_IPV4="$(detect_public_ipv4 || true)"
+    CFG_PUBLIC_IPV6="$(detect_public_ipv6 || true)"
+    if [ -z "${CFG_PUBLIC_IPV4}" ] && [ -z "${CFG_PUBLIC_IPV6}" ]; then
+        if [ "${interactive}" -eq 1 ]; then
+            warn "探测不到公网 IP（可能在 NAT 后）。"
+            printf '手动输入公网 IPv4（回车跳过）: '
+            read -r CFG_PUBLIC_IPV4 || true
+            printf '手动输入公网 IPv6（回车跳过）: '
+            read -r CFG_PUBLIC_IPV6 || true
+        fi
+    fi
+    [ -z "${CFG_PUBLIC_IPV4}" ] || validate_ipv4 "${CFG_PUBLIC_IPV4}" \
+        || die "公网 IPv4 不合法: ${CFG_PUBLIC_IPV4}"
+    [ -z "${CFG_PUBLIC_IPV6}" ] || validate_ipv6 "${CFG_PUBLIC_IPV6}" \
+        || die "公网 IPv6 不合法: ${CFG_PUBLIC_IPV6}"
+    if needs_cf_cert && [ -z "${CFG_PUBLIC_IPV4}" ] && [ -z "${CFG_PUBLIC_IPV6}" ]; then
+        die "探测不到公网 IP，无法建 DNS 记录。用 PUBLIC_IPV4/PUBLIC_IPV6 手动指定后重试。"
+    fi
+    [ -n "${CFG_PUBLIC_IPV4}" ] && log "公网 IPv4: ${CFG_PUBLIC_IPV4}"
+    [ -n "${CFG_PUBLIC_IPV6}" ] && log "公网 IPv6: ${CFG_PUBLIC_IPV6}"
+    validate_cfg_domains
+
+    make_tmp
+    trap on_exit_trap EXIT INT TERM
+    prepare_secrets "${BIN_PATH}"
+    install_summary_and_confirm
+    ensure_apt_deps
+    check_install_ports
+    download_singbox "${arch}" "${TMP_DIR}/sing-box"
+    CFG_VERSION="${DOWNLOADED_VERSION}"
+    prepare_secrets "${TMP_DIR}/sing-box"
+
+    # Cloudflare 外部副作用（DNS / Origin Rule / SSL 模式）
+    if needs_cf_cert; then
+        [ -n "${CFG_ZONE_ID}" ] || CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
+        if feature_enabled anytls || feature_enabled hy2; then
+            cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_NODE_DOMAIN}" false
+        fi
+        if feature_enabled cdn; then
+            cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}" true
+        fi
+        if feature_enabled camo; then
+            if separate_camo_cert; then
+                [ -n "${CFG_CAMO_ZONE_ID}" ] \
+                    || CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
+                cf_upsert_domain_ips "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}" false
+            else
+                cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}" false
+            fi
+        fi
+        if feature_enabled cdn; then
+            cf_set_ssl_strict "${CFG_ZONE_ID}"
+            cf_set_cdn_rules "${CFG_ZONE_ID}"
+        fi
+    fi
+
+    INSTALL_ARMED=1
+    if ! id "${SERVICE_USER}" >/dev/null 2>&1; then
+        useradd --system --no-create-home --shell /usr/sbin/nologin \
+            "${SERVICE_USER}" || die "创建系统用户 ${SERVICE_USER} 失败。"
+        CREATED_USER=1
+        CFG_USER_CREATED=1
+    fi
+    mkdir -p "${OPT_DIR}/bin" "${ETC_DIR}" "${OUTBOUNDS_DIR}" \
+        "${CREDENTIALS_DIR}" "${WEB_ROOT}" "${LOG_DIR}" "${CACHE_DIR}" \
+        "${UNIT_DIR}" "${PREFIX}/run" "$(dirname "${SHORTCUT_PATH}")"
+    chmod 700 "${ETC_DIR}" "${OUTBOUNDS_DIR}" "${CREDENTIALS_DIR}"
+    chmod 755 "${WEB_ROOT}" "${LOG_DIR}" "${CACHE_DIR}"
+    chown "${SERVICE_USER}:${SERVICE_USER}" "${LOG_DIR}" "${CACHE_DIR}" 2>/dev/null || true
+    install -m 0755 "${TMP_DIR}/sing-box" "${BIN_PATH}"
+    local self_path
+    self_path="$(readlink -f "$0")"
+    install -m 0700 "${self_path}" "${OPT_DIR}/install.sh"
+    ln -sfn "${OPT_DIR}/install.sh" "${SHORTCUT_PATH}"
+
+    if needs_cf_cert; then
+        ensure_acme
+        issue_certs
+    fi
+    gen_credentials direct all
+    install_pending_outbounds
+    write_singbox_config "${CONFIG_PATH}"
+    chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}"
+    chmod 600 "${CONFIG_PATH}"
+    if needs_nginx; then
+        write_nginx_config "${NGINX_CONF}"
+        chmod 644 "${NGINX_CONF}"
+        if feature_enabled camo || feature_enabled cdn; then
+            write_camo_site "${WEB_ROOT}"
+        fi
+    fi
+    write_units
+    local fw_auto="${FIREWALL_AUTO_CLI:-$(input_value FIREWALL_AUTO)}"
+    apply_firewall_rules "${fw_auto:-0}"
+    write_env_file
+
+    log "校验配置..."
+    if needs_nginx; then
+        /usr/sbin/nginx -t -c "${NGINX_CONF}" -q \
+            || die "nginx 配置校验失败（nginx -t），已回滚。"
+    fi
+    "${BIN_PATH}" check -c "${CONFIG_PATH}" \
+        || die "sing-box 配置校验失败（sing-box check），已回滚。"
+    if command -v runuser >/dev/null 2>&1 && [ -z "${PREFIX}" ]; then
+        runuser -u "${SERVICE_USER}" -- "${BIN_PATH}" check -c "${CONFIG_PATH}" \
+            || die "以服务用户 ${SERVICE_USER} 身份校验配置失败（多半是文件权限），已回滚。"
+    fi
+    systemctl daemon-reload
+    local units_to_enable=(singbox-lite.service)
+    needs_nginx && units_to_enable+=(singbox-lite-nginx.service)
+    needs_cf_cert && units_to_enable+=(singbox-lite-ddns.timer singbox-lite-renew.timer)
+    systemctl enable --now "${units_to_enable[@]}" >/dev/null \
+        || die "启动服务失败。用 systemctl status singbox-lite 查看原因。"
+    systemctl is-active --quiet singbox-lite.service \
+        || die "singbox-lite.service 未能保持运行。用 journalctl -u singbox-lite 查看日志。"
+    if needs_nginx; then
+        systemctl is-active --quiet singbox-lite-nginx.service \
+            || die "singbox-lite-nginx.service 未能保持运行。用 journalctl -u singbox-lite-nginx 查看日志。"
+    fi
+    if feature_enabled camo; then
+        local camo_cert="${CERT_PATH}"
+        separate_camo_cert && camo_cert="${CAMO_CERT_PATH}"
+        if curl -fsS --noproxy '*' --cacert "${camo_cert}" \
+            --resolve "${CFG_CAMO_DOMAIN}:${CFG_PORT}:127.0.0.1" \
+            "https://${CFG_CAMO_DOMAIN}:${CFG_PORT}/" >/dev/null 2>&1; then
+            log "自检通过: 伪装站 https://${CFG_CAMO_DOMAIN}/ 本机可达且证书有效。"
+        else
+            warn "自检未通过: 本机访问伪装站失败。服务已启动，请检查 journalctl -u singbox-lite-nginx 与防火墙/安全组。"
+        fi
+    fi
+    INSTALL_OK=1
+    save_client_info
+    log ""
+    log "安装完成。sing-box ${CFG_VERSION}，功能: ${CFG_FEATURES}。以后运行 singbox 进菜单。"
+    print_client_info
+    firewall_reminder
+}
+
+# ---------- 出站管理 ----------
+
+require_installed() {
+    require_root
+    require_systemd
+    is_installed || die "尚未安装。先运行: $0 install"
+    read_env_file
+}
+
+cmd_show() {
+    require_root
+    is_installed || die "尚未安装。先运行: $0 install"
+    read_env_file
+    status_summary
+    print_client_info
+    firewall_reminder
+}
+
+cmd_add_outbound() {
+    require_installed
+    local name="${1:-}" file="${2:-}" bindings="${3:-${CLI_BIND_FEATURES}}"
+    [ -n "${name}" ] && [ -n "${file}" ] \
+        || die "用法: $0 add-outbound <name> <outbound.json> [--bind reality,anytls|all]"
+    validate_outbound_name "${name}" \
+        || die "出站名字不合法: ${name}（1-32 位字母/数字/连字符/下划线，不能是 direct）。"
+    [ -r "${file}" ] || die "读不到文件: ${file}"
+    local otype
+    otype="$(validate_outbound_json "${file}")"
+    if [ -z "${bindings}" ]; then
+        if [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ]; then
+            bindings="$(prompt_bindings "${name}")"
+        else
+            die "缺少绑定协议：用 --bind reality,anytls 指定这条出站绑定哪些已建节点（或 --bind all）。"
+        fi
+    fi
+    bindings="$(normalize_bindings "${bindings}")" || die "绑定协议不合法，已取消添加。"
+    if [ -f "${OUTBOUNDS_DIR}/${name}.json" ]; then
+        confirm "出站 ${name} 已存在，覆盖它？（凭据保留）"
+    fi
+    log "将添加中转出站 ${name}: ${otype} -> $(mask_host "$(jq -r '.server // ""' "${file}")"):$(jq -r '.server_port // ""' "${file}")，绑定 ${bindings}；$(outbound_udp_note "${otype}")"
+    confirm "确认添加？"
+    begin_change
+    trap on_exit_trap EXIT INT TERM
+    mkdir -p "${OUTBOUNDS_DIR}"
+    jq --arg tag "${name}" '.tag = $tag' "${file}" > "${TMP_DIR}/new-outbound.json"
+    install -m 0600 "${TMP_DIR}/new-outbound.json" "${OUTBOUNDS_DIR}/${name}.json"
+    gen_credentials "${name}" "${bindings}"
+    finish_change
+    log "中转出站 ${name} 已添加，绑定: $(outbound_bindings "${name}")"
+    print_client_info
+}
+
+cmd_edit_outbound() {
+    require_installed
+    local name="${1:-}" file="${2:-}" bindings="${3:-${CLI_BIND_FEATURES}}"
+    [ -n "${name}" ] && [ -n "${file}" ] \
+        || die "用法: $0 edit-outbound <name> <outbound.json> [--bind reality,anytls|all]"
+    [ "${name}" != "direct" ] || die "direct 是内置出站，不能编辑。"
+    [ -f "${OUTBOUNDS_DIR}/${name}.json" ] \
+        || die "没有名为 ${name} 的中转出站。$0 list-outbounds 查看。"
+    [ -r "${file}" ] || die "读不到文件: ${file}"
+    local otype
+    otype="$(validate_outbound_json "${file}")"
+    confirm "确认编辑出站 ${name}？（节点凭据保留，只换出站参数${bindings:+与绑定}）"
+    begin_change
+    trap on_exit_trap EXIT INT TERM
+    jq --arg tag "${name}" '.tag = $tag' "${file}" > "${TMP_DIR}/edit-outbound.json"
+    install -m 0600 "${TMP_DIR}/edit-outbound.json" "${OUTBOUNDS_DIR}/${name}.json"
+    if [ -n "${bindings}" ]; then
+        local normalized_bindings
+        normalized_bindings="$(normalize_bindings "${bindings}")" \
+            || die "绑定协议不合法，已取消。"
+        gen_credentials "${name}" "${normalized_bindings}"
+    else
+        gen_credentials "${name}"
+    fi
+    finish_change
+    log "出站 ${name}（${otype}）已更新，绑定: $(outbound_bindings "${name}")"
+    print_client_info
+}
+
+cmd_set_binding() {
+    require_installed
+    local name="${1:-}" bindings="${2:-${CLI_BIND_FEATURES}}"
+    [ -n "${name}" ] || die "用法: $0 set-binding <name> <reality,anytls|all>"
+    if [ "${name}" != "direct" ] && [ ! -f "${OUTBOUNDS_DIR}/${name}.json" ]; then
+        die "没有名为 ${name} 的出站。$0 list-outbounds 查看。"
+    fi
+    if [ -z "${bindings}" ]; then
+        if [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ]; then
+            bindings="$(prompt_bindings "${name}")"
+        else
+            die "缺少绑定协议：set-binding ${name} reality,anytls（或 all）。"
+        fi
+    fi
+    bindings="$(normalize_bindings "${bindings}")" || die "绑定协议不合法，已取消。"
+    confirm "确认把出站 ${name} 的绑定改为 ${bindings}？（解绑组合节点消失，新绑组合生成凭据）"
+    begin_change
+    trap on_exit_trap EXIT INT TERM
+    gen_credentials "${name}" "${bindings}"
+    finish_change
+    log "出站 ${name} 绑定已改为: $(outbound_bindings "${name}")"
+    print_client_info
+}
+
+cmd_list_outbounds() {
+    require_root
+    is_installed || die "尚未安装。先运行: $0 install"
+    read_env_file
+    printf 'direct（本机直连，不可删；绑定 %s）\n' "$(outbound_bindings direct)"
+    local name f
+    for name in $(outbound_names); do
+        f="${OUTBOUNDS_DIR}/${name}.json"
+        printf '%s（%s -> %s:%s；绑定 %s）\n' \
+            "${name}" \
+            "$(jq -r '.type // "?"' "${f}" 2>/dev/null || printf '?')" \
+            "$(mask_host "$(jq -r '.server // ""' "${f}" 2>/dev/null || true)")" \
+            "$(jq -r '.server_port // ""' "${f}" 2>/dev/null || true)" \
+            "$(outbound_bindings "${name}")"
+    done
+}
+
+cmd_remove_outbound() {
+    require_installed
+    local name="${1:-}"
+    [ -n "${name}" ] || die "用法: $0 remove-outbound <name>"
+    [ "${name}" != "direct" ] || die "direct 是内置出站，不可删。"
+    validate_outbound_name "${name}" || die "出站名字不合法: ${name}"
+    [ -f "${OUTBOUNDS_DIR}/${name}.json" ] \
+        || die "没有名为 ${name} 的中转出站。$0 list-outbounds 查看。"
+    confirm "确认删除中转出站 ${name}？（其绑定组合节点与凭据一并删除，其他节点不受影响）"
+    begin_change
+    trap on_exit_trap EXIT INT TERM
+    rm -f "${OUTBOUNDS_DIR}/${name}.json" "${CREDENTIALS_DIR}/${name}.json"
+    finish_change
+    log "中转出站 ${name} 已删除。"
+}
+
+# ---------- 协议增删 ----------
+
+ensure_cf_for_feature() {
+    # 启用证书类功能前确保 Token/zone/域名齐全；交互时补问。
+    local feature="$1"
+    if [ -z "${CFG_TOKEN}" ]; then
+        CFG_TOKEN="$(input_value CLOUDFLARE_TOKEN)"
+    fi
+    [ -n "${CFG_ZONE}" ] || CFG_ZONE="$(normalize_domain "$(input_value ZONE_NAME)")"
+    [ -n "${CFG_CAMO_ZONE}" ] \
+        || CFG_CAMO_ZONE="$(normalize_domain "$(input_value CAMO_ZONE_NAME)")"
+    if [ -z "${CFG_TOKEN}" ] && [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ]; then
+        prompt_token_and_zones || true
+        if [ -n "${CFG_TOKEN}" ] && [ -z "${CFG_ZONE}" ]; then
+            CFG_ZONE="$(choose_zone "")"
+            CFG_CAMO_ZONE="${CFG_ZONE}"
+        fi
+    fi
+    [ -n "${CFG_TOKEN}" ] && [ -n "${CFG_ZONE}" ] \
+        || die "启用 ${feature} 需要域名证书，请提供 CLOUDFLARE_TOKEN 与 ZONE_NAME，或在交互终端运行。"
+    cf_verify_token || die "Cloudflare Token 验证失败：可能无效/过期，或缺 Zone Read 权限。"
+    cf_list_zones >/dev/null || die "列出 Cloudflare 域名失败：Token 可能缺 Zone Read 权限。"
+    CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
+    local need_origin=0
+    [ "${feature}" = "cdn" ] && need_origin=1
+    if ! cf_probe_zone "${CFG_ZONE_ID}" "${need_origin}"; then
+        die "主域名 ${CFG_ZONE} 权限不足，缺: ${CF_MISSING_PERMISSIONS}。"
+    fi
+    [ -n "${CF_OPTIONAL_MISSING}" ] \
+        && warn "可选权限缺失（不阻断）: ${CF_OPTIONAL_MISSING}"
+    if separate_camo_cert; then
+        CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
+        if ! cf_probe_zone "${CFG_CAMO_ZONE_ID}" 0; then
+            die "伪装主域名 ${CFG_CAMO_ZONE} 权限不足，缺: ${CF_MISSING_PERMISSIONS}。"
+        fi
+    fi
+}
+
+prompt_new_feature_bindings() {
+    # $1: 新协议。问绑定哪些已有出站；非交互用 --bind 指定出站名列表。
+    local proto="$1"
+    if [ -n "${CLI_BIND_FEATURES}" ]; then
+        local name
+        local IFS=','
+        for name in ${CLI_BIND_FEATURES}; do
+            if [ "${name}" != "direct" ] && [ ! -f "${OUTBOUNDS_DIR}/${name}.json" ]; then
+                die "--bind 指定的出站不存在: ${name}"
+            fi
+            local current
+            current="$(outbound_bindings "${name}")"
+            case ",${current}," in
+                *",${proto},"*) ;;
+                *) gen_credentials "${name}" "${current:+${current},}${proto}" ;;
+            esac
+        done
+        unset IFS
+        return 0
+    fi
+    if [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ]; then
+        local name answer
+        for name in $(all_outbound_names); do
+            if outbound_bound_to "${name}" "${proto}"; then
+                continue
+            fi
+            if ask_yes_no "新协议 ${proto} 绑定出站 ${name}？" \
+                "$([ "${name}" = "direct" ] && printf 'y' || printf 'n')"; then
+                local current
+                current="$(outbound_bindings "${name}")"
+                gen_credentials "${name}" "${current:+${current},}${proto}"
+            fi
+        done
+        return 0
+    fi
+    # 非交互未指定：只绑 direct（其默认 all 自动包含新协议时无需动作；
+    # 若 direct 被改成显式绑定，则补上）。
+    if ! outbound_bound_to direct "${proto}"; then
+        local current
+        current="$(outbound_bindings direct)"
+        gen_credentials direct "${current:+${current},}${proto}"
+    fi
+}
+
+cmd_enable() {
+    require_installed
+    local feature="${1:-}"
+    [ -n "${feature}" ] || die "用法: $0 enable <reality|anytls|hy2|cdn|ss2022|camo>"
+    feature="$(printf '%s' "${feature}" | tr 'A-Z' 'a-z')"
+    case "${feature}" in
+        reality|anytls|hy2|cdn|ss2022|camo) ;;
+        *) die "未知功能: ${feature}（可选 reality/anytls/hy2/cdn/ss2022/camo）。" ;;
+    esac
+    if feature_enabled "${feature}"; then
+        log "功能 ${feature} 已经启用。当前功能: ${CFG_FEATURES}"
+        return 0
+    fi
+    parse_env_file "${SINGBOX_ENV_FILE:-.env}"
+    # 新功能输入：环境变量/.env 优先，交互补问前缀
+    [ -n "${CFG_NODE_PREFIX}" ] \
+        || CFG_NODE_PREFIX="$(normalize_domain "$(input_value NODE_PREFIX)")"
+    [ -n "${CFG_CAMO_PREFIX}" ] \
+        || CFG_CAMO_PREFIX="$(normalize_domain "$(input_value CAMO_PREFIX)")"
+    [ -n "${CFG_CDN_PREFIX}" ] \
+        || CFG_CDN_PREFIX="$(normalize_domain "$(input_value CDN_PREFIX)")"
+    [ -n "${CFG_NODE_DOMAIN}" ] \
+        || CFG_NODE_DOMAIN="$(normalize_domain "$(input_value NODE_DOMAIN)")"
+    [ -n "${CFG_CAMO_DOMAIN}" ] \
+        || CFG_CAMO_DOMAIN="$(normalize_domain "$(input_value CAMO_DOMAIN)")"
+    [ -n "${CFG_CDN_DOMAIN}" ] \
+        || CFG_CDN_DOMAIN="$(normalize_domain "$(input_value CDN_DOMAIN)")"
+    if [ "${feature}" = "reality" ] && [ -z "${CFG_REALITY_TARGET}" ]; then
+        CFG_REALITY_TARGET="$(normalize_domain "$(input_value REALITY_DOMAIN)")"
+        if [ -z "${CFG_REALITY_TARGET}" ] && [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ]; then
+            printf 'Reality 域名（完整域名，你自己选；不扫描）: '
+            read -r CFG_REALITY_TARGET || true
+            CFG_REALITY_TARGET="$(normalize_domain "${CFG_REALITY_TARGET}")"
+        fi
+        [ -n "${CFG_REALITY_TARGET}" ] \
+            || die "启用 reality 需要 REALITY_DOMAIN 环境变量。"
+    fi
+    local old_features="${CFG_FEATURES}"
+    CFG_FEATURES="$(normalize_features "${CFG_FEATURES},${feature}")"
+    if needs_cf_cert; then
+        ensure_cf_for_feature "${feature}"
+        if [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ]; then
+            if { feature_enabled anytls || feature_enabled hy2; } \
+                && [ -z "${CFG_NODE_DOMAIN}" ] && [ -z "${CFG_NODE_PREFIX}" ]; then
+                CFG_NODE_PREFIX="$(prompt_prefix "节点" "${CFG_ZONE}" "node")"
+            fi
+            if feature_enabled cdn && [ -z "${CFG_CDN_DOMAIN}" ] \
+                && [ -z "${CFG_CDN_PREFIX}" ]; then
+                CFG_CDN_PREFIX="$(prompt_prefix "CDN" "${CFG_ZONE}" "cdn")"
+            fi
+            if feature_enabled camo && [ -z "${CFG_CAMO_DOMAIN}" ] \
+                && [ -z "${CFG_CAMO_PREFIX}" ]; then
+                CFG_CAMO_PREFIX="$(prompt_prefix "伪装站" "${CFG_CAMO_ZONE}" "www")"
+            fi
+        fi
+    fi
+    derive_domains
+    validate_cfg_domains
+    if [ "${feature}" = "cdn" ]; then
+        if [ -n "${CLI_CDN_ORIGIN_PORT}" ]; then
+            CFG_CDN_ORIGIN_PORT="$(resolve_cdn_origin_port "${CLI_CDN_ORIGIN_PORT}")"
+        elif [ -z "${CFG_CDN_ORIGIN_PORT}" ]; then
+            CFG_CDN_ORIGIN_PORT="$(resolve_cdn_origin_port "$(input_value CDN_ORIGIN_PORT)")"
+        fi
+        [ "${CFG_CDN_ORIGIN_PORT}" = "${CFG_PORT}" ] \
+            || check_port_free "${CFG_CDN_ORIGIN_PORT}" tcp "CDN 回源"
+    fi
+    confirm "确认启用功能 ${feature}？（当前 ${old_features} -> ${CFG_FEATURES}；证书类功能会重签证书计入 LE 限流）"
+    begin_change
+    trap on_exit_trap EXIT INT TERM
+    ensure_apt_deps
+    prepare_secrets "${BIN_PATH}"
+    if [ "${feature}" = "ss2022" ]; then
+        check_port_free "${CFG_SS_PORT}" tcp "SS2022 入站"
+        check_port_free "${CFG_SS_PORT}" udp "SS2022 入站"
+    fi
+    if [ "${feature}" = "hy2" ]; then
+        check_port_free "${CFG_PORT}" udp "Hysteria2"
+    fi
+    if needs_cf_cert; then
+        CFG_PUBLIC_IPV4="$(detect_public_ipv4 || true)"
+        CFG_PUBLIC_IPV6="$(detect_public_ipv6 || true)"
+        [ -n "${CFG_PUBLIC_IPV4}" ] || [ -n "${CFG_PUBLIC_IPV6}" ] \
+            || die "探测不到公网 IP。用 PUBLIC_IPV4/PUBLIC_IPV6 指定后重试。"
+        [ -n "${CFG_ZONE_ID}" ] || CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
+        case "${feature}" in
+            anytls|hy2)
+                cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_NODE_DOMAIN}" false ;;
+            cdn)
+                cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}" true
+                cf_set_ssl_strict "${CFG_ZONE_ID}"
+                cf_set_cdn_rules "${CFG_ZONE_ID}"
+                ;;
+            camo)
+                if separate_camo_cert; then
+                    [ -n "${CFG_CAMO_ZONE_ID}" ] \
+                        || CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
+                    cf_upsert_domain_ips "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}" false
+                else
+                    cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}" false
+                fi
+                ;;
+        esac
+        ensure_acme
+        issue_certs
+    fi
+    case " ${PROTOCOL_FEATURES} " in
+        *" ${feature} "*) prompt_new_feature_bindings "${feature}" ;;
+    esac
+    finish_change
+    log "功能 ${feature} 已启用。当前功能: ${CFG_FEATURES}"
+    print_client_info
+    firewall_reminder
+}
+
+cmd_disable() {
+    require_installed
+    local feature="${1:-}"
+    [ -n "${feature}" ] || die "用法: $0 disable <reality|anytls|hy2|cdn|ss2022|camo>"
+    feature="$(printf '%s' "${feature}" | tr 'A-Z' 'a-z')"
+    feature_enabled "${feature}" \
+        || die "功能 ${feature} 当前未启用。当前功能: ${CFG_FEATURES}"
+    local remaining
+    remaining="$(printf '%s' ",${CFG_FEATURES}," \
+        | sed "s/,${feature},/,/; s/^,//; s/,$//")"
+    local has_proto=0 f
+    for f in ${PROTOCOL_FEATURES}; do
+        case ",${remaining}," in *",${f},"*) has_proto=1 ;; esac
+    done
+    [ "${has_proto}" -eq 1 ] \
+        || die "不能禁用最后一个协议（只剩伪装站不算）。要全部移除请用 uninstall。"
+    confirm "确认禁用功能 ${feature}？（凭据/绑定/DNS/证书保留，重新 enable 恢复原节点）"
+    begin_change
+    trap on_exit_trap EXIT INT TERM
+    CFG_FEATURES="$(normalize_features "${remaining}")"
+    finish_change
+    log "功能 ${feature} 已禁用。当前功能: ${CFG_FEATURES}（凭据/绑定/DNS/证书保留）"
+    print_client_info
+}
+
+# ---------- 修改类命令 ----------
+
+cmd_set_port() {
+    require_installed
+    local new_port="${1:-}"
+    [ -n "${new_port}" ] || die "用法: $0 set-port <端口>（默认 443）"
+    validate_port "${new_port}" || die "端口不合法: ${new_port}"
+    [ "${new_port}" != "${CFG_PORT}" ] \
+        || { log "当前节点端口已经是 ${new_port}。"; return 0; }
+    if needs_nginx && ! { feature_enabled cdn \
+        && [ "${new_port}" = "${CFG_CDN_ORIGIN_PORT}" ]; }; then
+        check_port_free "${new_port}" tcp "nginx SNI 分流"
+    fi
+    feature_enabled hy2 && check_port_free "${new_port}" udp "Hysteria2"
+    confirm "确认把节点端口从 ${CFG_PORT} 改为 ${new_port}？（客户端须重新导入）"
+    begin_change
+    trap on_exit_trap EXIT INT TERM
+    CFG_PORT="${new_port}"
+    finish_change
+    log "节点端口已改为 ${CFG_PORT}。"
+    print_client_info
+    firewall_reminder
+}
+
+cmd_set_cdn_origin_port() {
+    require_installed
+    feature_enabled cdn || die "cdn 功能未启用。先 $0 enable cdn。"
+    local spec="${1:-}" new_port
+    [ -n "${spec}" ] || die "用法: $0 set-cdn-origin-port <端口|random>（任意未占用端口）"
+    new_port="$(resolve_cdn_origin_port "${spec}")"
+    [ "${new_port}" != "${CFG_CDN_ORIGIN_PORT}" ] \
+        || { log "CDN 回源端口已经是 ${new_port}。"; return 0; }
+    [ "${new_port}" = "${CFG_PORT}" ] \
+        || check_port_free "${new_port}" tcp "CDN 回源"
+    confirm "确认把 CDN 回源端口从 ${CFG_CDN_ORIGIN_PORT} 改为 ${new_port}？（同步 Origin Rule；客户端地址不变）"
+    begin_change
+    trap on_exit_trap EXIT INT TERM
+    CFG_CDN_ORIGIN_PORT="${new_port}"
+    CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
+    cf_set_cdn_rules "${CFG_ZONE_ID}"
+    finish_change
+    log "CDN 回源端口已改为 ${CFG_CDN_ORIGIN_PORT}。"
+    print_client_info
+    firewall_reminder
+}
+
+cmd_set_cdn_preferred_domain() {
+    require_installed
+    feature_enabled cdn || die "cdn 功能未启用。先 $0 enable cdn。"
+    local domain
+    domain="$(normalize_domain "${1:-}")"
+    [ -n "${domain}" ] || die "用法: $0 set-cdn-preferred-domain <域名>（默认 ${DEFAULT_CDN_PREFERRED_DOMAIN}）"
+    validate_hostname "${domain}" || die "优选域名不合法: ${domain}"
+    confirm "确认把 CDN 优选域名改为 ${domain}:443？（客户端须重新导入 CDN 节点）"
+    begin_change
+    trap on_exit_trap EXIT INT TERM
+    CFG_CDN_PREFERRED_DOMAIN="${domain}"
+    finish_change
+    log "CDN 优选域名已改为 ${domain}:443。"
+    print_client_info
+}
+
+cmd_set_reality_domain() {
+    require_installed
+    feature_enabled reality || die "reality 功能未启用。先 $0 enable reality。"
+    local domain
+    domain="$(normalize_domain "${1:-}")"
+    [ -n "${domain}" ] || die "用法: $0 set-reality-domain <完整域名>"
+    validate_reality_target "${domain}"
+    confirm "确认把 Reality 域名从 ${CFG_REALITY_TARGET} 改为 ${domain}？（客户端须重新导入）"
+    begin_change
+    trap on_exit_trap EXIT INT TERM
+    CFG_REALITY_TARGET="${domain}"
+    finish_change
+    log "Reality 域名已改为 ${domain}。"
+    print_client_info
+}
+
+cmd_set_node_name_prefix() {
+    require_installed
+    local prefix="${1:-}"
+    case "${prefix}" in
+        *[!A-Za-z0-9_-]*) die "节点名前缀不合法: ${prefix}" ;;
+    esac
+    confirm "确认把节点名前缀改为 '${prefix}'？（客户端节点名变化，凭据不变）"
+    begin_change
+    trap on_exit_trap EXIT INT TERM
+    CFG_NODE_NAME_PREFIX="${prefix}"
+    finish_change
+    log "节点名前缀已更新。"
+    print_client_info
+}
+
+cmd_set_token() {
+    require_installed
+    local new_token="${1:-}"
+    if [ -z "${new_token}" ]; then
+        [ -t 0 ] || die "用法: $0 set-token（交互隐藏输入）或 CLOUDFLARE_TOKEN=... $0 set-token --yes"
+        printf '新 Cloudflare API Token（隐藏输入）: '
+        read -r -s new_token || true
+        printf '\n'
+    fi
+    [ -n "${new_token}" ] || die "Token 为空，已取消。"
+    local old_token="${CFG_TOKEN}"
+    CFG_TOKEN="${new_token}"
+    if ! cf_verify_token; then
+        CFG_TOKEN="${old_token}"
+        die "新 Token 验证失败（无效/过期或缺 Zone Read），旧 Token 保留未换。"
+    fi
+    if needs_cf_cert; then
+        cf_list_zones >/dev/null \
+            || { CFG_TOKEN="${old_token}"; die "新 Token 列域名失败，旧 Token 保留未换。"; }
+        CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
+        local need_origin=0
+        feature_enabled cdn && need_origin=1
+        if ! cf_probe_zone "${CFG_ZONE_ID}" "${need_origin}"; then
+            local missing="${CF_MISSING_PERMISSIONS}"
+            CFG_TOKEN="${old_token}"
+            die "新 Token 在主域名 ${CFG_ZONE} 权限不足，缺: ${missing}。旧 Token 保留未换。"
+        fi
+    fi
+    confirm "新 Token 验证通过，确认替换？"
+    begin_change
+    trap on_exit_trap EXIT INT TERM
+    finish_change
+    log "Cloudflare Token 已更换。"
+}
+
+cmd_reset_credentials() {
+    require_installed
+    # 用法: reset-credentials [协议|cdn-path|all] [出站名]
+    local target="${1:-all}" outbound="${2:-}"
+    confirm "确认重置凭据（${target}${outbound:+，出站 ${outbound}}）？旧链接立即失效，须重新导入。"
+    begin_change
+    trap on_exit_trap EXIT INT TERM
+    if [ "${target}" = "cdn-path" ]; then
+        feature_enabled cdn || die "cdn 功能未启用。"
+        CFG_CDN_PATH="/$(openssl rand -hex 16)"
+        CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
+        cf_set_cdn_rules "${CFG_ZONE_ID}"
+    else
+        local names
+        if [ -n "${outbound}" ]; then
+            names="${outbound}"
+        else
+            names="$(all_outbound_names)"
+        fi
+        local name
+        for name in ${names}; do
+            reset_credential_fields "${name}" "${target}"
+        done
+        if [ "${target}" = "all" ] || [ "${target}" = "reality" ]; then
+            if feature_enabled reality; then
+                local keypair
+                keypair="$("${BIN_PATH}" generate reality-keypair)"
+                CFG_REALITY_PRIVATE_KEY="$(printf '%s\n' "${keypair}" \
+                    | sed -n 's/^PrivateKey:[[:space:]]*//p')"
+                CFG_REALITY_PUBLIC_KEY="$(printf '%s\n' "${keypair}" \
+                    | sed -n 's/^PublicKey:[[:space:]]*//p')"
+                CFG_REALITY_SHORT_ID="$(openssl rand -hex 8)"
+            fi
+        fi
+        if [ "${target}" = "all" ] || [ "${target}" = "hy2" ]; then
+            [ "${CFG_HY2_OBFS}" = "1" ] && CFG_HY2_OBFS_PASSWORD="$(gen_password)"
+        fi
+        if [ "${target}" = "all" ] || [ "${target}" = "ss2022" ]; then
+            feature_enabled ss2022 \
+                && CFG_SS_SERVER_PSK="$(openssl rand -base64 16 | tr -d '\n')"
+        fi
+    fi
+    finish_change
+    log "凭据已重置，请重新导入节点。"
+    print_client_info
+}
+
+cmd_set_domain() {
+    # 用法: set-domain <node|camo|cdn> <前缀> [主域名]
+    require_installed
+    local kind="${1:-}" prefix="${2:-}" zone="${3:-}"
+    case "${kind}" in node|camo|cdn) ;; *) die "用法: $0 set-domain <node|camo|cdn> <前缀> [主域名]" ;; esac
+    [ -n "${prefix}" ] || die "缺少新前缀。"
+    validate_prefix "$(normalize_domain "${prefix}")" \
+        || die "前缀不合法: ${prefix}"
+    prefix="$(normalize_domain "${prefix}")"
+    local old_domain=""
+    case "${kind}" in
+        node) old_domain="${CFG_NODE_DOMAIN}" ;;
+        camo) old_domain="${CFG_CAMO_DOMAIN}" ;;
+        cdn) old_domain="${CFG_CDN_DOMAIN}" ;;
+    esac
+    if [ -n "${zone}" ]; then
+        zone="$(normalize_domain "${zone}")"
+        validate_hostname "${zone}" || die "主域名不合法: ${zone}"
+    fi
+    confirm "确认把 ${kind} 域名从 ${old_domain:-无} 改为 ${prefix}.${zone:-$([ "${kind}" = "camo" ] && printf '%s' "${CFG_CAMO_ZONE}" || printf '%s' "${CFG_ZONE}")}？（建新 DNS、重签证书；客户端须重新导入）"
+    begin_change
+    trap on_exit_trap EXIT INT TERM
+    case "${kind}" in
+        node)
+            CFG_NODE_PREFIX="${prefix}"; CFG_NODE_DOMAIN=""
+            [ -n "${zone}" ] && CFG_ZONE="${zone}"
+            ;;
+        cdn)
+            CFG_CDN_PREFIX="${prefix}"; CFG_CDN_DOMAIN=""
+            [ -n "${zone}" ] && CFG_ZONE="${zone}"
+            ;;
+        camo)
+            CFG_CAMO_PREFIX="${prefix}"; CFG_CAMO_DOMAIN=""
+            if [ -n "${zone}" ]; then
+                CFG_CAMO_ZONE="${zone}"
+                [ "${zone}" != "${CFG_ZONE}" ] && CFG_SEPARATE_CAMO_ZONE=1
+                [ "${zone}" = "${CFG_ZONE}" ] && CFG_SEPARATE_CAMO_ZONE=0
+            fi
+            ;;
+    esac
+    derive_domains
+    validate_cfg_domains
+    ensure_cf_for_feature "${kind}"
+    CFG_PUBLIC_IPV4="$(detect_public_ipv4 || true)"
+    CFG_PUBLIC_IPV6="$(detect_public_ipv6 || true)"
+    [ -n "${CFG_ZONE_ID}" ] || CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
+    case "${kind}" in
+        node) cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_NODE_DOMAIN}" false ;;
+        cdn)
+            cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}" true
+            cf_set_cdn_rules "${CFG_ZONE_ID}"
+            ;;
+        camo)
+            if separate_camo_cert; then
+                [ -n "${CFG_CAMO_ZONE_ID}" ] \
+                    || CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
+                cf_upsert_domain_ips "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}" false
+            else
+                cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}" false
+            fi
+            ;;
+    esac
+    ensure_acme
+    issue_certs
+    finish_change
+    log "${kind} 域名已更新。旧域名 ${old_domain} 的 DNS 记录保留，如不需要请到 Cloudflare 手动删除。"
+    print_client_info
+}
+
+# ---------- 更新 / 卸载 / 修复 / 定时任务 ----------
+
+cmd_update_singbox() {
+    require_installed
+    local arch
+    arch="$(detect_arch "$(uname -m)")" \
+        || die "不支持的架构: $(uname -m)（仅 amd64/arm64）。"
+    make_tmp
+    trap on_exit_trap EXIT INT TERM
+    download_singbox "${arch}" "${TMP_DIR}/sing-box"
+    if [ "${DOWNLOADED_VERSION}" = "${CFG_VERSION}" ]; then
+        log "sing-box 已是最新版 ${CFG_VERSION}，无需更新。"
+        return 0
+    fi
+    log "sing-box ${CFG_VERSION} -> ${DOWNLOADED_VERSION}（官方源下载已校验，只换二进制）"
+    confirm "确认更新 sing-box？"
+    "${TMP_DIR}/sing-box" check -c "${CONFIG_PATH}" \
+        || die "新版 sing-box 校验现有配置失败，已保留旧二进制，未做改动。"
+    cp -a "${BIN_PATH}" "${TMP_DIR}/sing-box.old"
+    install -m 0755 "${TMP_DIR}/sing-box" "${BIN_PATH}"
+    if systemctl restart singbox-lite.service \
+        && systemctl is-active --quiet singbox-lite.service; then
+        CFG_VERSION="${DOWNLOADED_VERSION}"
+        write_env_file
+        log "更新完成: sing-box ${CFG_VERSION}，服务运行正常。"
+    else
+        warn "新版启动失败，正在恢复旧二进制..."
+        install -m 0755 "${TMP_DIR}/sing-box.old" "${BIN_PATH}"
+        systemctl restart singbox-lite.service || true
+        die "更新失败，已恢复旧版 sing-box ${CFG_VERSION}。用 journalctl -u singbox-lite 查看原因。"
+    fi
+}
+
+migrate_state() {
+    # 状态迁移占位：当前 STATE_VERSION=2，旧字段缺失时 read_env_file 给默认值。
+    read_env_file
+    write_env_file
+}
+
+cmd_update_script() {
+    require_installed
+    make_tmp
+    trap on_exit_trap EXIT INT TERM
+    local new_version
+    new_version="$(download_script_update "${TMP_DIR}/install.sh.new")"
+    if [ "${new_version}" = "${SCRIPT_VERSION}" ]; then
+        log "脚本已是最新版 ${SCRIPT_VERSION}，无需更新。"
+        return 0
+    fi
+    log "脚本 ${SCRIPT_VERSION} -> ${new_version}（来源 ${SINGBOX_LITE_UPDATE_URL:-${DEFAULT_UPDATE_URL}}）"
+    confirm "确认更新脚本本身？（保留状态与配置，失败保留旧脚本）"
+    cp -a "${OPT_DIR}/install.sh" "${TMP_DIR}/install.sh.old"
+    install -m 0700 "${TMP_DIR}/install.sh.new" "${OPT_DIR}/install.sh"
+    ln -sfn "${OPT_DIR}/install.sh" "${SHORTCUT_PATH}"
+    if bash "${OPT_DIR}/install.sh" --help >/dev/null 2>&1; then
+        migrate_state
+        log "脚本已更新到 ${new_version}。重新运行 singbox 使用新版菜单。"
+    else
+        warn "新脚本自检失败，正在恢复旧脚本..."
+        install -m 0700 "${TMP_DIR}/install.sh.old" "${OPT_DIR}/install.sh"
+        die "脚本更新失败，已恢复旧版 ${SCRIPT_VERSION}。"
+    fi
+}
+
+cmd_uninstall() {
+    require_root
+    require_systemd
+    if ! has_partial_install; then
+        log "没有检测到 singbox-lite 安装，无需卸载。"
+        return 0
+    fi
+    local have_env=0
+    if [ -f "${ENV_PATH}" ]; then
+        read_env_file
+        have_env=1
+    fi
+    log "将卸载 singbox-lite: 停服务、删 unit/二进制/配置/证书/凭据/出站/伪装站/日志/快捷命令 singbox。"
+    log "apt 软件包（nginx 等）保留；不碰系统 DNS 与其他服务。"
+    confirm "确认卸载？"
+    if [ "${have_env}" -eq 1 ] && needs_cf_cert; then
+        local delete_dns="${DELETE_DNS}" remove_rules=0 restore_ssl=0
+        if [ "${ASSUME_YES}" -ne 1 ] && [ -t 0 ]; then
+            if [ "${delete_dns}" -ne 1 ] \
+                && ask_yes_no "同时删除 Cloudflare 上节点/伪装/CDN 的 A/AAAA 记录？" n; then
+                delete_dns=1
+            fi
+            if feature_enabled cdn \
+                && ask_yes_no "同时删除 singbox-lite 的 Origin/Cache 规则（他人规则保留）？" y; then
+                remove_rules=1
+            fi
+            if [ "${CFG_SSL_CHANGED}" = "1" ] \
+                && ask_yes_no "把 zone SSL 模式恢复为原值 ${CFG_SSL_ORIGINAL}？" y; then
+                restore_ssl=1
+            fi
+        else
+            [ "${DELETE_DNS}" -eq 1 ] && remove_rules=1
+            [ "${DELETE_DNS}" -eq 1 ] && restore_ssl=1
+        fi
+        if [ "${delete_dns}" -eq 1 ] || [ "${remove_rules}" -eq 1 ] \
+            || [ "${restore_ssl}" -eq 1 ]; then
+            CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
+            if [ "${remove_rules}" -eq 1 ]; then
+                cf_remove_cdn_rules "${CFG_ZONE_ID}"
+            fi
+            if [ "${restore_ssl}" -eq 1 ]; then
+                cf_restore_ssl_mode "${CFG_ZONE_ID}"
+            fi
+            if [ "${delete_dns}" -eq 1 ]; then
+                [ -n "${CFG_NODE_DOMAIN}" ] \
+                    && cf_delete_domain_records "${CFG_ZONE_ID}" "${CFG_NODE_DOMAIN}"
+                [ -n "${CFG_CDN_DOMAIN}" ] \
+                    && cf_delete_domain_records "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}"
+                if [ -n "${CFG_CAMO_DOMAIN}" ]; then
+                    if separate_camo_cert; then
+                        CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
+                        cf_delete_domain_records "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}"
+                    else
+                        cf_delete_domain_records "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}"
+                    fi
+                fi
+            fi
+        fi
+    fi
+    if [ "${have_env}" -eq 1 ] && [ -n "${CFG_FIREWALL_RULES}" ]; then
+        if [ "${ASSUME_YES}" -eq 1 ] \
+            || { [ -t 0 ] && ask_yes_no "删除脚本添加的防火墙规则？" y; }; then
+            remove_firewall_rules
+        fi
+    fi
+    systemctl disable --now singbox-lite.service singbox-lite-nginx.service \
+        singbox-lite-ddns.timer singbox-lite-renew.timer >/dev/null 2>&1 || true
+    rm -f "${UNIT_DIR}/singbox-lite.service" "${UNIT_DIR}/singbox-lite-nginx.service" \
+        "${UNIT_DIR}/singbox-lite-ddns.service" "${UNIT_DIR}/singbox-lite-ddns.timer" \
+        "${UNIT_DIR}/singbox-lite-renew.service" "${UNIT_DIR}/singbox-lite-renew.timer" \
+        "${LOGROTATE_PATH}" "${SHORTCUT_PATH}"
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    local d
+    for d in "${OPT_DIR}" "${ETC_DIR}" "${WEB_ROOT}" "${LOG_DIR}" "${CACHE_DIR}"; do
+        case "${d}" in
+            */singbox-lite) rm -rf "${d}" ;;
+            *) die "路径异常，拒绝删除: ${d}" ;;
+        esac
+    done
+    if [ "${CFG_USER_CREATED}" = "1" ] && id "${SERVICE_USER}" >/dev/null 2>&1; then
+        userdel "${SERVICE_USER}" >/dev/null 2>&1 \
+            || warn "删除系统用户 ${SERVICE_USER} 失败，可手动 userdel ${SERVICE_USER}。"
+    fi
+    log "卸载完成，本机已清理干净，回到未安装状态。"
+    if [ "${CFG_NGINX_BY_US}" = "1" ]; then
+        log "提示: nginx 是本脚本 apt 装的，软件包保留，系统 nginx.service 保持禁用；需要时 systemctl enable --now nginx。"
+    fi
+}
+
+cmd_repair() {
+    require_root
+    require_systemd
+    [ -f "${ENV_PATH}" ] \
+        || die "残缺安装且状态文件缺失，无法自动修复。请选择卸载清理后重新安装。"
+    read_env_file
+    confirm "按保存的状态修复安装（补二进制/配置/服务）？"
+    local arch
+    arch="$(detect_arch "$(uname -m)")" \
+        || die "不支持的架构: $(uname -m)。"
+    make_tmp
+    trap on_exit_trap EXIT INT TERM
+    if ! id "${SERVICE_USER}" >/dev/null 2>&1; then
+        useradd --system --no-create-home --shell /usr/sbin/nologin \
+            "${SERVICE_USER}" || die "创建系统用户失败。"
+        CREATED_USER=1
+        CFG_USER_CREATED=1
+    fi
+    mkdir -p "${OPT_DIR}/bin" "${ETC_DIR}" "${OUTBOUNDS_DIR}" \
+        "${CREDENTIALS_DIR}" "${WEB_ROOT}" "${LOG_DIR}" "${CACHE_DIR}" \
+        "${UNIT_DIR}" "${PREFIX}/run" "$(dirname "${SHORTCUT_PATH}")"
+    if [ ! -x "${BIN_PATH}" ]; then
+        download_singbox "${arch}" "${BIN_PATH}"
+        CFG_VERSION="${DOWNLOADED_VERSION}"
+    fi
+    local self_path
+    self_path="$(readlink -f "$0")"
+    install -m 0700 "${self_path}" "${OPT_DIR}/install.sh"
+    ln -sfn "${OPT_DIR}/install.sh" "${SHORTCUT_PATH}"
+    prepare_secrets "${BIN_PATH}"
+    if needs_cf_cert && [ ! -f "${CERT_PATH}" ]; then
+        ensure_cf_for_feature repair
+        ensure_acme
+        issue_certs
+    fi
+    gen_credentials direct
+    begin_change
+    finish_change
+    log "修复完成。"
+    status_summary
+    print_client_info
+}
+
+record_status() {
+    # $1 文件, $2 内容
+    mkdir -p "${ETC_DIR}"
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$2" > "$1"
+    chmod 600 "$1"
+}
+
+cmd_ddns() {
+    read_env_file
+    local old4="${CFG_PUBLIC_IPV4}" old6="${CFG_PUBLIC_IPV6}"
+    CFG_PUBLIC_IPV4=""
+    CFG_PUBLIC_IPV6=""
+    local now4 now6
+    now4="$(detect_public_ipv4 || true)"
+    now6="$(detect_public_ipv6 || true)"
+    CFG_PUBLIC_IPV4="${now4:-${old4}}"
+    CFG_PUBLIC_IPV6="${now6:-${old6}}"
+    if [ -z "${now4}" ] && [ -z "${now6}" ]; then
+        record_status "${DDNS_STATUS_PATH}" "失败: 探测不到公网 IP"
+        die "DDNS: 探测不到公网 IP，本次跳过。"
+    fi
+    if needs_cf_cert; then
+        CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
+        if feature_enabled anytls || feature_enabled hy2; then
+            cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_NODE_DOMAIN}" false
+        fi
+        if feature_enabled cdn; then
+            cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}" true
+        fi
+        if feature_enabled camo; then
+            if separate_camo_cert; then
+                CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
+                cf_upsert_domain_ips "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}" false
+            else
+                cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}" false
+            fi
+        fi
+    fi
+    write_env_file
+    save_client_info
+    if [ "${now4}" != "${old4}" ] || [ "${now6}" != "${old6}" ]; then
+        record_status "${DDNS_STATUS_PATH}" \
+            "IP 已更新 IPv4=${CFG_PUBLIC_IPV4:-无} IPv6=${CFG_PUBLIC_IPV6:-无}，节点链接需重新导入"
+        log "DDNS: 公网 IP 已变化，DNS 已更新；节点链接地址变化，请重新导入。"
+    else
+        record_status "${DDNS_STATUS_PATH}" "正常 IPv4=${CFG_PUBLIC_IPV4:-无} IPv6=${CFG_PUBLIC_IPV6:-无}"
+    fi
+}
+
+cmd_renew_cert() {
+    read_env_file
+    [ -x "${ACME_HOME}/acme.sh" ] \
+        || { record_status "${RENEW_STATUS_PATH}" "失败: 找不到 acme.sh"; \
+             die "找不到 ${ACME_HOME}/acme.sh，证书续期无法进行。"; }
+    # acme.sh --cron 续期后经 reloadcmd 自动重载 nginx + 重启 sing-box。
+    if CF_Token="${CFG_TOKEN}" "${ACME_HOME}/acme.sh" --cron \
+        --home "${ACME_HOME}"; then
+        record_status "${RENEW_STATUS_PATH}" "正常（已检查，续期后自动重载 nginx/sing-box）"
+    else
+        record_status "${RENEW_STATUS_PATH}" "失败: acme.sh --cron 返回错误，见 journalctl -u singbox-lite-renew"
+        die "证书续期检查失败。用 journalctl -u singbox-lite-renew 查看原因。"
+    fi
+}
+
+# ---------- 菜单 ----------
+
+menu_update() {
+    while :; do
+        cat <<'EOF'
+
+更新:
+  1) 更新 sing-box（官方源，校验后替换）
+  2) 更新脚本本身（目标仓库 raw 地址）
+  0) 返回
+EOF
+        local choice=""
+        printf '选择: '
+        read -r choice || true
+        case "${choice}" in
+            1) cmd_update_singbox ;;
+            2) cmd_update_script; return 0 ;;
+            0|'') return 0 ;;
+            *) printf '输入不合法，请重选。\n' ;;
+        esac
+        read_env_file
+    done
+}
+
+menu_modify() {
+    while :; do
+        cat <<'EOF'
+
+修改:
+  1) 增删协议
+  2) 出站管理（添加多条/编辑/删除/改绑定）
+  3) 改节点端口
+  4) 改 CDN 回源端口 / 优选域名
+  5) 改 Reality 域名
+  6) 改节点/伪装/CDN 名称或主域名
+  7) 更换 Cloudflare API Token
+  8) 重置凭据（含 CDN 秘密路径）
+  9) 改节点名前缀
+  0) 返回
+EOF
+        local choice="" answer=""
+        printf '选择: '
+        read -r choice || true
+        case "${choice}" in
+            1)
+                printf '当前功能: %s\n' "${CFG_FEATURES}"
+                printf '输入 enable <功能> 或 disable <功能>: '
+                read -r answer || true
+                case "${answer}" in
+                    enable\ *) cmd_enable "${answer#enable }" ;;
+                    disable\ *) cmd_disable "${answer#disable }" ;;
+                    *) printf '格式应为 enable anytls 或 disable hy2。\n' ;;
+                esac
+                ;;
+            2)
+                cmd_list_outbounds
+                cat <<'EOF'
+  a) 添加出站  e) 编辑出站  d) 删除出站  b) 改绑定  0) 返回
+EOF
+                printf '选择: '
+                read -r answer || true
+                local name="" file=""
+                case "${answer}" in
+                    a|e)
+                        printf '出站名: '; read -r name || true
+                        printf 'outbound JSON 文件路径: '; read -r file || true
+                        if [ "${answer}" = "a" ]; then
+                            cmd_add_outbound "${name}" "${file}"
+                        else
+                            cmd_edit_outbound "${name}" "${file}"
+                        fi
+                        ;;
+                    d)
+                        printf '要删除的出站名: '; read -r name || true
+                        cmd_remove_outbound "${name}"
+                        ;;
+                    b)
+                        printf '出站名: '; read -r name || true
+                        cmd_set_binding "${name}"
+                        ;;
+                    0|'') ;;
+                    *) printf '输入不合法。\n' ;;
+                esac
+                ;;
+            3)
+                printf '新节点端口（当前 %s）: ' "${CFG_PORT}"
+                read -r answer || true
+                [ -n "${answer}" ] && cmd_set_port "${answer}"
+                ;;
+            4)
+                printf '1) 改回源端口  2) 改优选域名: '
+                read -r answer || true
+                if [ "${answer}" = "1" ]; then
+                    printf '新回源端口（任意未占用，random 随机）: '
+                    read -r answer || true
+                    [ -n "${answer}" ] && cmd_set_cdn_origin_port "${answer}"
+                elif [ "${answer}" = "2" ]; then
+                    printf '新优选域名（当前 %s）: ' "${CFG_CDN_PREFERRED_DOMAIN}"
+                    read -r answer || true
+                    [ -n "${answer}" ] && cmd_set_cdn_preferred_domain "${answer}"
+                fi
+                ;;
+            5)
+                printf '新 Reality 域名（完整域名）: '
+                read -r answer || true
+                [ -n "${answer}" ] && cmd_set_reality_domain "${answer}"
+                ;;
+            6)
+                printf '改哪个？node/camo/cdn: '
+                read -r answer || true
+                local prefix="" zone=""
+                printf '新前缀（只输前缀）: '
+                read -r prefix || true
+                printf '新主域名（回车不换）: '
+                read -r zone || true
+                cmd_set_domain "${answer}" "${prefix}" "${zone}"
+                ;;
+            7) cmd_set_token ;;
+            8)
+                printf '重置范围 reality/anytls/hy2/cdn/ss2022/cdn-path/all [all]: '
+                read -r answer || true
+                cmd_reset_credentials "${answer:-all}"
+                ;;
+            9)
+                printf '新节点名前缀（回车清空）: '
+                read -r answer || true
+                cmd_set_node_name_prefix "${answer}"
+                ;;
+            0|'') return 0 ;;
+            *) printf '输入不合法，请重选。\n' ;;
+        esac
+        read_env_file
+    done
+}
+
+menu_installed() {
+    read_env_file
+    while :; do
+        printf '\n'
+        status_summary
+        cat <<'EOF'
+
+  1) 查看现有节点
+  2) 更新
+  3) 修改
+  4) 卸载
+  0) 退出
+EOF
+        local choice=""
+        printf '选择: '
+        read -r choice || true
+        case "${choice}" in
+            1) print_client_info; firewall_reminder ;;
+            2) menu_update ;;
+            3) menu_modify ;;
+            4) cmd_uninstall; return 0 ;;
+            0|'') return 0 ;;
+            *) printf '输入不合法，请重选。\n' ;;
+        esac
+        [ -f "${ENV_PATH}" ] || return 0
+        read_env_file
+    done
+}
+
+menu_partial() {
+    warn "检测到残缺安装（状态文件/二进制/服务缺一部分）。"
+    while :; do
+        cat <<'EOF'
+  1) 修复（按保存状态补完）
+  2) 卸载清理（清干净后重新安装）
+  0) 退出
+EOF
+        local choice=""
+        printf '选择: '
+        read -r choice || true
+        case "${choice}" in
+            1) cmd_repair; return 0 ;;
+            2) cmd_uninstall; return 0 ;;
+            0|'') return 0 ;;
+            *) printf '输入不合法，请重选。\n' ;;
+        esac
+    done
+}
+
+acquire_lock() {
+    mkdir -p "$(dirname "${LOCK_PATH}")"
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"${LOCK_PATH}"
+        if ! flock -w 30 9; then
+            die "另一个 singbox-lite 实例正在运行（运行锁 ${LOCK_PATH}），请等它结束后再试。"
+        fi
+    else
+        local lockdir="${LOCK_PATH}.d"
+        if ! mkdir "${lockdir}" 2>/dev/null; then
+            die "另一个 singbox-lite 实例正在运行（运行锁 ${lockdir}），请等它结束后再试。"
+        fi
+        trap 'rmdir "'"${lockdir}"'" 2>/dev/null || true' EXIT
+    fi
+}
+
+usage() {
+    cat <<EOF
+singbox-lite ${SCRIPT_VERSION}: 全二进制轻量版（sing-box + nginx），五协议+伪装站按需选装。
+出站按需绑定节点，只生成绑定的组合；节点地址用本机 IPv4/IPv6（CDN 用优选域名）。
+仓库: ${REPO_URL}（安装后快捷命令: singbox）
+
+用法:
+  singbox                               交互菜单（三态判断；已安装第一项查看现有节点）
+  ./install.sh install [--with reality,anytls,hy2,cdn,camo] [--port 端口]
+                       [--cdn-origin-port 端口|random]
+                       [--outbound name=file:reality,anytls] [--yes]
+                                        安装（默认协议全不选，至少选一个协议）
+  ./install.sh install-relay [端口] [--yes]
+                                        中转机 = install --with ss2022
+  ./install.sh show                     查看现有节点与健康状态
+  ./install.sh update [--yes]           更新 sing-box（官方源校验）
+  ./install.sh update-script [--yes]    更新脚本本身（${DEFAULT_UPDATE_URL}）
+  ./install.sh uninstall [--yes] [--delete-dns]
+  ./install.sh enable <功能> [--bind 出站名列表] [--yes]
+  ./install.sh disable <功能> [--yes]   凭据/绑定/DNS/证书保留
+  ./install.sh add-outbound <name> <文件> --bind reality,anytls|all [--yes]
+  ./install.sh edit-outbound <name> <文件> [--bind ...] [--yes]
+  ./install.sh set-binding <name> <reality,anytls|all> [--yes]
+  ./install.sh list-outbounds
+  ./install.sh remove-outbound <name> [--yes]
+  ./install.sh set-port <端口> [--yes]
+  ./install.sh set-cdn-origin-port <端口|random> [--yes]
+  ./install.sh set-cdn-preferred-domain <域名> [--yes]   默认 ${DEFAULT_CDN_PREFERRED_DOMAIN}
+  ./install.sh set-reality-domain <完整域名> [--yes]
+  ./install.sh set-domain <node|camo|cdn> <前缀> [主域名] [--yes]
+  ./install.sh set-token [--yes]        更换 CF Token（验证通过才替换）
+  ./install.sh reset-credentials [协议|cdn-path|all] [出站名] [--yes]
+  ./install.sh set-node-name-prefix <前缀> [--yes]
+
+非交互输入（环境变量优先，其次 .env）:
+  CLOUDFLARE_TOKEN / ZONE_NAME / CAMO_ZONE_NAME（伪装分主域名时）
+  NODE_PREFIX / CAMO_PREFIX / CDN_PREFIX（只输前缀；或 NODE_DOMAIN 等完整域名）
+  FEATURES / SINGBOX_PORT / CDN_ORIGIN_PORT / CDN_PREFERRED_DOMAIN
+  REALITY_DOMAIN / PUBLIC_IPV4 / PUBLIC_IPV6 / NODE_NAME_PREFIX
+  SS_PORT / SS_ALLOW_IP / HY2_OBFS（默认 1）/ ACME_EMAIL / FIREWALL_AUTO
+EOF
+}
+
+main() {
+    local cmd="" cmd_arg="" cmd_arg2="" cmd_arg3=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            install|update|update-script|uninstall|show|list-outbounds|ddns|renew-cert|repair)
+                cmd="$1" ;;
+            install-relay)
+                cmd="install"
+                WITH_FEATURES="ss2022"
+                if [ $# -ge 2 ]; then
+                    case "$2" in
+                        --yes|-y) ;;
+                        *) SS_PORT="$2"; export SS_PORT; shift ;;
+                    esac
+                fi ;;
+            add-outbound|edit-outbound)
+                cmd="$1"; shift
+                [ $# -ge 2 ] || die "用法: $0 ${cmd} <name> <outbound.json> --bind reality,anytls"
+                cmd_arg="$1"; cmd_arg2="$2"; shift ;;
+            set-binding)
+                cmd="$1"; shift
+                [ $# -ge 1 ] || die "用法: $0 set-binding <name> <reality,anytls|all>"
+                cmd_arg="$1"
+                if [ $# -ge 2 ]; then
+                    case "$2" in --*) ;; *) cmd_arg2="$2"; shift ;; esac
+                fi ;;
+            set-domain)
+                cmd="$1"; shift
+                [ $# -ge 2 ] || die "用法: $0 set-domain <node|camo|cdn> <前缀> [主域名]"
+                cmd_arg="$1"; cmd_arg2="$2"; shift
+                if [ $# -ge 2 ]; then
+                    case "$2" in --*) ;; *) cmd_arg3="$2"; shift ;; esac
+                fi ;;
+            reset-credentials)
+                cmd="$1"
+                if [ $# -ge 2 ]; then
+                    case "$2" in --*) ;; *) shift; cmd_arg="$1" ;; esac
+                fi
+                if [ $# -ge 2 ]; then
+                    case "$2" in --*) ;; *) shift; cmd_arg2="$1" ;; esac
+                fi ;;
+            remove-outbound|enable|disable|set-port|set-cdn-origin-port|\
+            set-cdn-preferred-domain|set-reality-domain|set-node-name-prefix)
+                cmd="$1"; shift
+                [ $# -gt 0 ] || die "用法: $0 ${cmd} <参数>"
+                cmd_arg="$1" ;;
+            set-token) cmd="$1" ;;
+            --with) shift; [ $# -gt 0 ] || die "用法: --with reality,anytls,hy2,cdn,ss2022,camo"
+                WITH_FEATURES="$1" ;;
+            --with=*) WITH_FEATURES="${1#--with=}" ;;
+            --port) shift; [ $# -gt 0 ] || die "用法: --port <端口>"
+                CLI_PORT="$1" ;;
+            --port=*) CLI_PORT="${1#--port=}" ;;
+            --cdn-origin-port) shift
+                [ $# -gt 0 ] || die "用法: --cdn-origin-port <端口|random>"
+                CLI_CDN_ORIGIN_PORT="$1" ;;
+            --cdn-origin-port=*) CLI_CDN_ORIGIN_PORT="${1#--cdn-origin-port=}" ;;
+            --bind) shift; [ $# -gt 0 ] || die "用法: --bind reality,anytls|all"
+                CLI_BIND_FEATURES="$1" ;;
+            --bind=*) CLI_BIND_FEATURES="${1#--bind=}" ;;
+            --outbound) shift
+                [ $# -gt 0 ] || die "用法: --outbound name=file:reality,anytls"
+                CLI_OUTBOUND_SPECS+=("$1") ;;
+            --outbound=*) CLI_OUTBOUND_SPECS+=("${1#--outbound=}") ;;
+            --firewall-auto) FIREWALL_AUTO_CLI=1 ;;
+            --yes|-y) ASSUME_YES=1 ;;
+            --delete-dns) DELETE_DNS=1 ;;
+            -h|--help|help) usage; return 0 ;;
+            *) die "未知参数: $1。运行 $0 --help 查看用法。" ;;
+        esac
+        shift
+    done
+
+    # 无命令：交互三态菜单（非交互终端则报具体用法）
+    if [ -z "${cmd}" ]; then
+        if [ ! -t 0 ]; then
+            die "非交互运行请指定命令与参数，如: $0 install --with reality,anytls --yes（缺参数会逐项报错）。$0 --help 查看用法。"
+        fi
+        require_root
+        acquire_lock
+        trap on_exit_trap EXIT INT TERM
+        case "$(install_state)" in
+            installed) menu_installed ;;
+            partial) menu_partial ;;
+            none) cmd_install ;;
+        esac
+        return 0
+    fi
+
+    case "${cmd}" in
+        show|list-outbounds) ;;
+        *) acquire_lock ;;
+    esac
+    trap on_exit_trap EXIT INT TERM
+    case "${cmd}" in
+        install) cmd_install ;;
+        update) cmd_update_singbox ;;
+        update-script) cmd_update_script ;;
+        uninstall) cmd_uninstall ;;
+        repair) cmd_repair ;;
+        show) cmd_show ;;
+        enable) cmd_enable "${cmd_arg}" ;;
+        disable) cmd_disable "${cmd_arg}" ;;
+        add-outbound) cmd_add_outbound "${cmd_arg}" "${cmd_arg2}" ;;
+        edit-outbound) cmd_edit_outbound "${cmd_arg}" "${cmd_arg2}" ;;
+        set-binding) cmd_set_binding "${cmd_arg}" "${cmd_arg2}" ;;
+        list-outbounds) cmd_list_outbounds ;;
+        remove-outbound) cmd_remove_outbound "${cmd_arg}" ;;
+        set-port) cmd_set_port "${cmd_arg}" ;;
+        set-cdn-origin-port) cmd_set_cdn_origin_port "${cmd_arg}" ;;
+        set-cdn-preferred-domain) cmd_set_cdn_preferred_domain "${cmd_arg}" ;;
+        set-reality-domain) cmd_set_reality_domain "${cmd_arg}" ;;
+        set-domain) cmd_set_domain "${cmd_arg}" "${cmd_arg2}" "${cmd_arg3}" ;;
+        set-token) cmd_set_token "${CLOUDFLARE_TOKEN:-}" ;;
+        reset-credentials) cmd_reset_credentials "${cmd_arg:-all}" "${cmd_arg2}" ;;
+        set-node-name-prefix) cmd_set_node_name_prefix "${cmd_arg}" ;;
+        ddns) cmd_ddns ;;
+        renew-cert) cmd_renew_cert ;;
+    esac
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+fi
