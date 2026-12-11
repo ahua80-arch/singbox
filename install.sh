@@ -21,7 +21,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="2.0.8"
+SCRIPT_VERSION="2.0.9"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -2461,11 +2461,15 @@ EOF
 - 地址用 IP、SNI 用域名，做链式代理时不用解析入口域名。
 EOF
     fi
-    if [ "${mode}" = "outbound" ] && ! feature_enabled ss2022; then
-        printf '\n未启用 SS2022，无中转 outbound JSON。\n'
+    # 中转 outbound JSON 只在纯中转机（只装 ss2022）显示，入口机不显示：
+    # 需要时到中转机上运行脚本查看，第三方中转去第三方处看。
+    local relay_only=0
+    [ "${CFG_FEATURES}" = "ss2022" ] && relay_only=1
+    if [ "${mode}" = "outbound" ] && [ "${relay_only}" -ne 1 ]; then
+        printf '\n本机不是纯中转机，不显示中转 outbound JSON（到中转机上运行脚本查看）。\n'
     fi
-    if { [ "${mode}" = "outbound" ] || [ "${mode}" = "all" ]; } \
-        && feature_enabled ss2022; then
+    if { [ "${mode}" = "outbound" ] || [ "${mode}" = "all" ] || [ "${mode}" = "links" ]; } \
+        && [ "${relay_only}" -eq 1 ]; then
         printf '\n--- 中转 outbound JSON（复制到入口机，add-outbound 时选绑定节点）---\n'
         for name in $(bound_outbounds_for ss2022); do
             local variant addr suffix
@@ -2489,7 +2493,7 @@ EOF
         done
     fi
     if [ "${mode}" = "links" ]; then
-        printf '\nClash YAML 用 singbox show yaml，中转 outbound JSON 用 singbox show outbound。\n'
+        printf '\nClash YAML 用 singbox show yaml。\n'
     fi
     printf '====================================================\n'
 }
@@ -3506,7 +3510,7 @@ menu_show_nodes() {
   1) 节点链接
   2) Clash YAML
 EOF
-        if feature_enabled ss2022; then
+        if [ "${CFG_FEATURES}" = "ss2022" ]; then
             printf '  3) 中转 outbound JSON\n'
         fi
         printf '  0) 返回\n'
@@ -3517,7 +3521,7 @@ EOF
             1) print_client_info links; firewall_reminder ;;
             2) print_client_info yaml ;;
             3)
-                if feature_enabled ss2022; then
+                if [ "${CFG_FEATURES}" = "ss2022" ]; then
                     print_client_info outbound
                 else
                     printf '输入不合法，请重选。\n'

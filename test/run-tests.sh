@@ -267,8 +267,8 @@ if printf '%s' "${YAML_INFO}" | grep -qE '^(vless|anytls|hysteria2|ss)://'; then
 else
     ok "yaml 模式不含节点链接"
 fi
-print_client_info outbound | grep -q '未启用 SS2022' \
-    && ok "outbound 模式未启用 SS2022 提示" || bad "outbound 模式未启用 SS2022 提示"
+print_client_info outbound | grep -q '不是纯中转机' \
+    && ok "入口机不显示中转 JSON" || bad "入口机不显示中转 JSON"
 ALL_INFO="$(print_client_info all)"
 printf '%s' "${ALL_INFO}" | grep -q 'proxies:' \
     && printf '%s' "${ALL_INFO}" | grep -q 'vless://' \
