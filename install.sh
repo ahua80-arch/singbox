@@ -21,7 +21,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="2.1.1"
+SCRIPT_VERSION="2.1.2"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -2014,100 +2014,82 @@ write_camo_site() {
     [ -n "${mail_domain}" ] || mail_domain="example.internal"
     mkdir -p "${root}/assets"
     cat > "${root}/assets/style.css" <<'EOF'
-:root{--ink:#1c2733;--muted:#5b6b7a;--brand:#14539e;--brand-dark:#0d3f78;--violet:#6d4fc2;--teal:#0ea5b7;--line:#d9e2ec}
+:root{--ink:#1c2733;--muted:#5b6b7a;--brand:#14539e;--brand-dark:#0d3f78;--line:#d9e2ec;
+--radius:10px;--gap:16px;--pad:20px;--fs:14px;--fs-sm:12.5px;--fs-h:16px}
 *{box-sizing:border-box}
-body{margin:0;font-family:"Segoe UI",system-ui,-apple-system,"Helvetica Neue",Arial,sans-serif;color:var(--ink);min-height:100vh;
-background:
-  radial-gradient(900px 480px at 85% -10%,rgba(59,130,246,.28),rgba(59,130,246,0) 60%),
-  radial-gradient(760px 420px at -10% 10%,rgba(109,79,194,.18),rgba(109,79,194,0) 55%),
-  radial-gradient(620px 380px at 50% 115%,rgba(14,165,183,.16),rgba(14,165,183,0) 60%),
-  linear-gradient(160deg,#dbe7f5 0%,#eef2f6 42%,#e6edf5 100%);
-background-attachment:fixed}
-body::before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.5;
-background-image:radial-gradient(rgba(20,83,158,.13) 1px,transparent 1.4px);
-background-size:22px 22px}
-header{position:relative;background:rgba(255,255,255,.92);border-bottom:1px solid var(--line);box-shadow:0 1px 10px rgba(16,42,67,.08);backdrop-filter:blur(6px)}
-.nav{max-width:1080px;margin:0 auto;padding:12px 20px;display:flex;gap:26px;align-items:center;flex-wrap:wrap}
-.logo{display:flex;align-items:center;gap:11px;font-weight:700;font-size:19px;color:var(--brand);letter-spacing:.2px}
-.logo svg{width:40px;height:40px;flex:none;filter:drop-shadow(0 4px 8px rgba(20,83,158,.35))}
-.logo small{display:block;font-weight:500;font-size:11px;color:var(--muted);letter-spacing:1.6px;text-transform:uppercase}
-.nav a{color:var(--ink);text-decoration:none;font-size:15px}
+body{margin:0;font-family:"Segoe UI",system-ui,-apple-system,"Helvetica Neue",Arial,sans-serif;color:var(--ink);font-size:var(--fs);min-height:100vh;background:linear-gradient(160deg,#e3ecf6,#eef2f6 45%,#e8eef5)}
+header{position:relative;background:rgba(255,255,255,.95);border-bottom:1px solid var(--line)}
+.nav{max-width:1080px;margin:0 auto;padding:10px 20px;display:flex;gap:24px;align-items:center;flex-wrap:wrap}
+.logo{display:flex;align-items:center;gap:10px;font-weight:700;font-size:17px;color:var(--brand)}
+.logo svg{width:32px;height:32px;flex:none}
+.logo small{display:block;font-weight:500;font-size:10px;color:var(--muted);letter-spacing:1.6px;text-transform:uppercase}
+.nav a{color:var(--ink);text-decoration:none;font-size:var(--fs)}
 .nav a:hover{color:var(--brand)}
 .nav .spacer{flex:1}
-.nav .pill{font-size:12px;color:#0b6e4f;background:#e2f4ec;border:1px solid #b7e2cf;border-radius:999px;padding:4px 11px;display:inline-flex;gap:6px;align-items:center}
-.dot{width:8px;height:8px;border-radius:50%;background:#17a673;box-shadow:0 0 0 3px rgba(23,166,115,.18)}
-.wrap{position:relative;max-width:1080px;margin:26px auto;padding:0 20px}
-.hero{position:relative;overflow:hidden;border-radius:16px;color:#fff;margin-bottom:20px;
-background:linear-gradient(115deg,#0b2f5e 0%,#14539e 45%,#6d4fc2 100%);
-box-shadow:0 16px 36px rgba(13,63,120,.35)}
-.hero-in{display:grid;grid-template-columns:1.15fr .85fr;gap:10px;align-items:center;padding:30px 34px}
-.hero h1{margin:0 0 10px;font-size:30px;line-height:1.2;letter-spacing:.2px}
-.hero p{margin:0;color:rgba(255,255,255,.85);line-height:1.65;font-size:15px;max-width:520px}
-.hero .tag{display:inline-block;font-size:11px;letter-spacing:2px;text-transform:uppercase;color:#bcd7ff;border:1px solid rgba(188,215,255,.45);border-radius:999px;padding:4px 11px;margin-bottom:14px}
-.hero-art{width:100%;height:auto;display:block}
-@media(max-width:760px){.hero-in{grid-template-columns:1fr;padding:24px 22px}.hero h1{font-size:24px}}
-.grid{display:grid;grid-template-columns:340px 1fr;gap:20px}
+.nav .pill{font-size:var(--fs-sm);color:#0b6e4f;background:#e2f4ec;border:1px solid #b7e2cf;border-radius:999px;padding:4px 11px;display:inline-flex;gap:6px;align-items:center}
+.dot{width:8px;height:8px;border-radius:50%;background:#17a673;flex:none}
+.wrap{position:relative;max-width:1080px;margin:24px auto;padding:0 20px}
+/* unified icon system: 24x24 viewBox, stroke 2, fixed display sizes */
+.ic{width:40px;height:40px;border-radius:var(--radius);display:inline-flex;align-items:center;justify-content:center;color:var(--brand);background:#e8f0f9;flex:none}
+.ic svg{width:20px;height:20px;flex:none;display:block}
+.ic-sm{width:32px;height:32px}
+.ic-sm svg{width:16px;height:16px}
+.hero{overflow:hidden;border-radius:var(--radius);color:#fff;margin-bottom:var(--gap);background:linear-gradient(115deg,#0b2f5e,#14539e)}
+.hero-in{display:grid;grid-template-columns:1.2fr .8fr;gap:var(--gap);align-items:center;padding:24px 28px}
+.hero h1{margin:0 0 8px;font-size:26px;line-height:1.25}
+.hero p{margin:0;color:rgba(255,255,255,.85);line-height:1.6;font-size:var(--fs);max-width:500px}
+.hero .tag{display:inline-block;font-size:11px;letter-spacing:2px;text-transform:uppercase;color:#bcd7ff;border:1px solid rgba(188,215,255,.45);border-radius:999px;padding:3px 10px;margin-bottom:12px}
+.hero-art{width:100%;max-width:300px;height:auto;display:block;margin:0 auto}
+@media(max-width:760px){.hero-in{grid-template-columns:1fr;padding:20px}.hero h1{font-size:22px}.hero-art{max-width:220px}}
+.grid{display:grid;grid-template-columns:340px 1fr;gap:var(--gap);align-items:stretch}
 @media(max-width:760px){.grid{grid-template-columns:1fr}}
-.card{background:rgba(255,255,255,.96);border:1px solid rgba(217,226,236,.9);border-radius:12px;padding:22px;box-shadow:0 10px 28px rgba(16,42,67,.13),0 2px 6px rgba(16,42,67,.07)}
-.card h2{margin:0 0 14px;font-size:17px;display:flex;align-items:center;gap:9px}
-.card h2 .ic{width:30px;height:30px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;color:#fff;background:linear-gradient(140deg,var(--brand),var(--violet));flex:none}
-.card h2 .ic svg{width:17px;height:17px}
+.card{background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:var(--pad);height:100%}
+.card h2{margin:0 0 14px;font-size:var(--fs-h);display:flex;align-items:center;gap:10px}
 label{display:block;font-size:13px;color:var(--muted);margin:12px 0 5px}
 input{width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:15px;background:#fbfdff}
 input:focus{outline:2px solid rgba(20,83,158,.35);border-color:var(--brand)}
-button{width:100%;margin-top:16px;padding:11px;border:0;border-radius:6px;background:linear-gradient(180deg,#1a63b8,var(--brand-dark));color:#fff;font-size:15px;cursor:pointer;box-shadow:0 4px 12px rgba(20,83,158,.30)}
-button:hover{filter:brightness(1.07)}
+button{width:100%;margin-top:16px;padding:11px;border:0;border-radius:6px;background:var(--brand);color:#fff;font-size:15px;cursor:pointer}
+button:hover{background:var(--brand-dark)}
 .err{display:none;margin-top:12px;padding:9px 12px;background:#fdf0f0;border:1px solid #f0c9c9;border-radius:6px;color:#9c2b2b;font-size:13px}
 ul{margin:0;padding-left:18px;line-height:2}
 a{color:var(--brand);text-decoration:none}a:hover{text-decoration:underline}
 .meta{color:var(--muted);font-size:13px}
-footer{position:relative;max-width:1080px;margin:10px auto 36px;padding:0 20px;color:var(--muted);font-size:13px;line-height:1.9}
-table{width:100%;border-collapse:collapse;font-size:14px}
+footer{position:relative;max-width:1080px;margin:10px auto 32px;padding:0 20px;color:var(--muted);font-size:13px;line-height:1.9}
+table{width:100%;border-collapse:collapse;font-size:var(--fs)}
 td,th{border-bottom:1px solid var(--line);padding:9px 6px;text-align:left;vertical-align:top}
-.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin:20px 0}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:var(--gap);margin:var(--gap) 0}
 @media(max-width:760px){.stats{grid-template-columns:repeat(2,1fr)}}
-.stat{background:rgba(255,255,255,.96);border:1px solid rgba(217,226,236,.9);border-radius:12px;padding:16px 18px;box-shadow:0 8px 22px rgba(16,42,67,.10)}
-.stat .num{font-size:26px;font-weight:700;color:var(--brand-dark);line-height:1.1}
-.stat .num span{font-size:14px;color:var(--violet)}
-.stat .lbl{font-size:12.5px;color:var(--muted);margin-top:4px;display:flex;gap:6px;align-items:center}
-.stat .lbl svg{width:15px;height:15px;color:var(--teal);flex:none}
-.sysgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+.stat{background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:16px;height:100%}
+.stat .num{font-size:24px;font-weight:700;color:var(--brand-dark);line-height:1.15}
+.stat .num span{font-size:14px;color:var(--muted)}
+.stat .lbl{font-size:var(--fs-sm);color:var(--muted);margin-top:5px;display:flex;gap:6px;align-items:center}
+.stat .lbl svg{width:16px;height:16px;color:var(--brand);flex:none;display:block}
+.sysgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:var(--gap)}
 @media(max-width:760px){.sysgrid{grid-template-columns:repeat(2,1fr)}}
 @media(max-width:430px){.sysgrid{grid-template-columns:1fr}}
-.sys{display:block;border:1px solid var(--line);border-radius:12px;padding:16px;background:linear-gradient(180deg,#fff,#f4f8fc);color:var(--ink);transition:transform .15s,box-shadow .15s}
-.sys:hover{transform:translateY(-2px);box-shadow:0 10px 22px rgba(16,42,67,.14);text-decoration:none}
-.sys .ic{width:42px;height:42px;border-radius:11px;display:flex;align-items:center;justify-content:center;color:#fff;margin-bottom:10px}
-.sys .ic svg{width:22px;height:22px}
+.sys{display:block;border:1px solid var(--line);border-radius:var(--radius);padding:16px;background:#fff;color:var(--ink);height:100%}
+.sys:hover{border-color:var(--brand);text-decoration:none}
+.sys .ic{margin-bottom:10px}
 .sys b{display:block;font-size:15px;margin-bottom:3px}
-.sys span{font-size:12.5px;color:var(--muted);line-height:1.5;display:block}
-.c1{background:linear-gradient(140deg,#14539e,#3b82f6)}.c2{background:linear-gradient(140deg,#6d4fc2,#9b7ede)}
-.c3{background:linear-gradient(140deg,#0ea5b7,#2dd4bf)}.c4{background:linear-gradient(140deg,#e08a1e,#f5b04c)}
-.c5{background:linear-gradient(140deg,#17a673,#3ecf8e)}.c6{background:linear-gradient(140deg,#c24f7c,#e58bb1)}
-.badge{display:inline-block;font-size:11px;font-weight:600;letter-spacing:.4px;border-radius:999px;padding:2px 9px;vertical-align:1px;margin-right:7px}
-.b-it{background:#e3edfb;color:#14539e}.b-hr{background:#e2f4ec;color:#0b6e4f}
-.b-fin{background:#fdf0dc;color:#96650f}.b-adm{background:#efe9fb;color:#5a3fa8}
-.b-sec{background:#fde4e4;color:#9c2b2b}
+.sys span{font-size:var(--fs-sm);color:var(--muted);line-height:1.5;display:block}
+.badge{display:inline-block;font-size:11px;font-weight:600;letter-spacing:.4px;border-radius:999px;padding:2px 9px;vertical-align:1px;margin-right:7px;background:#e8f0f9;color:var(--brand-dark)}
 .news{list-style:none;padding:0;line-height:1.55}
-.news li{padding:10px 0;border-bottom:1px dashed var(--line)}
+.news li{padding:10px 0;border-bottom:1px solid var(--line)}
 .news li:last-child{border-bottom:0}
 .news .meta{display:block;margin-top:3px}
-.statusbar{position:relative;max-width:1080px;margin:22px auto 0;padding:0 20px}
-.statusbar-in{display:flex;flex-wrap:wrap;gap:8px 26px;align-items:center;background:rgba(255,255,255,.92);border:1px solid var(--line);border-radius:12px;padding:12px 18px;font-size:13px;color:var(--muted);box-shadow:0 6px 18px rgba(16,42,67,.08)}
+.statusbar{position:relative;max-width:1080px;margin:20px auto 0;padding:0 20px}
+.statusbar-in{display:flex;flex-wrap:wrap;gap:8px 24px;align-items:center;background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:12px 16px;font-size:13px;color:var(--muted)}
 .statusbar b{color:var(--ink);font-weight:600}
 .statusbar .item{display:inline-flex;gap:7px;align-items:center}
-.pagehead{display:flex;gap:16px;align-items:center;margin-bottom:18px}
-.pagehead .ic{width:54px;height:54px;border-radius:14px;display:flex;align-items:center;justify-content:center;color:#fff;background:linear-gradient(140deg,var(--brand),var(--violet));box-shadow:0 10px 22px rgba(20,83,158,.30);flex:none}
-.pagehead .ic svg{width:28px;height:28px}
-.pagehead h1{margin:0;font-size:24px}
-.pagehead p{margin:4px 0 0;color:var(--muted);font-size:14px}
+.pagehead{display:flex;gap:14px;align-items:center;margin-bottom:var(--gap)}
+.pagehead h1{margin:0;font-size:22px}
+.pagehead p{margin:4px 0 0;color:var(--muted);font-size:var(--fs)}
 .helplist{list-style:none;padding:0;line-height:1.6}
-.helplist li{display:flex;gap:13px;padding:13px 0;border-bottom:1px dashed var(--line)}
+.helplist li{display:flex;gap:12px;padding:12px 0;border-bottom:1px solid var(--line);align-items:flex-start}
 .helplist li:last-child{border-bottom:0}
-.helplist .ic{width:36px;height:36px;border-radius:10px;display:flex;align-items:center;justify-content:center;color:#fff;flex:none}
-.helplist .ic svg{width:19px;height:19px}
-.notfound{text-align:center;padding:26px 10px 10px}
-.notfound svg{width:min(340px,80vw);height:auto}
-.notfound .code{font-size:54px;font-weight:800;letter-spacing:2px;background:linear-gradient(90deg,var(--brand),var(--violet));-webkit-background-clip:text;background-clip:text;color:transparent;line-height:1.1}
+.notfound{text-align:center;padding:20px 10px}
+.notfound svg{width:min(260px,75vw);height:auto}
+.notfound .code{font-size:48px;font-weight:800;letter-spacing:2px;color:var(--brand-dark);line-height:1.1}
 EOF
     cat > "${root}/assets/app.js" <<'EOF'
 // Internal portal sign-in: client-side only, nothing is sent anywhere.
@@ -2133,7 +2115,7 @@ EOF
 <link rel="stylesheet" href="/assets/style.css">'
     # SVG 图标库（内联 sprite，各页共用；无外部资源）
     local sprite='<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
-<symbol id="i-logo" viewBox="0 0 64 64"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#14539e"/><stop offset="1" stop-color="#6d4fc2"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#lg)"/><path d="M12 45 L32 15 L52 45 L41 45 L32 29 L23 45 Z" fill="#fff"/><circle cx="32" cy="49" r="3.4" fill="#7dd3fc"/></symbol>
+<symbol id="i-logo" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#14539e"/><path d="M12 45 L32 15 L52 45 L41 45 L32 29 L23 45 Z" fill="#fff"/><circle cx="32" cy="49" r="3.4" fill="#fff"/></symbol>
 <symbol id="i-bell" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></symbol>
 <symbol id="i-grid" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
 <symbol id="i-mail" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-10 6L2 7"/></symbol>
@@ -2150,7 +2132,7 @@ EOF
 <symbol id="i-building" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 21V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16"/><path d="M16 9h3a1 1 0 0 1 1 1v11"/><path d="M2 21h20M8 7h2M8 11h2M8 15h2M12 7h0M12 11h0"/></symbol>
 <symbol id="i-help" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.3A2.6 2.6 0 1 1 12 12.5V14"/><path d="M12 17.5h.01"/></symbol>
 <symbol id="i-wifi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2.5 9a15 15 0 0 1 19 0M5.5 12.5a10.5 10.5 0 0 1 13 0M8.6 16a6 6 0 0 1 6.8 0"/><path d="M12 19.5h.01"/></symbol>
-<symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5 9.5 18 20 6.5"/></symbol>
+<symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5 9.5 18 20 6.5"/></symbol>
 </defs></svg>'
     local nav="<header><div class=\"nav\"><span class=\"logo\"><svg aria-hidden=\"true\"><use href=\"#i-logo\"/></svg><span>Starbridge Technologies<small>Employee Portal</small></span></span>
 <a href=\"/\">Home</a><a href=\"/notice.html\">Announcements</a><a href=\"/systems.html\">Systems</a><a href=\"/help.html\">Help Center</a><span class=\"spacer\"></span><span class=\"pill\"><span class=\"dot\"></span>All systems normal</span></div></header>"
@@ -2183,28 +2165,17 @@ ${nav}
 <p>Approvals, email, attendance, expenses and documents &mdash; sign in once with your company account and reach everything from here, on campus or on the road.</p>
 </div>
 <svg class="hero-art" viewBox="0 0 420 260" role="img" aria-label="Global network illustration">
-<defs>
-<linearGradient id="hg1" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7dd3fc"/><stop offset="1" stop-color="#c4b5fd"/></linearGradient>
-<radialGradient id="hg2" cx=".5" cy=".45" r=".65"><stop offset="0" stop-color="rgba(125,211,252,.5)"/><stop offset="1" stop-color="rgba(125,211,252,0)"/></radialGradient>
-</defs>
-<circle cx="210" cy="130" r="118" fill="url(#hg2)"/>
 <circle cx="210" cy="130" r="86" fill="none" stroke="rgba(255,255,255,.55)" stroke-width="1.6"/>
-<ellipse cx="210" cy="130" rx="86" ry="34" fill="none" stroke="rgba(255,255,255,.4)" stroke-width="1.3"/>
-<ellipse cx="210" cy="130" rx="34" ry="86" fill="none" stroke="rgba(255,255,255,.4)" stroke-width="1.3"/>
-<ellipse cx="210" cy="130" rx="64" ry="86" fill="none" stroke="rgba(255,255,255,.25)" stroke-width="1.1"/>
-<path d="M124 130h172M210 44v172" stroke="rgba(255,255,255,.3)" stroke-width="1.1"/>
-<path d="M60 196 Q210 60 360 178" fill="none" stroke="url(#hg1)" stroke-width="2.4" stroke-dasharray="6 7" stroke-linecap="round"/>
-<path d="M84 66 Q230 170 348 58" fill="none" stroke="rgba(255,255,255,.65)" stroke-width="2" stroke-dasharray="2 8" stroke-linecap="round"/>
-<g fill="#fff"><circle cx="60" cy="196" r="5"/><circle cx="360" cy="178" r="5"/><circle cx="84" cy="66" r="4.4"/><circle cx="348" cy="58" r="4.4"/><circle cx="210" cy="44" r="4.4"/><circle cx="296" cy="130" r="4"/></g>
-<g fill="none" stroke="rgba(255,255,255,.7)"><circle cx="60" cy="196" r="11"/><circle cx="360" cy="178" r="11"/><circle cx="348" cy="58" r="10"/></g>
-<g fill="#7dd3fc"><circle cx="150" cy="88" r="3.4"/><circle cx="262" cy="196" r="3.4"/><circle cx="318" cy="96" r="3"/><circle cx="116" cy="164" r="3"/></g>
-<rect x="176" y="112" width="68" height="36" rx="9" fill="rgba(255,255,255,.14)" stroke="rgba(255,255,255,.55)"/>
-<path d="M188 130h14l5-9 7 18 5-9h13" fill="none" stroke="#7dd3fc" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<ellipse cx="210" cy="130" rx="86" ry="34" fill="none" stroke="rgba(255,255,255,.35)" stroke-width="1.3"/>
+<ellipse cx="210" cy="130" rx="34" ry="86" fill="none" stroke="rgba(255,255,255,.35)" stroke-width="1.3"/>
+<path d="M124 130h172" stroke="rgba(255,255,255,.3)" stroke-width="1.1"/>
+<path d="M60 196 Q210 60 360 178" fill="none" stroke="rgba(255,255,255,.75)" stroke-width="2" stroke-dasharray="5 7" stroke-linecap="round"/>
+<g fill="#fff"><circle cx="60" cy="196" r="4.5"/><circle cx="360" cy="178" r="4.5"/><circle cx="210" cy="44" r="4"/></g>
 </svg>
 </div></section>
 <div class="grid">
 <section class="card">
-<h2><span class="ic"><svg><use href="#i-key"/></svg></span>Employee Sign In</h2>
+<h2><span class="ic ic-sm"><svg><use href="#i-key"/></svg></span>Employee Sign In</h2>
 <p class="meta">Sign in with your company account. New joiners: see the account setup guide in the Help Center before your first sign-in.</p>
 <form id="login-form" autocomplete="off">
 <label for="username">Employee ID / Username</label>
@@ -2217,13 +2188,13 @@ ${nav}
 <p class="meta">Forgot your password? Contact the service desk to reset it, or see the <a href="/help.html">Help Center</a>.</p>
 </section>
 <section class="card">
-<h2><span class="ic"><svg><use href="#i-bell"/></svg></span>Announcements</h2>
+<h2><span class="ic ic-sm"><svg><use href="#i-bell"/></svg></span>Announcements</h2>
 <ul class="news">
-<li><span class="badge b-it">IT</span><a href="/notice.html">Office network upgrade and maintenance window</a><span class="meta">IT Department &middot; Dec 8, 2026</span></li>
-<li><span class="badge b-hr">HR</span><a href="/notice.html">Updated onboarding account provisioning process</a><span class="meta">Human Resources &middot; Dec 2, 2026</span></li>
-<li><span class="badge b-fin">Finance</span><a href="/notice.html">Travel expense submission policy (2026 edition)</a><span class="meta">Finance &middot; Nov 25, 2026</span></li>
-<li><span class="badge b-adm">Admin</span><a href="/notice.html">Meeting room booking system user guide</a><span class="meta">Administration &middot; Nov 18, 2026</span></li>
-<li><span class="badge b-sec">Security</span><a href="/notice.html">Security reminder: watch out for phishing email</a><span class="meta">IT Department &middot; Nov 11, 2026</span></li>
+<li><span class="badge">IT</span><a href="/notice.html">Office network upgrade and maintenance window</a><span class="meta">IT Department &middot; Dec 8, 2026</span></li>
+<li><span class="badge">HR</span><a href="/notice.html">Updated onboarding account provisioning process</a><span class="meta">Human Resources &middot; Dec 2, 2026</span></li>
+<li><span class="badge">Finance</span><a href="/notice.html">Travel expense submission policy (2026 edition)</a><span class="meta">Finance &middot; Nov 25, 2026</span></li>
+<li><span class="badge">Admin</span><a href="/notice.html">Meeting room booking system user guide</a><span class="meta">Administration &middot; Nov 18, 2026</span></li>
+<li><span class="badge">Security</span><a href="/notice.html">Security reminder: watch out for phishing email</a><span class="meta">IT Department &middot; Nov 11, 2026</span></li>
 </ul>
 </section>
 </div>
@@ -2234,14 +2205,14 @@ ${nav}
 <div class="stat"><div class="num">24<span>/7</span></div><div class="lbl"><svg><use href="#i-shield"/></svg>Security monitoring coverage</div></div>
 </div>
 <section class="card">
-<h2><span class="ic"><svg><use href="#i-grid"/></svg></span>Quick Links</h2>
+<h2><span class="ic ic-sm"><svg><use href="#i-grid"/></svg></span>Quick Links</h2>
 <div class="sysgrid">
-<a class="sys" href="/systems.html"><span class="ic c1"><svg><use href="#i-grid"/></svg></span><b>OA Workspace</b><span>Approvals, documents and workflows</span></a>
-<a class="sys" href="/systems.html"><span class="ic c2"><svg><use href="#i-mail"/></svg></span><b>Webmail</b><span>Company email in your browser</span></a>
-<a class="sys" href="/systems.html"><span class="ic c3"><svg><use href="#i-clock"/></svg></span><b>Attendance</b><span>Clock-in, leave and overtime</span></a>
-<a class="sys" href="/systems.html"><span class="ic c4"><svg><use href="#i-receipt"/></svg></span><b>Expenses</b><span>Travel and daily expense claims</span></a>
-<a class="sys" href="/systems.html"><span class="ic c5"><svg><use href="#i-kanban"/></svg></span><b>Project Management</b><span>Tasks, boards and milestones</span></a>
-<a class="sys" href="/systems.html"><span class="ic c6"><svg><use href="#i-folder"/></svg></span><b>Document Center</b><span>Policies, templates and guides</span></a>
+<a class="sys" href="/systems.html"><span class="ic"><svg><use href="#i-grid"/></svg></span><b>OA Workspace</b><span>Approvals, documents and workflows</span></a>
+<a class="sys" href="/systems.html"><span class="ic"><svg><use href="#i-mail"/></svg></span><b>Webmail</b><span>Company email in your browser</span></a>
+<a class="sys" href="/systems.html"><span class="ic"><svg><use href="#i-clock"/></svg></span><b>Attendance</b><span>Clock-in, leave and overtime</span></a>
+<a class="sys" href="/systems.html"><span class="ic"><svg><use href="#i-receipt"/></svg></span><b>Expenses</b><span>Travel and daily expense claims</span></a>
+<a class="sys" href="/systems.html"><span class="ic"><svg><use href="#i-kanban"/></svg></span><b>Project Management</b><span>Tasks, boards and milestones</span></a>
+<a class="sys" href="/systems.html"><span class="ic"><svg><use href="#i-folder"/></svg></span><b>Document Center</b><span>Policies, templates and guides</span></a>
 </div>
 </section>
 </div>
@@ -2263,11 +2234,11 @@ ${nav}
 <div class="pagehead"><span class="ic"><svg><use href="#i-bell"/></svg></span><div><h1>Announcements</h1><p>Company notices from IT, HR, Finance and Administration.</p></div></div>
 <table>
 <tr><th>Title</th><th>Department</th><th>Date</th></tr>
-<tr><td><span class="badge b-it">IT</span>Office network upgrade and maintenance window</td><td>IT Department</td><td>2026-12-08</td></tr>
-<tr><td><span class="badge b-hr">HR</span>Updated onboarding account provisioning process</td><td>Human Resources</td><td>2026-12-02</td></tr>
-<tr><td><span class="badge b-fin">Finance</span>Travel expense submission policy (2026 edition)</td><td>Finance</td><td>2026-11-25</td></tr>
-<tr><td><span class="badge b-adm">Admin</span>Meeting room booking system user guide</td><td>Administration</td><td>2026-11-18</td></tr>
-<tr><td><span class="badge b-sec">Security</span>Security reminder: watch out for phishing email</td><td>IT Department</td><td>2026-11-11</td></tr>
+<tr><td><span class="badge">IT</span>Office network upgrade and maintenance window</td><td>IT Department</td><td>2026-12-08</td></tr>
+<tr><td><span class="badge">HR</span>Updated onboarding account provisioning process</td><td>Human Resources</td><td>2026-12-02</td></tr>
+<tr><td><span class="badge">Finance</span>Travel expense submission policy (2026 edition)</td><td>Finance</td><td>2026-11-25</td></tr>
+<tr><td><span class="badge">Admin</span>Meeting room booking system user guide</td><td>Administration</td><td>2026-11-18</td></tr>
+<tr><td><span class="badge">Security</span>Security reminder: watch out for phishing email</td><td>IT Department</td><td>2026-11-11</td></tr>
 </table>
 <p style="line-height:1.9">To improve office network stability, the IT Department will upgrade the core switching equipment in the coming days. Wired and wireless connectivity on campus may drop briefly during the maintenance window, so please save your work in advance and avoid scheduling important online meetings then. If you run into network problems, contact the service desk at ext. 8001.</p>
 </section></div>
@@ -2288,12 +2259,12 @@ ${nav}
 <div class="wrap"><section class="card">
 <div class="pagehead"><span class="ic"><svg><use href="#i-grid"/></svg></span><div><h1>Company Systems</h1><p>Every internal system, one sign-in. All entries require your company account.</p></div></div>
 <div class="sysgrid">
-<a class="sys" href="/systems.html"><span class="ic c1"><svg><use href="#i-grid"/></svg></span><b>OA Workspace</b><span>Approvals, documents, workflows<br>Owner: IT Department</span></a>
-<a class="sys" href="/systems.html"><span class="ic c2"><svg><use href="#i-mail"/></svg></span><b>Webmail</b><span>Company email<br>Owner: IT Department</span></a>
-<a class="sys" href="/systems.html"><span class="ic c3"><svg><use href="#i-clock"/></svg></span><b>Attendance</b><span>Clock-in, leave, overtime<br>Owner: Human Resources</span></a>
-<a class="sys" href="/systems.html"><span class="ic c4"><svg><use href="#i-receipt"/></svg></span><b>Expenses</b><span>Travel and daily expense claims<br>Owner: Finance</span></a>
-<a class="sys" href="/systems.html"><span class="ic c5"><svg><use href="#i-kanban"/></svg></span><b>Project Management</b><span>Tasks and milestones<br>Owner: Engineering Operations</span></a>
-<a class="sys" href="/systems.html"><span class="ic c6"><svg><use href="#i-folder"/></svg></span><b>Document Center</b><span>Policies and templates<br>Owner: Administration</span></a>
+<a class="sys" href="/systems.html"><span class="ic"><svg><use href="#i-grid"/></svg></span><b>OA Workspace</b><span>Approvals, documents, workflows<br>Owner: IT Department</span></a>
+<a class="sys" href="/systems.html"><span class="ic"><svg><use href="#i-mail"/></svg></span><b>Webmail</b><span>Company email<br>Owner: IT Department</span></a>
+<a class="sys" href="/systems.html"><span class="ic"><svg><use href="#i-clock"/></svg></span><b>Attendance</b><span>Clock-in, leave, overtime<br>Owner: Human Resources</span></a>
+<a class="sys" href="/systems.html"><span class="ic"><svg><use href="#i-receipt"/></svg></span><b>Expenses</b><span>Travel and daily expense claims<br>Owner: Finance</span></a>
+<a class="sys" href="/systems.html"><span class="ic"><svg><use href="#i-kanban"/></svg></span><b>Project Management</b><span>Tasks and milestones<br>Owner: Engineering Operations</span></a>
+<a class="sys" href="/systems.html"><span class="ic"><svg><use href="#i-folder"/></svg></span><b>Document Center</b><span>Policies and templates<br>Owner: Administration</span></a>
 </div>
 <p class="meta" style="margin-top:16px">All systems above require sign-in. For access requests, contact the owning department.</p>
 </section></div>
@@ -2314,11 +2285,11 @@ ${nav}
 <div class="wrap"><section class="card">
 <div class="pagehead"><span class="ic"><svg><use href="#i-help"/></svg></span><div><h1>Help Center</h1><p>Account, access and network questions &mdash; start here before calling the service desk.</p></div></div>
 <ul class="helplist">
-<li><span class="ic c1"><svg><use href="#i-user"/></svg></span><div><b>Account setup</b><br>New joiner accounts are provisioned by Human Resources; the initial password is sent by SMS.</div></li>
-<li><span class="ic c2"><svg><use href="#i-key"/></svg></span><div><b>Forgot your password</b><br>Bring your employee badge to the IT service desk, or call ext. 8001 for identity verification and reset.</div></li>
-<li><span class="ic c6"><svg><use href="#i-shield"/></svg></span><div><b>Account lockout</b><br>Five incorrect password attempts lock the account for 15 minutes. Please do not keep retrying while locked.</div></li>
-<li><span class="ic c5"><svg><use href="#i-check"/></svg></span><div><b>Access requests</b><br>System access is granted after line-manager approval; submit the request in the OA Workspace.</div></li>
-<li><span class="ic c3"><svg><use href="#i-wifi"/></svg></span><div><b>Network issues</b><br>Restart your computer and check the cable connection first. If the problem persists, take a screenshot of the error and contact the service desk.</div></li>
+<li><span class="ic"><svg><use href="#i-user"/></svg></span><div><b>Account setup</b><br>New joiner accounts are provisioned by Human Resources; the initial password is sent by SMS.</div></li>
+<li><span class="ic"><svg><use href="#i-key"/></svg></span><div><b>Forgot your password</b><br>Bring your employee badge to the IT service desk, or call ext. 8001 for identity verification and reset.</div></li>
+<li><span class="ic"><svg><use href="#i-shield"/></svg></span><div><b>Account lockout</b><br>Five incorrect password attempts lock the account for 15 minutes. Please do not keep retrying while locked.</div></li>
+<li><span class="ic"><svg><use href="#i-check"/></svg></span><div><b>Access requests</b><br>System access is granted after line-manager approval; submit the request in the OA Workspace.</div></li>
+<li><span class="ic"><svg><use href="#i-wifi"/></svg></span><div><b>Network issues</b><br>Restart your computer and check the cable connection first. If the problem persists, take a screenshot of the error and contact the service desk.</div></li>
 </ul>
 </section></div>
 ${foot}
@@ -2340,8 +2311,8 @@ ${nav}
 <defs><linearGradient id="ng1" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#14539e"/><stop offset="1" stop-color="#6d4fc2"/></linearGradient></defs>
 <circle cx="170" cy="150" r="58" fill="none" stroke="#c9d9ec" stroke-width="2"/>
 <ellipse cx="170" cy="150" rx="58" ry="20" fill="none" stroke="#dbe7f5" stroke-width="2"/>
-<path d="M40 60 Q170 -30 300 60" fill="none" stroke="url(#ng1)" stroke-width="2.4" stroke-dasharray="6 7" stroke-linecap="round"/>
-<g transform="rotate(-18 170 52)"><rect x="152" y="38" width="36" height="28" rx="6" fill="url(#ng1)"/><rect x="106" y="44" width="38" height="16" rx="3" fill="#7dd3fc"/><rect x="196" y="44" width="38" height="16" rx="3" fill="#c4b5fd"/><path d="M114 44v16M124 44v16M134 44v16M204 44v16M214 44v16M224 44v16" stroke="rgba(255,255,255,.7)" stroke-width="1.6"/><circle cx="170" cy="52" r="5" fill="#fff"/></g>
+<path d="M40 60 Q170 -30 300 60" fill="none" stroke="#14539e" stroke-width="2.4" stroke-dasharray="6 7" stroke-linecap="round"/>
+<g transform="rotate(-18 170 52)"><rect x="152" y="38" width="36" height="28" rx="6" fill="#14539e"/><rect x="106" y="44" width="38" height="16" rx="3" fill="#bcd7ff"/><rect x="196" y="44" width="38" height="16" rx="3" fill="#dbe7f5"/><path d="M114 44v16M124 44v16M134 44v16M204 44v16M214 44v16M224 44v16" stroke="rgba(255,255,255,.7)" stroke-width="1.6"/><circle cx="170" cy="52" r="5" fill="#fff"/></g>
 <g fill="#14539e"><circle cx="52" cy="120" r="3"/><circle cx="292" cy="112" r="3.4"/><circle cx="262" cy="34" r="2.6"/><circle cx="76" cy="30" r="2.6"/></g>
 <g fill="#6d4fc2"><path d="M96 92l2.4 5.6L104 100l-5.6 2.4L96 108l-2.4-5.6L88 100l5.6-2.4z"/><path d="M248 140l2 4.6 4.6 2-4.6 2-2 4.6-2-4.6-4.6-2 4.6-2z"/></g>
 </svg>
@@ -2358,7 +2329,7 @@ User-agent: *
 Disallow: /
 EOF
     cat > "${root}/favicon.svg" <<'EOF'
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#14539e"/><stop offset="1" stop-color="#6d4fc2"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#g)"/><path d="M12 45 L32 15 L52 45 L41 45 L32 29 L23 45 Z" fill="#fff"/><circle cx="32" cy="49" r="3.4" fill="#7dd3fc"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#14539e"/><path d="M12 45 L32 15 L52 45 L41 45 L32 29 L23 45 Z" fill="#fff"/><circle cx="32" cy="49" r="3.4" fill="#fff"/></svg>
 EOF
     chmod -R a+rX "${root}"
 }
