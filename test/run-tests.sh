@@ -383,6 +383,62 @@ ensure_camo_identity
 [ -n "${CFG_CAMO_COMPANY}" ] && [ -n "${CFG_CAMO_THEME}" ] \
     && ok "存量无身份字段时抽取并待持久化" || bad "存量无身份字段时抽取并待持久化"
 
+# ---- 伪装站防指纹尾巴：无 JS 兜底 / 资产哈希标记 / 指标随机 ----
+CFG_CAMO_COMPANY="Testpeak Systems"; CFG_CAMO_THEME="teal"
+CFG_CAMO_NEWS_DAYS="2,7,13,20,28"; CFG_CAMO_UPTIME="99.87"
+CFG_CAMO_EMPLOYEES="3600"; CFG_CAMO_OFFICES="9"; CFG_CAMO_EXT="7420"
+write_camo_site "${TMP}/www-fp"
+exp_long="$(LC_TIME=C date -d "-2 days" '+%b %-d, %Y')"
+exp_iso="$(date -d "-2 days" '+%Y-%m-%d')"
+grep -q "data-days=\"2\">${exp_long}</span>" "${TMP}/www-fp/index.html" \
+    && grep -q "data-days=\"2\" data-fmt=\"iso\">${exp_iso}</span>" "${TMP}/www-fp/notice.html" \
+    && grep -q "&copy; <span id=\"year\">$(date '+%Y')</span>" "${TMP}/www-fp/index.html" \
+    && ok "无 JS 时日期/年份有生成时兜底" || bad "无 JS 时日期/年份有生成时兜底"
+exp_ver="$(cat "${TMP}/www-fp/assets/style.css" "${TMP}/www-fp/assets/app.js" \
+    "${TMP}/www-fp/favicon.svg" | sha256sum | cut -c1-8)"
+grep -q "style.css?v=${exp_ver}" "${TMP}/www-fp/index.html" \
+    && grep -q "app.js?v=${exp_ver}" "${TMP}/www-fp/index.html" \
+    && grep -q "favicon.svg?v=${exp_ver}" "${TMP}/www-fp/index.html" \
+    && ! grep -q "v=${SCRIPT_VERSION}" "${TMP}/www-fp/index.html" \
+    && ok "资产缓存标记为内容哈希不暴露版本" || bad "资产缓存标记为内容哈希不暴露版本"
+grep -q '99.87<span>%</span>' "${TMP}/www-fp/index.html" \
+    && grep -q '3,600<span>+</span>' "${TMP}/www-fp/index.html" \
+    && grep -q '<div class="num">9</div>' "${TMP}/www-fp/index.html" \
+    && grep -q 'ext. 7420' "${TMP}/www-fp/index.html" \
+    && grep -q 'ext. 7420' "${TMP}/www-fp/help.html" \
+    && [ "${CFG_CAMO_NEWS_DAYS}" = "2,7,13,20,28" ] \
+    && ok "伪装站用已存随机指标不重抽" || bad "伪装站用已存随机指标不重抽"
+write_env_file
+CFG_CAMO_NEWS_DAYS=""; CFG_CAMO_UPTIME=""; CFG_CAMO_EMPLOYEES=""
+CFG_CAMO_OFFICES=""; CFG_CAMO_EXT=""
+read_env_file
+[ "${CFG_CAMO_NEWS_DAYS}" = "2,7,13,20,28" ] \
+    && [ "${CFG_CAMO_UPTIME}" = "99.87" ] \
+    && [ "${CFG_CAMO_EMPLOYEES}" = "3600" ] \
+    && [ "${CFG_CAMO_OFFICES}" = "9" ] \
+    && [ "${CFG_CAMO_EXT}" = "7420" ] \
+    && ok "随机指标状态保存读取往返" || bad "随机指标状态保存读取往返"
+rand_ok=1
+for _ in $(seq 1 20); do
+    CFG_CAMO_NEWS_DAYS=""; CFG_CAMO_UPTIME=""; CFG_CAMO_EMPLOYEES=""
+    CFG_CAMO_OFFICES=""; CFG_CAMO_EXT=""
+    ensure_camo_identity
+    IFS=, read -r n1 n2 n3 n4 n5 <<< "${CFG_CAMO_NEWS_DAYS}"
+    [ "${n1}" -ge 1 ] && [ "${n1}" -le 6 ] || rand_ok=0
+    prev="${n1}"
+    for cur in "${n2}" "${n3}" "${n4}" "${n5}"; do
+        gap=$((cur - prev)); prev="${cur}"
+        [ "${gap}" -ge 4 ] && [ "${gap}" -le 10 ] || rand_ok=0
+    done
+    printf '%s' "${CFG_CAMO_UPTIME}" | grep -qE '^99\.(8[0-9]|9[0-9])$' || rand_ok=0
+    [ "${CFG_CAMO_EMPLOYEES}" -ge 800 ] && [ "${CFG_CAMO_EMPLOYEES}" -le 5000 ] \
+        && [ $((CFG_CAMO_EMPLOYEES % 100)) -eq 0 ] || rand_ok=0
+    [ "${CFG_CAMO_OFFICES}" -ge 3 ] && [ "${CFG_CAMO_OFFICES}" -le 12 ] || rand_ok=0
+    printf '%s' "${CFG_CAMO_EXT}" | grep -qE '^[0-9]{4}$' || rand_ok=0
+done
+[ "${rand_ok}" = "1" ] \
+    && ok "公告间隔/指标随机范围合法" || bad "公告间隔/指标随机范围合法"
+
 # ---- units / logrotate ----
 write_units
 for u in singbox-lite.service singbox-lite-nginx.service \

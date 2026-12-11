@@ -21,7 +21,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="2.1.5"
+SCRIPT_VERSION="2.1.6"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -107,6 +107,8 @@ reset_cfg() {
     CFG_CAMO_SSL_ORIGINAL="" CFG_CAMO_SSL_CHANGED=0
     CFG_SEPARATE_CAMO_ZONE=0
     CFG_CAMO_COMPANY="" CFG_CAMO_THEME=""
+    CFG_CAMO_NEWS_DAYS="" CFG_CAMO_UPTIME="" CFG_CAMO_EMPLOYEES=""
+    CFG_CAMO_OFFICES="" CFG_CAMO_EXT=""
 }
 reset_cfg
 
@@ -902,6 +904,11 @@ CAMO_SSL_ORIGINAL=${CFG_CAMO_SSL_ORIGINAL}
 CAMO_SSL_CHANGED=${CFG_CAMO_SSL_CHANGED}
 CAMO_COMPANY=${CFG_CAMO_COMPANY}
 CAMO_THEME=${CFG_CAMO_THEME}
+CAMO_NEWS_DAYS=${CFG_CAMO_NEWS_DAYS}
+CAMO_UPTIME=${CFG_CAMO_UPTIME}
+CAMO_EMPLOYEES=${CFG_CAMO_EMPLOYEES}
+CAMO_OFFICES=${CFG_CAMO_OFFICES}
+CAMO_EXT=${CFG_CAMO_EXT}
 FIREWALL_RULES=${CFG_FIREWALL_RULES}
 EOF
     chmod 600 "${tmp}"
@@ -954,6 +961,11 @@ read_env_file() {
             CAMO_SSL_CHANGED) CFG_CAMO_SSL_CHANGED="${value}" ;;
             CAMO_COMPANY) CFG_CAMO_COMPANY="${value}" ;;
             CAMO_THEME) CFG_CAMO_THEME="${value}" ;;
+            CAMO_NEWS_DAYS) CFG_CAMO_NEWS_DAYS="${value}" ;;
+            CAMO_UPTIME) CFG_CAMO_UPTIME="${value}" ;;
+            CAMO_EMPLOYEES) CFG_CAMO_EMPLOYEES="${value}" ;;
+            CAMO_OFFICES) CFG_CAMO_OFFICES="${value}" ;;
+            CAMO_EXT) CFG_CAMO_EXT="${value}" ;;
             FIREWALL_RULES) CFG_FIREWALL_RULES="${value}" ;;
         esac
     done < "${ENV_PATH}"
@@ -2042,14 +2054,61 @@ random_camo_theme() {
     printf '%s' "${CAMO_THEMES[$(random_index "${#CAMO_THEMES[@]}")]}"
 }
 
+random_range() {
+    # $1..$2 闭区间随机整数
+    printf '%s' "$(($1 + $(random_index "$(($2 - $1 + 1))")))"
+}
+
+random_camo_news_days() {
+    # 5 条公告距今天数：首条 1-6 天，之后每条间隔 4-10 天，逗号分隔
+    local d out
+    d="$(random_range 1 6)"; out="${d}"
+    for _ in 2 3 4 5; do
+        d="$((d + $(random_range 4 10)))"; out="${out},${d}"
+    done
+    printf '%s' "${out}"
+}
+
 ensure_camo_identity() {
-    # 已存名字/主题沿用不重抽；存量安装无此字段时在此抽取，
+    # 已存身份/指标沿用不重抽；存量安装无此字段时在此抽取，
     # 随后的 write_env_file 会把新值持久化。
     [ -n "${CFG_CAMO_COMPANY:-}" ] || CFG_CAMO_COMPANY="$(random_camo_company)"
     case " ${CAMO_THEMES[*]} " in
         *" ${CFG_CAMO_THEME:-} "*) ;;
         *) CFG_CAMO_THEME="$(random_camo_theme)" ;;
     esac
+    # 公告日期间隔与指标同样随机，避免多台机器同一套数字指纹；
+    # 字段缺失或不合法（手改坏了）时重抽。
+    if ! printf '%s' "${CFG_CAMO_NEWS_DAYS:-}" \
+            | grep -qE '^[0-9]+(,[0-9]+){4}$'; then
+        CFG_CAMO_NEWS_DAYS="$(random_camo_news_days)"
+    fi
+    if ! printf '%s' "${CFG_CAMO_UPTIME:-}" | grep -qE '^99\.[0-9]{2}$'; then
+        CFG_CAMO_UPTIME="$(printf '99.%02d' "$(random_range 80 99)")"
+    fi
+    case "${CFG_CAMO_EMPLOYEES:-}" in
+        ''|*[!0-9]*) CFG_CAMO_EMPLOYEES="$(( $(random_range 8 50) * 100 ))" ;;
+    esac
+    case "${CFG_CAMO_OFFICES:-}" in
+        ''|*[!0-9]*) CFG_CAMO_OFFICES="$(random_range 3 12)" ;;
+    esac
+    if ! printf '%s' "${CFG_CAMO_EXT:-}" | grep -qE '^[0-9]{4}$'; then
+        CFG_CAMO_EXT="$(random_range 1000 9999)"
+    fi
+}
+
+# 无 JS 兜底日期：生成时按当天减 N 天写进 span，JS 打开时再覆盖为最新。
+# GNU date（Debian/Ubuntu）-d "-N days"；LC_TIME=C 保证英文月份。
+camo_rel_date_long() { LC_TIME=C date -d "-$1 days" '+%b %-d, %Y'; }
+camo_rel_date_iso()  { date -d "-$1 days" '+%Y-%m-%d'; }
+
+format_thousands() {
+    # 2400 -> 2,400；小于 1000 原样
+    if [ "$1" -ge 1000 ]; then
+        printf '%s,%03d' "$(($1 / 1000))" "$(($1 % 1000))"
+    else
+        printf '%s' "$1"
+    fi
 }
 
 html_escape() {
@@ -2074,6 +2133,17 @@ write_camo_site() {
     local company company_short
     company="$(html_escape "${CFG_CAMO_COMPANY}")"
     company_short="$(html_escape "${CFG_CAMO_COMPANY%% *}")"
+    local news1 news2 news3 news4 news5
+    IFS=, read -r news1 news2 news3 news4 news5 <<< "${CFG_CAMO_NEWS_DAYS}"
+    local date1 date2 date3 date4 date5 iso1 iso2 iso3 iso4 iso5
+    date1="$(camo_rel_date_long "${news1}")"; iso1="$(camo_rel_date_iso "${news1}")"
+    date2="$(camo_rel_date_long "${news2}")"; iso2="$(camo_rel_date_iso "${news2}")"
+    date3="$(camo_rel_date_long "${news3}")"; iso3="$(camo_rel_date_iso "${news3}")"
+    date4="$(camo_rel_date_long "${news4}")"; iso4="$(camo_rel_date_iso "${news4}")"
+    date5="$(camo_rel_date_long "${news5}")"; iso5="$(camo_rel_date_iso "${news5}")"
+    local employees_fmt year_now
+    employees_fmt="$(format_thousands "${CFG_CAMO_EMPLOYEES}")"
+    year_now="$(date '+%Y')"
     # 品牌色五套克制配色：brand / brand-dark / tint / hero 起色 / 页面底色
     local brand brand_dark tint hero_from bg_from
     case "${CFG_CAMO_THEME}" in
@@ -2189,11 +2259,19 @@ document.addEventListener('DOMContentLoaded', function () {
   if (y) y.textContent = new Date().getFullYear();
 });
 EOF
+    cat > "${root}/favicon.svg" <<EOF
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="${brand}"/><path d="M12 45 L32 15 L52 45 L41 45 L32 29 L23 45 Z" fill="#fff"/><circle cx="32" cy="49" r="3.4" fill="#fff"/></svg>
+EOF
+    # 缓存标记用资产内容哈希前 8 位：内容变标记自动变（防旧缓存），
+    # 每台机器因主题不同标记也不同，且不暴露脚本版本号。
+    local asset_ver
+    asset_ver="$(cat "${root}/assets/style.css" "${root}/assets/app.js" \
+        "${root}/favicon.svg" | sha256sum | cut -c1-8)"
     local head="<meta charset=\"utf-8\">
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
 <meta name=\"robots\" content=\"noindex, nofollow\">
-<link rel=\"icon\" href=\"/favicon.svg?v=${SCRIPT_VERSION}\" type=\"image/svg+xml\">
-<link rel=\"stylesheet\" href=\"/assets/style.css?v=${SCRIPT_VERSION}\">"
+<link rel=\"icon\" href=\"/favicon.svg?v=${asset_ver}\" type=\"image/svg+xml\">
+<link rel=\"stylesheet\" href=\"/assets/style.css?v=${asset_ver}\">"
     # SVG 图标库（内联 sprite，各页共用；无外部资源）
     local sprite="<svg width=\"0\" height=\"0\" style=\"position:absolute\" aria-hidden=\"true\"><defs>
 <symbol id=\"i-logo\" viewBox=\"0 0 64 64\"><rect width=\"64\" height=\"64\" rx=\"14\" fill=\"${brand}\"/><path d=\"M12 45 L32 15 L52 45 L41 45 L32 29 L23 45 Z\" fill=\"#fff\"/><circle cx=\"32\" cy=\"49\" r=\"3.4\" fill=\"#fff\"/></symbol>
@@ -2225,9 +2303,9 @@ EOF
 <span class=\"item\">Campus Wi-Fi: Operational</span>
 </div></div>
 <footer>${company} &middot; Information Technology Department &middot; Internal system &mdash; authorized access only<br>
-Service desk: weekdays 9:00&ndash;18:00 &middot; ext. 8001 &middot; <a href=\"mailto:it-helpdesk@${mail_domain}\">it-helpdesk@${mail_domain}</a><br>
-&copy; <span id=\"year\"></span> ${company}. All rights reserved.</footer>
-<script src=\"/assets/app.js?v=${SCRIPT_VERSION}\"></script>"
+Service desk: weekdays 9:00&ndash;18:00 &middot; ext. ${CFG_CAMO_EXT} &middot; <a href=\"mailto:it-helpdesk@${mail_domain}\">it-helpdesk@${mail_domain}</a><br>
+&copy; <span id=\"year\">${year_now}</span> ${company}. All rights reserved.</footer>
+<script src=\"/assets/app.js?v=${asset_ver}\"></script>"
     cat > "${root}/index.html" <<EOF
 <!DOCTYPE html>
 <html lang="en">
@@ -2271,18 +2349,18 @@ ${nav}
 <section class="card">
 <h2><span class="ic ic-sm"><svg><use href="#i-bell"/></svg></span>Announcements</h2>
 <ul class="news">
-<li><span class="badge">IT</span><a href="/notice.html">Office network upgrade and maintenance window</a><span class="meta">IT Department &middot; <span class="rel-date" data-days="3"></span></span></li>
-<li><span class="badge">HR</span><a href="/notice.html">Updated onboarding account provisioning process</a><span class="meta">Human Resources &middot; <span class="rel-date" data-days="9"></span></span></li>
-<li><span class="badge">Finance</span><a href="/notice.html">Travel expense submission policy (current edition)</a><span class="meta">Finance &middot; <span class="rel-date" data-days="16"></span></span></li>
-<li><span class="badge">Admin</span><a href="/notice.html">Meeting room booking system user guide</a><span class="meta">Administration &middot; <span class="rel-date" data-days="23"></span></span></li>
-<li><span class="badge">Security</span><a href="/notice.html">Security reminder: watch out for phishing email</a><span class="meta">IT Department &middot; <span class="rel-date" data-days="30"></span></span></li>
+<li><span class="badge">IT</span><a href="/notice.html">Office network upgrade and maintenance window</a><span class="meta">IT Department &middot; <span class="rel-date" data-days="${news1}">${date1}</span></span></li>
+<li><span class="badge">HR</span><a href="/notice.html">Updated onboarding account provisioning process</a><span class="meta">Human Resources &middot; <span class="rel-date" data-days="${news2}">${date2}</span></span></li>
+<li><span class="badge">Finance</span><a href="/notice.html">Travel expense submission policy (current edition)</a><span class="meta">Finance &middot; <span class="rel-date" data-days="${news3}">${date3}</span></span></li>
+<li><span class="badge">Admin</span><a href="/notice.html">Meeting room booking system user guide</a><span class="meta">Administration &middot; <span class="rel-date" data-days="${news4}">${date4}</span></span></li>
+<li><span class="badge">Security</span><a href="/notice.html">Security reminder: watch out for phishing email</a><span class="meta">IT Department &middot; <span class="rel-date" data-days="${news5}">${date5}</span></span></li>
 </ul>
 </section>
 </div>
 <div class="stats">
-<div class="stat"><div class="num">99.95<span>%</span></div><div class="lbl"><svg><use href="#i-server"/></svg>Core systems uptime (90 days)</div></div>
-<div class="stat"><div class="num">2,400<span>+</span></div><div class="lbl"><svg><use href="#i-users"/></svg>Employees on the portal</div></div>
-<div class="stat"><div class="num">6</div><div class="lbl"><svg><use href="#i-building"/></svg>Offices connected worldwide</div></div>
+<div class="stat"><div class="num">${CFG_CAMO_UPTIME}<span>%</span></div><div class="lbl"><svg><use href="#i-server"/></svg>Core systems uptime (90 days)</div></div>
+<div class="stat"><div class="num">${employees_fmt}<span>+</span></div><div class="lbl"><svg><use href="#i-users"/></svg>Employees on the portal</div></div>
+<div class="stat"><div class="num">${CFG_CAMO_OFFICES}</div><div class="lbl"><svg><use href="#i-building"/></svg>Offices connected worldwide</div></div>
 <div class="stat"><div class="num">24<span>/7</span></div><div class="lbl"><svg><use href="#i-shield"/></svg>Security monitoring coverage</div></div>
 </div>
 <section class="card">
@@ -2315,13 +2393,13 @@ ${nav}
 <div class="pagehead"><span class="ic"><svg><use href="#i-bell"/></svg></span><div><h1>Announcements</h1><p>Company notices from IT, HR, Finance and Administration.</p></div></div>
 <table>
 <tr><th>Title</th><th>Department</th><th>Date</th></tr>
-<tr><td><span class="badge">IT</span>Office network upgrade and maintenance window</td><td>IT Department</td><td><span class="rel-date" data-days="3" data-fmt="iso"></span></td></tr>
-<tr><td><span class="badge">HR</span>Updated onboarding account provisioning process</td><td>Human Resources</td><td><span class="rel-date" data-days="9" data-fmt="iso"></span></td></tr>
-<tr><td><span class="badge">Finance</span>Travel expense submission policy (current edition)</td><td>Finance</td><td><span class="rel-date" data-days="16" data-fmt="iso"></span></td></tr>
-<tr><td><span class="badge">Admin</span>Meeting room booking system user guide</td><td>Administration</td><td><span class="rel-date" data-days="23" data-fmt="iso"></span></td></tr>
-<tr><td><span class="badge">Security</span>Security reminder: watch out for phishing email</td><td>IT Department</td><td><span class="rel-date" data-days="30" data-fmt="iso"></span></td></tr>
+<tr><td><span class="badge">IT</span>Office network upgrade and maintenance window</td><td>IT Department</td><td><span class="rel-date" data-days="${news1}" data-fmt="iso">${iso1}</span></td></tr>
+<tr><td><span class="badge">HR</span>Updated onboarding account provisioning process</td><td>Human Resources</td><td><span class="rel-date" data-days="${news2}" data-fmt="iso">${iso2}</span></td></tr>
+<tr><td><span class="badge">Finance</span>Travel expense submission policy (current edition)</td><td>Finance</td><td><span class="rel-date" data-days="${news3}" data-fmt="iso">${iso3}</span></td></tr>
+<tr><td><span class="badge">Admin</span>Meeting room booking system user guide</td><td>Administration</td><td><span class="rel-date" data-days="${news4}" data-fmt="iso">${iso4}</span></td></tr>
+<tr><td><span class="badge">Security</span>Security reminder: watch out for phishing email</td><td>IT Department</td><td><span class="rel-date" data-days="${news5}" data-fmt="iso">${iso5}</span></td></tr>
 </table>
-<p style="line-height:1.9">To improve office network stability, the IT Department will upgrade the core switching equipment in the coming days. Wired and wireless connectivity on campus may drop briefly during the maintenance window, so please save your work in advance and avoid scheduling important online meetings then. If you run into network problems, contact the service desk at ext. 8001.</p>
+<p style="line-height:1.9">To improve office network stability, the IT Department will upgrade the core switching equipment in the coming days. Wired and wireless connectivity on campus may drop briefly during the maintenance window, so please save your work in advance and avoid scheduling important online meetings then. If you run into network problems, contact the service desk at ext. ${CFG_CAMO_EXT}.</p>
 </section></div>
 ${foot}
 </body>
@@ -2367,7 +2445,7 @@ ${nav}
 <div class="pagehead"><span class="ic"><svg><use href="#i-help"/></svg></span><div><h1>Help Center</h1><p>Account, access and network questions &mdash; start here before calling the service desk.</p></div></div>
 <ul class="helplist">
 <li><span class="ic"><svg><use href="#i-user"/></svg></span><div><b>Account setup</b><br>New joiner accounts are provisioned by Human Resources; the initial password is sent by SMS.</div></li>
-<li><span class="ic"><svg><use href="#i-key"/></svg></span><div><b>Forgot your password</b><br>Bring your employee badge to the IT service desk, or call ext. 8001 for identity verification and reset.</div></li>
+<li><span class="ic"><svg><use href="#i-key"/></svg></span><div><b>Forgot your password</b><br>Bring your employee badge to the IT service desk, or call ext. ${CFG_CAMO_EXT} for identity verification and reset.</div></li>
 <li><span class="ic"><svg><use href="#i-shield"/></svg></span><div><b>Account lockout</b><br>Five incorrect password attempts lock the account for 15 minutes. Please do not keep retrying while locked.</div></li>
 <li><span class="ic"><svg><use href="#i-check"/></svg></span><div><b>Access requests</b><br>System access is granted after line-manager approval; submit the request in the OA Workspace.</div></li>
 <li><span class="ic"><svg><use href="#i-wifi"/></svg></span><div><b>Network issues</b><br>Restart your computer and check the cable connection first. If the problem persists, take a screenshot of the error and contact the service desk.</div></li>
@@ -2408,9 +2486,6 @@ EOF
     cat > "${root}/robots.txt" <<'EOF'
 User-agent: *
 Disallow: /
-EOF
-    cat > "${root}/favicon.svg" <<EOF
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="${brand}"/><path d="M12 45 L32 15 L52 45 L41 45 L32 29 L23 45 Z" fill="#fff"/><circle cx="32" cy="49" r="3.4" fill="#fff"/></svg>
 EOF
     chmod -R a+rX "${root}"
 }
