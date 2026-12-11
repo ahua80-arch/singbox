@@ -4,7 +4,7 @@
 Origin Rule 与 ACME DNS-01 证书签发。一台入口机可同时跑多个协议，
 节点按「协议 × 出站」组合生成，用哪个节点就是哪个出站（直连或经中转 VPS）。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.1.6
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.2.1
 - 支持系统：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
 - 不使用 Docker，不带面板；装好后用快捷命令 `singbox` 管理
 - 模型是要么安装、要么卸载：没有备份/恢复、订阅链接、流量统计、
@@ -18,7 +18,10 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
 
 交互流程（未安装时）：
 
-1. 预检：系统 / 架构 / root / 磁盘 / 时钟同步。
+1. 预检：系统 / 架构 / root / 磁盘 / 时钟同步，并提前检查基础依赖
+   （curl、jq、openssl、tar、gzip、ss、ca-certificates，验证 CF Token
+   与下载要用）；缺失时列出并询问是否现在 apt 安装（默认是，`--yes`
+   直接装，拒绝则退出不留文件），其余依赖（nginx 等）确认安装后再装。
 2. 先输入 Cloudflare API Token（隐藏输入），验证后列出可用域名供选择。
    只装 Reality 或只装 SS2022 时可回车跳过 Token。
 3. 询问伪装站与节点是否用同一主域名（默认同一；分开则各自选域名、

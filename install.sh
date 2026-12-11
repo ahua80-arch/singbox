@@ -21,7 +21,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="2.2.0"
+SCRIPT_VERSION="2.2.1"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -67,6 +67,7 @@ HTTP_PORT=80
 PROTOCOL_FEATURES="reality anytls hy2 cdn ss2022"
 
 ASSUME_YES=0
+APT_UPDATED=0
 UPDATE_ALL=0
 SCRIPT_UPDATED=0
 DELETE_DNS=0
@@ -1035,6 +1036,71 @@ detect_public_ipv6() {
 
 detect_public_ip() { detect_public_ipv4; }
 
+
+# 基础工具：命令:apt包:显示名。验证 CF Token、下载、端口检查在装 nginx
+# 之前就要用，预检阶段先补齐，免得极简系统在输 Token 那步才失败。
+BASIC_TOOLS=(
+    "curl:curl:curl"
+    "jq:jq:jq"
+    "openssl:openssl:openssl"
+    "tar:tar:tar"
+    "gzip:gzip:gzip"
+    "ss:iproute2:ss(iproute2)"
+    "update-ca-certificates:ca-certificates:ca-certificates"
+)
+
+missing_basic_tools() {
+    # 输出缺失项，每行 "显示名 apt包"。
+    local entry cmd pkg display
+    for entry in "${BASIC_TOOLS[@]}"; do
+        IFS=: read -r cmd pkg display <<< "${entry}"
+        command -v "${cmd}" >/dev/null 2>&1 \
+            || printf '%s %s\n' "${display}" "${pkg}"
+    done
+}
+
+apt_update_once() {
+    # apt-get update 只跑一次；输出走 stderr，不污染调用方的 stdout 捕获。
+    [ "${APT_UPDATED}" -eq 1 ] && return 0
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq >&2 \
+        || die "apt-get update 失败：可能 apt 锁被占用（系统自动更新进行中）、网络或软件源有问题。稍后重试，或手动 apt-get update 看报错。"
+    APT_UPDATED=1
+}
+
+ensure_basic_tools() {
+    # 预检阶段补齐基础工具。提示全部走 stderr（preflight 的 stdout 只输出 arch）。
+    local missing=() pkgs=() display pkg
+    while read -r display pkg; do
+        [ -n "${display}" ] || continue
+        missing+=("${display}")
+        pkgs+=("${pkg}")
+    done < <(missing_basic_tools)
+    [ "${#missing[@]}" -eq 0 ] && return 0
+    warn "缺少基础依赖: ${missing[*]}（验证 Cloudflare、下载与端口检查要用）。"
+    if [ "${ASSUME_YES}" -ne 1 ]; then
+        if [ -t 0 ]; then
+            ask_yes_no "现在用 apt 安装？(${pkgs[*]})" y >&2 \
+                || die "已取消，未做任何改动。请先手动安装: apt-get install -y ${pkgs[*]}，再重跑脚本。"
+        else
+            die "缺少基础依赖且非交互运行。请先 apt-get install -y ${pkgs[*]}，或加 --yes 让脚本自动安装。"
+        fi
+    fi
+    printf 'apt 安装基础依赖: %s...\n' "${pkgs[*]}" >&2
+    apt_update_once
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get install -y -qq "${pkgs[@]}" >&2 \
+        || die "apt 安装基础依赖失败：可能 apt 锁被占用（系统自动更新进行中）、网络或软件源有问题。稍后重试，或手动 apt-get install -y ${pkgs[*]}。"
+    hash -r
+    local still=()
+    while read -r display pkg; do
+        [ -n "${display}" ] && still+=("${display}")
+    done < <(missing_basic_tools)
+    [ "${#still[@]}" -eq 0 ] \
+        || die "基础依赖装完仍缺: ${still[*]}。请手动检查 apt 软件源后重试。"
+    printf '基础依赖已齐全。\n' >&2
+}
+
 preflight() {
     require_root
     detect_os
@@ -1042,7 +1108,6 @@ preflight() {
     local arch
     arch="$(detect_arch "$(uname -m)")" \
         || die "不支持的架构: $(uname -m)（仅 amd64/arm64）。"
-    printf '%s' "${arch}"
     local avail_kb
     avail_kb="$(df -Pk "${PREFIX:-/}" 2>/dev/null | awk 'NR==2 {print $4}')"
     if [ -n "${avail_kb}" ] && [ "${avail_kb}" -lt 512000 ]; then
@@ -1055,12 +1120,15 @@ preflight() {
         if [ "${synced}" = "no" ]; then
             warn "系统时钟未同步（NTP），SS2022/证书可能异常。"
             if [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ] \
-                && ask_yes_no "现在开启 NTP 时间同步？" y; then
+                && ask_yes_no "现在开启 NTP 时间同步？" y >&2; then
                 timedatectl set-ntp true 2>/dev/null \
                     || warn "开启 NTP 失败，请手动检查时间同步服务。"
             fi
         fi
     fi
+    ensure_basic_tools
+    # stdout 只输出 arch，调用方 arch="$(preflight)" 捕获。
+    printf '%s' "${arch}"
 }
 
 firewall_backend() {
@@ -3114,7 +3182,7 @@ ensure_apt_deps() {
     fi
     log "apt 安装依赖..."
     export DEBIAN_FRONTEND=noninteractive
-    apt-get update -qq || die "apt-get update 失败，检查网络/软件源后重试。"
+    apt_update_once
     if needs_nginx; then
         apt-get install -y -qq nginx libnginx-mod-stream curl ca-certificates \
             openssl jq tar iproute2 logrotate >/dev/null \

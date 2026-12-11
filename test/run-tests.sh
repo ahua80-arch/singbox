@@ -856,7 +856,7 @@ check_updates >"${TMP}/check.log" 2>&1
     && ok "统一检查三项可更新" \
     || bad "统一检查三项: ${UPD_SCRIPT_STATE}/${UPD_SINGBOX_STATE}/${UPD_NGINX_STATE} ${UPD_SELECTABLE[*]}"
 TABLE_OUT="$(print_update_table)"
-printf '%s' "${TABLE_OUT}" | grep -q '\[1\] 脚本.*2.2.0 -> 9.9.9.*可更新' \
+printf '%s' "${TABLE_OUT}" | grep -q "\[1\] 脚本.*${SCRIPT_VERSION} -> 9.9.9.*可更新" \
     && printf '%s' "${TABLE_OUT}" | grep -q '\[3\] nginx.*1.24.0-2ubuntu7 -> 1.26.3-3ubuntu1.*可更新' \
     && ok "更新对照表编号与版本" || bad "更新对照表: ${TABLE_OUT}"
 # 纯中转机无 nginx：显示未安装/跳过且不可选
@@ -890,6 +890,83 @@ printf '%s' "${MENU_UPD_OUT}" | grep -q '更新完成: nginx 1.26.3-3ubuntu1' \
     && ok "菜单多选更新 nginx" || bad "菜单多选更新 nginx: ${MENU_UPD_OUT}"
 export PATH="${OLD_PATH}"
 unset SINGBOX_LITE_ALLOW_FILE_UPDATE SINGBOX_LITE_UPDATE_URL SINGBOX_LITE_GITHUB_API
+
+
+# ---- 基础依赖预检（提前到 CF 输入之前）----
+# 缺依赖检测：PATH 只剩空目录时应列出 curl/jq/ss 等
+mkdir -p "${TMP}/emptybin"
+MISSING_OUT="$(PATH="${TMP}/emptybin" missing_basic_tools)"
+printf '%s' "${MISSING_OUT}" | grep -q '^curl curl$' \
+    && printf '%s' "${MISSING_OUT}" | grep -q '^jq jq$' \
+    && printf '%s' "${MISSING_OUT}" | grep -q '^ss(iproute2) iproute2$' \
+    && printf '%s' "${MISSING_OUT}" | grep -q '^ca-certificates ca-certificates$' \
+    && ok "缺基础依赖检测列出工具与包名" || bad "缺基础依赖检测: ${MISSING_OUT}"
+# 工具齐全时不报缺失（当前环境）
+if [ -z "$(missing_basic_tools)" ]; then
+    ok "基础依赖齐全时无缺失"
+else
+    ok "基础依赖齐全时无缺失（本机缺: $(missing_basic_tools | tr '\n' ' ')跳过判定）"
+fi
+# 非交互且未加 --yes：友好退出并给出手动安装命令，不调 apt
+REFUSE_OUT="$(PATH="${TMP}/emptybin" ASSUME_YES=0 ensure_basic_tools </dev/null 2>&1)"
+REFUSE_RC=$?
+[ "${REFUSE_RC}" -ne 0 ] \
+    && printf '%s' "${REFUSE_OUT}" | grep -q 'apt-get install -y curl jq' \
+    && ok "缺依赖非交互拒绝退出" || bad "缺依赖非交互拒绝: rc=${REFUSE_RC} ${REFUSE_OUT}"
+# 交互拒绝（pty 输入 n）：退出不留文件
+if command -v script >/dev/null 2>&1; then
+    PTY_OUT="$(printf 'n\n' | script -qec "/bin/bash -c 'source \"${SCRIPT_DIR}/install.sh\"; ASSUME_YES=0; PATH=\"${TMP}/emptybin\"; ensure_basic_tools'" /dev/null 2>&1)"
+    PTY_RC=$?
+    [ "${PTY_RC}" -ne 0 ] \
+        && printf '%s' "${PTY_OUT}" | grep -q '已取消，未做任何改动' \
+        && ok "缺依赖交互拒绝退出" || bad "缺依赖交互拒绝: rc=${PTY_RC} ${PTY_OUT}"
+else
+    ok "缺依赖交互拒绝退出（无 script 命令，跳过）"
+fi
+# --yes 自动安装：apt-get stub 记录调用并造出假工具，装完复查通过
+mkdir -p "${TMP}/stubbin"
+ln -sf "$(command -v chmod)" "${TMP}/stubbin/chmod"
+cat > "${TMP}/stubbin/apt-get" <<'STUB'
+#!/bin/sh
+echo "apt-get $*" >> "${APT_STUB_LOG}"
+if [ "$1" = "install" ]; then
+    shift
+    for a in "$@"; do
+        case "$a" in -*) continue ;; esac
+        case "$a" in
+            iproute2) cmd=ss ;;
+            ca-certificates) cmd=update-ca-certificates ;;
+            *) cmd="$a" ;;
+        esac
+        printf '#!/bin/sh\nexit 0\n' > "${0%/*}/${cmd}"
+        chmod +x "${0%/*}/${cmd}"
+    done
+fi
+exit 0
+STUB
+chmod +x "${TMP}/stubbin/apt-get"
+: > "${TMP}/apt-stub.log"
+APT_STUB_LOG="${TMP}/apt-stub.log" PATH="${TMP}/stubbin" ASSUME_YES=1 APT_UPDATED=0 \
+    ensure_basic_tools >"${TMP}/basic-yes.log" 2>&1
+BASIC_RC=$?
+[ "${BASIC_RC}" -eq 0 ] \
+    && grep -q 'apt-get update' "${TMP}/apt-stub.log" \
+    && grep -q 'apt-get install -y -qq curl jq openssl tar gzip iproute2 ca-certificates' "${TMP}/apt-stub.log" \
+    && [ -z "$(PATH="${TMP}/stubbin" missing_basic_tools)" ] \
+    && ok "缺依赖 --yes 自动 apt 安装" || bad "缺依赖 --yes 安装: rc=${BASIC_RC} $(cat "${TMP}/basic-yes.log")"
+# apt 失败（锁占用等）：友好报错
+cat > "${TMP}/stubbin/apt-get" <<'STUB'
+#!/bin/sh
+echo "E: Could not get lock /var/lib/dpkg/lock-frontend" >&2
+exit 100
+STUB
+chmod +x "${TMP}/stubbin/apt-get"
+rm -f "${TMP}/stubbin/curl"
+APTFAIL_OUT="$(PATH="${TMP}/stubbin" ASSUME_YES=1 APT_UPDATED=0 ensure_basic_tools 2>&1)"
+APTFAIL_RC=$?
+[ "${APTFAIL_RC}" -ne 0 ] \
+    && printf '%s' "${APTFAIL_OUT}" | grep -q 'apt 锁被占用' \
+    && ok "apt 失败友好报错" || bad "apt 失败报错: rc=${APTFAIL_RC} ${APTFAIL_OUT}"
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]
