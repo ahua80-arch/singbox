@@ -297,9 +297,12 @@ write_camo_site "${TMP}/www"
 for page in index.html notice.html systems.html help.html 404.html robots.txt; do
     [ -f "${TMP}/www/${page}" ] && ok "伪装站页面 ${page}" || bad "伪装站页面 ${page}"
 done
-grep -q '员工登录' "${TMP}/www/index.html" \
-    && grep -q '通知公告' "${TMP}/www/index.html" \
+grep -q 'Employee Sign In' "${TMP}/www/index.html" \
+    && grep -q 'Announcements' "${TMP}/www/index.html" \
+    && grep -q 'lang="en"' "${TMP}/www/index.html" \
     && ok "伪装站内部门户内容" || bad "伪装站内部门户内容"
+grep -q 'it-helpdesk@www.example.com' "${TMP}/www/index.html" \
+    && ok "伪装站页脚邮箱用伪装域名后缀" || bad "伪装站页脚邮箱用伪装域名后缀"
 grep -q 'noindex' "${TMP}/www/index.html" \
     && ok "伪装站 noindex" || bad "伪装站 noindex"
 if grep -qE 'action=|fetch\(|XMLHttpRequest|sendBeacon' \

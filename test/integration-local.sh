@@ -143,12 +143,12 @@ curl_noproxy() { env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -
 # 伪装站 SNI
 BODY="$(curl_noproxy -k --resolve "${CFG_CAMO_DOMAIN}:${CFG_PORT}:127.0.0.1" \
     "https://${CFG_CAMO_DOMAIN}:${CFG_PORT}/" || true)"
-printf '%s' "${BODY}" | grep -q '员工登录' \
+printf '%s' "${BODY}" | grep -q 'Employee Sign In' \
     && ok "伪装站 SNI 返回网页" || bad "伪装站 SNI 返回网页"
 # 未知 SNI -> 伪装站（证书为伪装域名，自签需 -k）
 BODY="$(curl_noproxy -k --resolve "unknown.example.org:${CFG_PORT}:127.0.0.1" \
     "https://unknown.example.org:${CFG_PORT}/" || true)"
-printf '%s' "${BODY}" | grep -q '员工登录' \
+printf '%s' "${BODY}" | grep -q 'Employee Sign In' \
     && ok "未知 SNI 落到伪装站" || bad "未知 SNI 落到伪装站"
 # 80 跳转
 CODE="$(curl_noproxy -o /dev/null -w '%{http_code} %{redirect_url}' \
@@ -207,7 +207,7 @@ fi
 # CDN 域名普通路径走伪装站
 BODY="$(curl_noproxy -k --resolve "${CFG_CDN_DOMAIN}:${CFG_CDN_ORIGIN_PORT}:127.0.0.1" \
     "https://${CFG_CDN_DOMAIN}:${CFG_CDN_ORIGIN_PORT}/" || true)"
-printf '%s' "${BODY}" | grep -q '员工登录' \
+printf '%s' "${BODY}" | grep -q 'Employee Sign In' \
     && ok "CDN 域名非秘密路径走伪装站" || bad "CDN 域名非秘密路径走伪装站"
 
 # 停掉中转机: relay 节点应失败，direct 节点不受影响（证明 auth_user 路由区分）

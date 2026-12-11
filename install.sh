@@ -21,7 +21,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="2.0.4"
+SCRIPT_VERSION="2.0.6"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -1940,46 +1940,61 @@ EOF
 }
 
 write_camo_site() {
-    # $1: WEB_ROOT。公司内部门户多页；登录框纯前端演示，
+    # $1: WEB_ROOT。公司内部门户多页（英文）；登录框纯前端演示，
     # 不收集、不传输任何输入（无表单提交、无网络请求）。
     local root="$1"
+    local mail_domain="${CFG_CAMO_DOMAIN:-example.internal}"
     mkdir -p "${root}/assets"
     cat > "${root}/assets/style.css" <<'EOF'
-:root{--ink:#1c2733;--muted:#5b6b7a;--brand:#14539e;--line:#d9e2ec;--bg:#eef2f6}
-*{box-sizing:border-box}body{margin:0;font-family:"PingFang SC","Microsoft YaHei",system-ui,sans-serif;color:var(--ink);background:var(--bg)}
-header{background:#fff;border-bottom:1px solid var(--line)}
-.nav{max-width:1080px;margin:0 auto;padding:14px 20px;display:flex;gap:28px;align-items:center}
-.logo{font-weight:700;font-size:19px;color:var(--brand)}
+:root{--ink:#1c2733;--muted:#5b6b7a;--brand:#14539e;--brand-dark:#0d3f78;--line:#d9e2ec}
+*{box-sizing:border-box}
+body{margin:0;font-family:"Segoe UI",system-ui,-apple-system,"Helvetica Neue",Arial,sans-serif;color:var(--ink);min-height:100vh;
+background:
+  radial-gradient(900px 480px at 85% -10%,rgba(59,130,246,.28),rgba(59,130,246,0) 60%),
+  radial-gradient(760px 420px at -10% 10%,rgba(20,83,158,.20),rgba(20,83,158,0) 55%),
+  radial-gradient(620px 380px at 50% 115%,rgba(14,165,183,.16),rgba(14,165,183,0) 60%),
+  linear-gradient(160deg,#dbe7f5 0%,#eef2f6 42%,#e6edf5 100%);
+background-attachment:fixed}
+body::before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.5;
+background-image:radial-gradient(rgba(20,83,158,.13) 1px,transparent 1.4px);
+background-size:22px 22px}
+header{position:relative;background:rgba(255,255,255,.92);border-bottom:1px solid var(--line);box-shadow:0 1px 10px rgba(16,42,67,.08);backdrop-filter:blur(6px)}
+.nav{max-width:1080px;margin:0 auto;padding:14px 20px;display:flex;gap:28px;align-items:center;flex-wrap:wrap}
+.logo{font-weight:700;font-size:19px;color:var(--brand);letter-spacing:.2px}
+.logo small{display:block;font-weight:500;font-size:11px;color:var(--muted);letter-spacing:1.6px;text-transform:uppercase}
 .nav a{color:var(--ink);text-decoration:none;font-size:15px}
 .nav a:hover{color:var(--brand)}
-.wrap{max-width:1080px;margin:28px auto;padding:0 20px}
+.wrap{position:relative;max-width:1080px;margin:30px auto;padding:0 20px}
 .grid{display:grid;grid-template-columns:340px 1fr;gap:20px}
 @media(max-width:760px){.grid{grid-template-columns:1fr}}
-.card{background:#fff;border:1px solid var(--line);border-radius:10px;padding:22px}
+.card{background:rgba(255,255,255,.96);border:1px solid rgba(217,226,236,.9);border-radius:12px;padding:22px;box-shadow:0 10px 28px rgba(16,42,67,.13),0 2px 6px rgba(16,42,67,.07)}
 .card h2{margin:0 0 14px;font-size:17px}
 label{display:block;font-size:13px;color:var(--muted);margin:12px 0 5px}
-input{width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:15px}
-button{width:100%;margin-top:16px;padding:11px;border:0;border-radius:6px;background:var(--brand);color:#fff;font-size:15px;cursor:pointer}
+input{width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:15px;background:#fbfdff}
+input:focus{outline:2px solid rgba(20,83,158,.35);border-color:var(--brand)}
+button{width:100%;margin-top:16px;padding:11px;border:0;border-radius:6px;background:linear-gradient(180deg,#1a63b8,var(--brand-dark));color:#fff;font-size:15px;cursor:pointer;box-shadow:0 4px 12px rgba(20,83,158,.30)}
+button:hover{filter:brightness(1.07)}
 .err{display:none;margin-top:12px;padding:9px 12px;background:#fdf0f0;border:1px solid #f0c9c9;border-radius:6px;color:#9c2b2b;font-size:13px}
 ul{margin:0;padding-left:18px;line-height:2}
 a{color:var(--brand);text-decoration:none}a:hover{text-decoration:underline}
 .meta{color:var(--muted);font-size:13px}
-footer{max-width:1080px;margin:10px auto 36px;padding:0 20px;color:var(--muted);font-size:13px;line-height:1.9}
+footer{position:relative;max-width:1080px;margin:10px auto 36px;padding:0 20px;color:var(--muted);font-size:13px;line-height:1.9}
 table{width:100%;border-collapse:collapse;font-size:14px}
 td,th{border-bottom:1px solid var(--line);padding:9px 6px;text-align:left}
 EOF
     cat > "${root}/assets/app.js" <<'EOF'
-// 内部系统登录页前端校验：统一提示，不发送任何输入。
+// Internal portal sign-in: client-side only, nothing is sent anywhere.
 document.addEventListener('DOMContentLoaded', function () {
   var form = document.getElementById('login-form');
-  if (!form) return;
-  form.addEventListener('submit', function (ev) {
-    ev.preventDefault();
-    var pw = document.getElementById('password');
-    var err = document.getElementById('login-error');
-    if (pw) pw.value = '';
-    if (err) err.style.display = 'block';
-  });
+  if (form) {
+    form.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var pw = document.getElementById('password');
+      var err = document.getElementById('login-error');
+      if (pw) pw.value = '';
+      if (err) err.style.display = 'block';
+    });
+  }
   var y = document.getElementById('year');
   if (y) y.textContent = new Date().getFullYear();
 });
@@ -1989,48 +2004,48 @@ EOF
 <meta name="robots" content="noindex, nofollow">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/assets/style.css">'
-    local nav='<header><div class="nav"><span class="logo">星桥科技 · 内部工作台</span>
-<a href="/">首页</a><a href="/notice.html">通知公告</a><a href="/systems.html">常用系统</a><a href="/help.html">帮助中心</a></div></header>'
-    local foot='<footer>星桥科技有限公司 信息技术部 · 内部系统，未经授权禁止访问<br>
-服务台：工作日 9:00–18:00 · 分机 8001 · it-helpdesk@example.internal<br>
-&copy; <span id="year"></span> 星桥科技有限公司</footer>
-<script src="/assets/app.js"></script>'
+    local nav='<header><div class="nav"><span class="logo">Starbridge Technologies<small>Employee Portal</small></span>
+<a href="/">Home</a><a href="/notice.html">Announcements</a><a href="/systems.html">Systems</a><a href="/help.html">Help Center</a></div></header>'
+    local foot="<footer>Starbridge Technologies &middot; Information Technology Department &middot; Internal system &mdash; authorized access only<br>
+Service desk: weekdays 9:00&ndash;18:00 &middot; ext. 8001 &middot; <a href=\"mailto:it-helpdesk@${mail_domain}\">it-helpdesk@${mail_domain}</a><br>
+&copy; <span id=\"year\"></span> Starbridge Technologies. All rights reserved.</footer>
+<script src=\"/assets/app.js\"></script>"
     cat > "${root}/index.html" <<EOF
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 ${head}
-<title>员工登录 - 星桥科技内部工作台</title>
+<title>Employee Sign In - Starbridge Technologies Portal</title>
 </head>
 <body>
 ${nav}
 <div class="wrap"><div class="grid">
 <section class="card">
-<h2>员工登录</h2>
-<p class="meta">请使用公司统一账号登录。首次登录请先在帮助中心查看账号开通说明。</p>
+<h2>Employee Sign In</h2>
+<p class="meta">Sign in with your company account. New joiners: see the account setup guide in the Help Center before your first sign-in.</p>
 <form id="login-form" autocomplete="off">
-<label for="username">工号 / 统一账号</label>
-<input id="username" name="username" type="text" autocomplete="username" placeholder="例如：zhangsan">
-<label for="password">密码</label>
-<input id="password" name="password" type="password" autocomplete="current-password" placeholder="请输入密码">
-<button type="submit">登 录</button>
-<div class="err" id="login-error">账号或密码错误，请核对后重试。连续失败 5 次账号将被锁定 15 分钟。</div>
+<label for="username">Employee ID / Username</label>
+<input id="username" name="username" type="text" autocomplete="username" placeholder="e.g. jsmith">
+<label for="password">Password</label>
+<input id="password" name="password" type="password" autocomplete="current-password" placeholder="Enter your password">
+<button type="submit">Sign In</button>
+<div class="err" id="login-error">Incorrect username or password. Please check and try again. Five failed attempts will lock your account for 15 minutes.</div>
 </form>
-<p class="meta">忘记密码？请联系服务台重置，或查看<a href="/help.html">帮助中心</a>。</p>
+<p class="meta">Forgot your password? Contact the service desk to reset it, or see the <a href="/help.html">Help Center</a>.</p>
 </section>
 <section class="card">
-<h2>通知公告</h2>
+<h2>Announcements</h2>
 <ul>
-<li><a href="/notice.html">关于办公网络升级维护的通知</a> <span class="meta">信息技术部</span></li>
-<li><a href="/notice.html">新员工入职账号开通流程更新</a> <span class="meta">人力资源部</span></li>
-<li><a href="/notice.html">差旅报销单据提交规范（2026 版）</a> <span class="meta">财务部</span></li>
-<li><a href="/notice.html">会议室预订系统使用说明</a> <span class="meta">行政部</span></li>
-<li><a href="/notice.html">信息安全提醒：警惕钓鱼邮件</a> <span class="meta">信息技术部</span></li>
+<li><a href="/notice.html">Office network upgrade and maintenance window</a> <span class="meta">IT Department</span></li>
+<li><a href="/notice.html">Updated onboarding account provisioning process</a> <span class="meta">Human Resources</span></li>
+<li><a href="/notice.html">Travel expense submission policy (2026 edition)</a> <span class="meta">Finance</span></li>
+<li><a href="/notice.html">Meeting room booking system user guide</a> <span class="meta">Administration</span></li>
+<li><a href="/notice.html">Security reminder: watch out for phishing email</a> <span class="meta">IT Department</span></li>
 </ul>
-<h2 style="margin-top:26px">常用入口</h2>
+<h2 style="margin-top:26px">Quick Links</h2>
 <ul>
-<li><a href="/systems.html">OA 办公系统</a> · <a href="/systems.html">邮件系统</a> · <a href="/systems.html">考勤系统</a></li>
-<li><a href="/systems.html">报销系统</a> · <a href="/systems.html">项目管理</a> · <a href="/systems.html">文档中心</a></li>
+<li><a href="/systems.html">OA Workspace</a> &middot; <a href="/systems.html">Webmail</a> &middot; <a href="/systems.html">Attendance</a></li>
+<li><a href="/systems.html">Expenses</a> &middot; <a href="/systems.html">Project Management</a> &middot; <a href="/systems.html">Document Center</a></li>
 </ul>
 </section>
 </div></div>
@@ -2040,24 +2055,24 @@ ${foot}
 EOF
     cat > "${root}/notice.html" <<EOF
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 ${head}
-<title>通知公告 - 星桥科技内部工作台</title>
+<title>Announcements - Starbridge Technologies Portal</title>
 </head>
 <body>
 ${nav}
 <div class="wrap"><section class="card">
-<h2>通知公告</h2>
+<h2>Announcements</h2>
 <table>
-<tr><th>标题</th><th>发布部门</th><th>日期</th></tr>
-<tr><td>关于办公网络升级维护的通知</td><td>信息技术部</td><td>2026-12-08</td></tr>
-<tr><td>新员工入职账号开通流程更新</td><td>人力资源部</td><td>2026-12-02</td></tr>
-<tr><td>差旅报销单据提交规范（2026 版）</td><td>财务部</td><td>2026-11-25</td></tr>
-<tr><td>会议室预订系统使用说明</td><td>行政部</td><td>2026-11-18</td></tr>
-<tr><td>信息安全提醒：警惕钓鱼邮件</td><td>信息技术部</td><td>2026-11-11</td></tr>
+<tr><th>Title</th><th>Department</th><th>Date</th></tr>
+<tr><td>Office network upgrade and maintenance window</td><td>IT Department</td><td>2026-12-08</td></tr>
+<tr><td>Updated onboarding account provisioning process</td><td>Human Resources</td><td>2026-12-02</td></tr>
+<tr><td>Travel expense submission policy (2026 edition)</td><td>Finance</td><td>2026-11-25</td></tr>
+<tr><td>Meeting room booking system user guide</td><td>Administration</td><td>2026-11-18</td></tr>
+<tr><td>Security reminder: watch out for phishing email</td><td>IT Department</td><td>2026-11-11</td></tr>
 </table>
-<p style="line-height:1.9">为提升办公网络稳定性，信息技术部计划于近期对核心交换设备进行升级维护。维护期间园区有线与无线网络可能出现短时中断，请各部门提前保存工作文档，避免在维护窗口内安排重要线上会议。如遇网络异常，请联系服务台分机 8001。</p>
+<p style="line-height:1.9">To improve office network stability, the IT Department will upgrade the core switching equipment in the coming days. Wired and wireless connectivity on campus may drop briefly during the maintenance window, so please save your work in advance and avoid scheduling important online meetings then. If you run into network problems, contact the service desk at ext. 8001.</p>
 </section></div>
 ${foot}
 </body>
@@ -2065,25 +2080,25 @@ ${foot}
 EOF
     cat > "${root}/systems.html" <<EOF
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 ${head}
-<title>常用系统 - 星桥科技内部工作台</title>
+<title>Systems - Starbridge Technologies Portal</title>
 </head>
 <body>
 ${nav}
 <div class="wrap"><section class="card">
-<h2>常用系统</h2>
+<h2>Company Systems</h2>
 <table>
-<tr><th>系统</th><th>用途</th><th>负责部门</th></tr>
-<tr><td>OA 办公系统</td><td>审批、公文、流程</td><td>信息技术部</td></tr>
-<tr><td>邮件系统</td><td>公司邮箱</td><td>信息技术部</td></tr>
-<tr><td>考勤系统</td><td>打卡、请假、加班</td><td>人力资源部</td></tr>
-<tr><td>报销系统</td><td>差旅与日常报销</td><td>财务部</td></tr>
-<tr><td>项目管理</td><td>任务与里程碑</td><td>研发管理部</td></tr>
-<tr><td>文档中心</td><td>制度与模板</td><td>行政部</td></tr>
+<tr><th>System</th><th>Purpose</th><th>Owner</th></tr>
+<tr><td>OA Workspace</td><td>Approvals, documents, workflows</td><td>IT Department</td></tr>
+<tr><td>Webmail</td><td>Company email</td><td>IT Department</td></tr>
+<tr><td>Attendance</td><td>Clock-in, leave, overtime</td><td>Human Resources</td></tr>
+<tr><td>Expenses</td><td>Travel and daily expense claims</td><td>Finance</td></tr>
+<tr><td>Project Management</td><td>Tasks and milestones</td><td>Engineering Operations</td></tr>
+<tr><td>Document Center</td><td>Policies and templates</td><td>Administration</td></tr>
 </table>
-<p class="meta">以上系统均需登录后访问。账号权限问题请联系对应负责部门。</p>
+<p class="meta">All systems above require sign-in. For access requests, contact the owning department.</p>
 </section></div>
 ${foot}
 </body>
@@ -2091,21 +2106,21 @@ ${foot}
 EOF
     cat > "${root}/help.html" <<EOF
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 ${head}
-<title>帮助中心 - 星桥科技内部工作台</title>
+<title>Help Center - Starbridge Technologies Portal</title>
 </head>
 <body>
 ${nav}
 <div class="wrap"><section class="card">
-<h2>帮助中心</h2>
+<h2>Help Center</h2>
 <ul>
-<li>账号开通：新员工入职后由人力资源部统一开通，初始密码通过短信发送。</li>
-<li>忘记密码：携带工牌到信息技术部服务台重置，或拨打分机 8001 核实身份后重置。</li>
-<li>账号锁定：连续输错密码 5 次锁定 15 分钟，锁定期间请勿反复尝试。</li>
-<li>权限申请：各系统权限由直属主管审批后开通，审批单在 OA 系统提交。</li>
-<li>网络问题：先重启电脑与网线连接，仍异常请记录报错截图联系服务台。</li>
+<li>Account setup: new joiner accounts are provisioned by Human Resources; the initial password is sent by SMS.</li>
+<li>Forgot your password: bring your employee badge to the IT service desk, or call ext. 8001 for identity verification and reset.</li>
+<li>Account lockout: five incorrect password attempts lock the account for 15 minutes. Please do not keep retrying while locked.</li>
+<li>Access requests: system access is granted after line-manager approval; submit the request in the OA Workspace.</li>
+<li>Network issues: restart your computer and check the cable connection first. If the problem persists, take a screenshot of the error and contact the service desk.</li>
 </ul>
 </section></div>
 ${foot}
@@ -2114,16 +2129,16 @@ ${foot}
 EOF
     cat > "${root}/404.html" <<EOF
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 ${head}
-<title>页面不存在 - 星桥科技内部工作台</title>
+<title>Page Not Found - Starbridge Technologies Portal</title>
 </head>
 <body>
 ${nav}
 <div class="wrap"><section class="card">
-<h2>页面不存在</h2>
-<p>您访问的页面可能已下线或地址有误，请返回<a href="/">首页</a>重新进入。</p>
+<h2>Page Not Found</h2>
+<p>The page you requested may have been retired or the address may be incorrect. Please return to the <a href="/">home page</a> and try again.</p>
 </section></div>
 ${foot}
 </body>
@@ -2138,7 +2153,6 @@ EOF
 EOF
     chmod -R a+rX "${root}"
 }
-
 write_units() {
     mkdir -p "${UNIT_DIR}"
     cat > "${UNIT_DIR}/singbox-lite.service" <<EOF
@@ -3613,7 +3627,7 @@ prompt_new_feature_bindings() {
             local current
             current="$(outbound_bindings "${name}")"
             case ",${current}," in
-                *",${proto},"*) ;;
+                *",${proto},"*) gen_credentials "${name}" ;;
                 *) gen_credentials "${name}" "${current:+${current},}${proto}" ;;
             esac
         done
@@ -3624,6 +3638,8 @@ prompt_new_feature_bindings() {
         local name answer
         for name in $(all_outbound_names); do
             if outbound_bound_to "${name}" "${proto}"; then
+                # 已绑定（如 direct 的 all）也要补生成新协议凭据
+                gen_credentials "${name}"
                 continue
             fi
             if ask_yes_no "新协议 ${proto} 绑定出站 ${name}？" \
@@ -3635,9 +3651,12 @@ prompt_new_feature_bindings() {
         done
         return 0
     fi
-    # 非交互未指定：只绑 direct（其默认 all 自动包含新协议时无需动作；
-    # 若 direct 被改成显式绑定，则补上）。
-    if ! outbound_bound_to direct "${proto}"; then
+    # 非交互未指定：只绑 direct。direct 默认 all 自动包含新协议，
+    # 但新协议凭据可能还没生成（如安装时未启用 cdn），必须补生成；
+    # 若 direct 被改成显式绑定，则把新协议加进绑定。
+    if outbound_bound_to direct "${proto}"; then
+        gen_credentials direct
+    else
         local current
         current="$(outbound_bindings direct)"
         gen_credentials direct "${current:+${current},}${proto}"
