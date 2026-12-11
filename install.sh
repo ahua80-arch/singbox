@@ -3,8 +3,9 @@
 #
 # 五协议 + 伪装站，按需选装（默认一个都不选，至少选一个协议）：
 #   reality  VLESS+Reality，SNI 为用户输入的域名（不扫描、不验可用性）
-#   anytls   AnyTLS，正规证书
-#   hy2      Hysteria2 UDP，正规证书，Salamander 混淆默认开
+#   anytls   AnyTLS 独立 TCP 端口（默认 8443），TLS 用伪装域名+证书
+#   hy2      Hysteria2 UDP，TLS 用伪装域名+证书，Salamander 混淆默认开，
+#            masquerade 指向伪装站
 #   cdn      VLESS+WS 经 Cloudflare 橙云回源，任意回源端口 + Origin Rule，
 #            客户端统一显示优选域名 cf.877774.xyz:443
 #   ss2022   SS2022 多用户入站（中转站用，随机端口 20000-59999）
@@ -21,7 +22,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="2.2.1"
+SCRIPT_VERSION="2.3.0"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -59,9 +60,10 @@ ACME_TARBALL_URL="https://github.com/acmesh-official/acme.sh/archive/refs/tags/$
 DEFAULT_CDN_PREFERRED_DOMAIN="cf.877774.xyz"
 
 DEFAULT_PORT=443
-INTERNAL_ANYTLS_PORT=10443
+DEFAULT_ANYTLS_PORT=8443
 INTERNAL_REALITY_PORT=10444
 INTERNAL_HTTPS_PORT=11443
+INTERNAL_HTTP_PORT=18080
 INTERNAL_CDN_WS_PORT=10446
 HTTP_PORT=80
 PROTOCOL_FEATURES="reality anytls hy2 cdn ss2022"
@@ -75,6 +77,7 @@ KEEP_CERT=0
 WITH_FEATURES=""
 CLI_PORT=""
 CLI_CDN_ORIGIN_PORT=""
+CLI_ANYTLS_PORT=""
 CLI_BIND_FEATURES=""
 FIREWALL_AUTO_CLI=""
 INSTALL_ARMED=0
@@ -95,9 +98,11 @@ CLI_OUTBOUND_SPECS=()
 
 reset_cfg() {
     CFG_TOKEN="" CFG_ZONE="" CFG_CAMO_ZONE="" CFG_ZONE_ID="" CFG_CAMO_ZONE_ID=""
-    CFG_NODE_PREFIX="" CFG_CAMO_PREFIX="" CFG_CDN_PREFIX=""
-    CFG_NODE_DOMAIN="" CFG_CAMO_DOMAIN="" CFG_CDN_DOMAIN=""
+    CFG_CAMO_PREFIX="" CFG_CDN_PREFIX=""
+    CFG_CAMO_DOMAIN="" CFG_CDN_DOMAIN=""
+    CFG_LEGACY_NODE_DOMAIN=""
     CFG_FEATURES="" CFG_PORT="${DEFAULT_PORT}"
+    CFG_ANYTLS_PORT="${DEFAULT_ANYTLS_PORT}"
     CFG_CDN_ORIGIN_PORT="" CFG_CDN_PREFERRED_DOMAIN="${DEFAULT_CDN_PREFERRED_DOMAIN}"
     CFG_CDN_PATH="" CFG_REALITY_TARGET=""
     CFG_REALITY_UUID="" CFG_REALITY_PRIVATE_KEY="" CFG_REALITY_PUBLIC_KEY=""
@@ -243,6 +248,12 @@ normalize_features() {
             *) die "未知功能: ${f}（可选 reality/anytls/hy2/cdn/ss2022/camo）。" ;;
         esac
     done
+    # anytls/hy2 的 TLS 用伪装域名+证书，自动带上 camo（伪装站网页随之开启）。
+    case ",${cleaned}," in
+        *",anytls,"*|*",hy2,"*)
+            case ",${cleaned}," in *",camo,"*) ;; *) cleaned="${cleaned},camo" ;; esac
+            ;;
+    esac
     for f in reality anytls hy2 cdn ss2022 camo; do
         case ",${cleaned}," in
             *",${f},"*) out="${out:+${out},}${f}" ;;
@@ -273,12 +284,27 @@ needs_cf_cert() {
 }
 
 needs_nginx() {
-    feature_enabled reality || feature_enabled anytls \
-        || feature_enabled cdn || feature_enabled camo
+    # AnyTLS 独立端口直连 sing-box，不经 nginx；hy2 经自动带上的 camo 需要。
+    feature_enabled reality || feature_enabled cdn || feature_enabled camo
+}
+
+camo_cert_path() {
+    if separate_camo_cert; then printf '%s' "${CAMO_CERT_PATH}"; else printf '%s' "${CERT_PATH}"; fi
+}
+
+camo_key_path() {
+    if separate_camo_cert; then printf '%s' "${CAMO_KEY_PATH}"; else printf '%s' "${KEY_PATH}"; fi
+}
+
+separate_camo_zone() {
+    [ -n "${CFG_CAMO_ZONE:-}" ] && [ -n "${CFG_ZONE:-}" ] \
+        && [ "${CFG_CAMO_ZONE}" != "${CFG_ZONE}" ]
 }
 
 separate_camo_cert() {
-    feature_enabled camo || return 1
+    # 只有伪装与 CDN 都在、且分属不同主域名时才分两张证书；
+    # 无 CDN 时伪装证书就是主证书（AnyTLS/Hy2 也用它）。
+    feature_enabled camo && feature_enabled cdn || return 1
     [ "${CFG_SEPARATE_CAMO_ZONE:-0}" = "1" ] && return 0
     [ -n "${CFG_CAMO_ZONE}" ] && [ -n "${CFG_ZONE}" ] \
         && [ "${CFG_CAMO_ZONE}" != "${CFG_ZONE}" ]
@@ -287,7 +313,7 @@ separate_camo_cert() {
 reality_conflict_reason() {
     local target d
     target="$(normalize_domain "$1")"
-    for d in "${CFG_NODE_DOMAIN:-}" "${CFG_CAMO_DOMAIN:-}" "${CFG_CDN_DOMAIN:-}"; do
+    for d in "${CFG_CAMO_DOMAIN:-}" "${CFG_CDN_DOMAIN:-}"; do
         [ -n "${d}" ] || continue
         if [ "${target}" = "$(normalize_domain "${d}")" ]; then
             printf '与自有域名 %s 相同' "${d}"
@@ -391,14 +417,48 @@ check_port_free() {
     die "端口 ${port}/${proto}（${what}）已被占用${occupant:+，占用进程: ${occupant}}。已拒绝，不强占。请先释放该端口或换端口。"
 }
 
+validate_port_conflicts() {
+    # 各对外 TCP 端口互不冲突（主端口/AnyTLS/CDN回源/SS2022/80）。
+    local seen="" entry port what
+    for entry in \
+        "${CFG_PORT}:主端口" \
+        "$(feature_enabled anytls && printf '%s:AnyTLS端口' "${CFG_ANYTLS_PORT}")" \
+        "$(feature_enabled cdn && printf '%s:CDN回源端口' "${CFG_CDN_ORIGIN_PORT}")" \
+        "$(feature_enabled ss2022 && [ -n "${CFG_SS_PORT}" ] && printf '%s:SS2022端口' "${CFG_SS_PORT}")" \
+        "$(feature_enabled camo && printf '%s:HTTP跳转端口' "${HTTP_PORT}")"
+    do
+        [ -n "${entry}" ] || continue
+        port="${entry%%:*}"; what="${entry#*:}"
+        [ -n "${port}" ] || continue
+        # CDN 回源与主端口相同是允许的（共用 nginx 监听）。
+        if [ "${what}" = "CDN回源端口" ] && [ "${port}" = "${CFG_PORT}" ]; then
+            continue
+        fi
+        case " ${seen} " in
+            *" ${port} "*)
+                die "端口冲突: ${what} ${port} 与其他已选端口相同，请换一个端口。" ;;
+        esac
+        seen="${seen} ${port}"
+    done
+    # AnyTLS 端口不能撞内部端口
+    if feature_enabled anytls; then
+        case "${CFG_ANYTLS_PORT}" in
+            "${INTERNAL_REALITY_PORT}"|"${INTERNAL_HTTPS_PORT}"|\
+            "${INTERNAL_HTTP_PORT}"|"${INTERNAL_CDN_WS_PORT}")
+                die "AnyTLS 端口 ${CFG_ANYTLS_PORT} 与内部端口冲突，请换一个端口。" ;;
+        esac
+    fi
+}
+
 pick_free_port() {
     local lo="$1" hi="$2" proto="${3:-tcp}" tries=0 candidate span
     span=$((hi - lo + 1))
     while [ "${tries}" -lt 80 ]; do
         candidate=$((lo + RANDOM % span))
         case "${candidate}" in
-            "${INTERNAL_ANYTLS_PORT}"|"${INTERNAL_REALITY_PORT}"|\
-            "${INTERNAL_HTTPS_PORT}"|"${INTERNAL_CDN_WS_PORT}"|"${HTTP_PORT}")
+            "${INTERNAL_REALITY_PORT}"|"${INTERNAL_HTTPS_PORT}"|\
+            "${INTERNAL_HTTP_PORT}"|"${INTERNAL_CDN_WS_PORT}"|"${HTTP_PORT}"|\
+            "${CFG_PORT:-}"|"${CFG_ANYTLS_PORT:-}"|"${CFG_CDN_ORIGIN_PORT:-}")
                 tries=$((tries + 1)); continue ;;
         esac
         if [ "${proto}" = "tcp" ] && port_in_use "${candidate}"; then
@@ -696,9 +756,9 @@ parse_env_file() {
             \'*\') value="${value#\'}"; value="${value%\'}" ;;
         esac
         case "${key}" in
-            CLOUDFLARE_TOKEN|ZONE_NAME|CAMO_ZONE_NAME|NODE_PREFIX|CAMO_PREFIX|\
-            CDN_PREFIX|NODE_DOMAIN|CAMO_DOMAIN|CDN_DOMAIN|FEATURES|SINGBOX_PORT|\
-            NODE_PORT|CDN_ORIGIN_PORT|CDN_PREFERRED_DOMAIN|REALITY_DOMAIN|\
+            CLOUDFLARE_TOKEN|ZONE_NAME|CAMO_ZONE_NAME|CAMO_PREFIX|\
+            CDN_PREFIX|CAMO_DOMAIN|CDN_DOMAIN|FEATURES|SINGBOX_PORT|\
+            NODE_PORT|ANYTLS_PORT|CDN_ORIGIN_PORT|CDN_PREFERRED_DOMAIN|REALITY_DOMAIN|\
             REALITY_TARGET|PUBLIC_IPV4|PUBLIC_IPV6|NODE_NAME_PREFIX|SS_PORT|\
             SS_ALLOW_IP|HY2_OBFS|ACME_EMAIL|FIREWALL_AUTO)
                 FILE_INPUT["${key}"]="${value}" ;;
@@ -716,9 +776,6 @@ input_value() {
 }
 
 derive_domains() {
-    if [ -z "${CFG_NODE_DOMAIN}" ] && [ -n "${CFG_NODE_PREFIX}" ] && [ -n "${CFG_ZONE}" ]; then
-        CFG_NODE_DOMAIN="$(join_domain "${CFG_NODE_PREFIX}" "${CFG_ZONE}")"
-    fi
     if [ -z "${CFG_CDN_DOMAIN}" ] && [ -n "${CFG_CDN_PREFIX}" ] && [ -n "${CFG_ZONE}" ]; then
         CFG_CDN_DOMAIN="$(join_domain "${CFG_CDN_PREFIX}" "${CFG_ZONE}")"
     fi
@@ -726,25 +783,22 @@ derive_domains() {
     if [ -z "${CFG_CAMO_DOMAIN}" ] && [ -n "${CFG_CAMO_PREFIX}" ] && [ -n "${camo_zone}" ]; then
         CFG_CAMO_DOMAIN="$(join_domain "${CFG_CAMO_PREFIX}" "${camo_zone}")"
     fi
+    [ -n "${CFG_ZONE}" ] || CFG_ZONE="${CFG_CAMO_ZONE}"
     [ -n "${CFG_CAMO_ZONE}" ] || CFG_CAMO_ZONE="${CFG_ZONE}"
     if [ -n "${CFG_CAMO_ZONE}" ] && [ -n "${CFG_ZONE}" ] \
         && [ "${CFG_CAMO_ZONE}" != "${CFG_ZONE}" ]; then
         CFG_SEPARATE_CAMO_ZONE=1
+    else
+        CFG_SEPARATE_CAMO_ZONE=0
     fi
 }
 
 validate_cfg_domains() {
     local d
-    for d in "${CFG_NODE_DOMAIN}" "${CFG_CAMO_DOMAIN}" "${CFG_CDN_DOMAIN}"; do
+    for d in "${CFG_CAMO_DOMAIN}" "${CFG_CDN_DOMAIN}"; do
         [ -n "${d}" ] || continue
         validate_hostname "${d}" || die "域名不合法: ${d}"
     done
-    if [ -n "${CFG_NODE_DOMAIN}" ] && [ "${CFG_NODE_DOMAIN}" = "${CFG_CAMO_DOMAIN}" ]; then
-        die "节点域名与伪装域名不能相同: ${CFG_NODE_DOMAIN}"
-    fi
-    if [ -n "${CFG_NODE_DOMAIN}" ] && [ "${CFG_NODE_DOMAIN}" = "${CFG_CDN_DOMAIN}" ]; then
-        die "节点域名与 CDN 域名不能相同: ${CFG_NODE_DOMAIN}"
-    fi
     if [ -n "${CFG_CAMO_DOMAIN}" ] && [ "${CFG_CAMO_DOMAIN}" = "${CFG_CDN_DOMAIN}" ]; then
         die "伪装域名与 CDN 域名不能相同: ${CFG_CAMO_DOMAIN}"
     fi
@@ -754,14 +808,12 @@ validate_cfg_domains() {
         case "${CFG_TOKEN}" in
             *[[:space:]]*) die "CLOUDFLARE_TOKEN 含空白字符，请检查是否复制完整。" ;;
         esac
-        [ -n "${CFG_ZONE}" ] || die "缺少 ZONE_NAME（节点/CDN 主域名，如 example.com）。"
+        [ -n "${CFG_ZONE}" ] || die "缺少 ZONE_NAME（主域名，如 example.com；伪装分主域名时另给 CAMO_ZONE_NAME）。"
         validate_hostname "${CFG_ZONE}" || die "ZONE_NAME 不合法: ${CFG_ZONE}"
     fi
-    if feature_enabled anytls || feature_enabled hy2; then
-        [ -n "${CFG_NODE_DOMAIN}" ] \
-            || die "anytls/hy2 需要节点域名：给 NODE_PREFIX（如 node）或 NODE_DOMAIN。"
-        domain_in_zone "${CFG_NODE_DOMAIN}" "${CFG_ZONE}" \
-            || die "节点域名 (${CFG_NODE_DOMAIN}) 不在主域名 (${CFG_ZONE}) 之下。"
+    if feature_enabled anytls; then
+        validate_port "${CFG_ANYTLS_PORT}" \
+            || die "AnyTLS 端口不合法: ${CFG_ANYTLS_PORT}（应为 1-65535）。"
     fi
     if feature_enabled cdn; then
         [ -n "${CFG_CDN_DOMAIN}" ] \
@@ -771,7 +823,7 @@ validate_cfg_domains() {
     fi
     if feature_enabled camo; then
         [ -n "${CFG_CAMO_DOMAIN}" ] \
-            || die "camo 需要伪装域名：给 CAMO_PREFIX（如 www）或 CAMO_DOMAIN。"
+            || die "伪装域名缺失（anytls/hy2 的 TLS 也用它）：给 CAMO_PREFIX（如 www）或 CAMO_DOMAIN。"
         domain_in_zone "${CFG_CAMO_DOMAIN}" "${CFG_CAMO_ZONE}" \
             || die "伪装域名 (${CFG_CAMO_DOMAIN}) 不在伪装主域名 (${CFG_CAMO_ZONE}) 之下。"
     fi
@@ -780,6 +832,7 @@ validate_cfg_domains() {
             || die "reality 需要 REALITY_DOMAIN（用户输入的完整域名，脚本不扫描、不验可用性）。"
         validate_reality_target "${CFG_REALITY_TARGET}"
     fi
+    validate_port_conflicts
 }
 
 load_input() {
@@ -789,10 +842,8 @@ load_input() {
     CFG_TOKEN="$(input_value CLOUDFLARE_TOKEN)"
     CFG_ZONE="$(normalize_domain "$(input_value ZONE_NAME)")"
     CFG_CAMO_ZONE="$(normalize_domain "$(input_value CAMO_ZONE_NAME)")"
-    CFG_NODE_PREFIX="$(normalize_domain "$(input_value NODE_PREFIX)")"
     CFG_CAMO_PREFIX="$(normalize_domain "$(input_value CAMO_PREFIX)")"
     CFG_CDN_PREFIX="$(normalize_domain "$(input_value CDN_PREFIX)")"
-    CFG_NODE_DOMAIN="$(normalize_domain "$(input_value NODE_DOMAIN)")"
     CFG_CAMO_DOMAIN="$(normalize_domain "$(input_value CAMO_DOMAIN)")"
     CFG_CDN_DOMAIN="$(normalize_domain "$(input_value CDN_DOMAIN)")"
     CFG_REALITY_TARGET="$(normalize_domain "$(input_value REALITY_DOMAIN)")"
@@ -801,7 +852,11 @@ load_input() {
     CFG_PORT="${CLI_PORT:-$(input_value SINGBOX_PORT)}"
     [ -n "${CFG_PORT}" ] || CFG_PORT="$(input_value NODE_PORT)"
     [ -n "${CFG_PORT}" ] || CFG_PORT="${DEFAULT_PORT}"
-    validate_port "${CFG_PORT}" || die "节点端口不合法: ${CFG_PORT}（应为 1-65535）。"
+    validate_port "${CFG_PORT}" || die "主端口不合法: ${CFG_PORT}（应为 1-65535）。"
+    CFG_ANYTLS_PORT="${CLI_ANYTLS_PORT:-$(input_value ANYTLS_PORT)}"
+    [ -n "${CFG_ANYTLS_PORT}" ] || CFG_ANYTLS_PORT="${DEFAULT_ANYTLS_PORT}"
+    validate_port "${CFG_ANYTLS_PORT}" \
+        || die "AnyTLS 端口不合法: ${CFG_ANYTLS_PORT}（应为 1-65535）。"
     CFG_PUBLIC_IPV4="$(input_value PUBLIC_IPV4)"
     CFG_PUBLIC_IPV6="$(input_value PUBLIC_IPV6)"
     [ -z "${CFG_PUBLIC_IPV4}" ] || validate_ipv4 "${CFG_PUBLIC_IPV4}" \
@@ -841,7 +896,7 @@ load_input() {
         CFG_CDN_ORIGIN_PORT="$(resolve_cdn_origin_port "${origin_spec}")" || return 1
     fi
     local p
-    for p in "${CFG_NODE_PREFIX}" "${CFG_CAMO_PREFIX}" "${CFG_CDN_PREFIX}"; do
+    for p in "${CFG_CAMO_PREFIX}" "${CFG_CDN_PREFIX}"; do
         [ -n "${p}" ] || continue
         validate_prefix "${p}" || die "子域名前缀不合法: ${p}（字母/数字/连字符/点，@ 表示主域名本身）"
     done
@@ -873,14 +928,13 @@ CLOUDFLARE_TOKEN=${CFG_TOKEN}
 ZONE_NAME=${CFG_ZONE}
 CAMO_ZONE_NAME=${CFG_CAMO_ZONE}
 SEPARATE_CAMO_ZONE=${CFG_SEPARATE_CAMO_ZONE}
-NODE_PREFIX=${CFG_NODE_PREFIX}
 CAMO_PREFIX=${CFG_CAMO_PREFIX}
 CDN_PREFIX=${CFG_CDN_PREFIX}
-NODE_DOMAIN=${CFG_NODE_DOMAIN}
 CAMO_DOMAIN=${CFG_CAMO_DOMAIN}
 CDN_DOMAIN=${CFG_CDN_DOMAIN}
 FEATURES=${CFG_FEATURES}
 SINGBOX_PORT=${CFG_PORT}
+ANYTLS_PORT=${CFG_ANYTLS_PORT}
 CDN_ORIGIN_PORT=${CFG_CDN_ORIGIN_PORT}
 CDN_PREFERRED_DOMAIN=${CFG_CDN_PREFERRED_DOMAIN}
 CDN_PATH=${CFG_CDN_PATH}
@@ -930,14 +984,15 @@ read_env_file() {
             ZONE_NAME) CFG_ZONE="${value}" ;;
             CAMO_ZONE_NAME) CFG_CAMO_ZONE="${value}" ;;
             SEPARATE_CAMO_ZONE) CFG_SEPARATE_CAMO_ZONE="${value}" ;;
-            NODE_PREFIX) CFG_NODE_PREFIX="${value}" ;;
+            NODE_PREFIX) ;;  # v2.3.0 起废弃，仅兼容旧状态
             CAMO_PREFIX) CFG_CAMO_PREFIX="${value}" ;;
             CDN_PREFIX) CFG_CDN_PREFIX="${value}" ;;
-            NODE_DOMAIN) CFG_NODE_DOMAIN="${value}" ;;
+            NODE_DOMAIN) CFG_LEGACY_NODE_DOMAIN="${value}" ;;
             CAMO_DOMAIN) CFG_CAMO_DOMAIN="${value}" ;;
             CDN_DOMAIN) CFG_CDN_DOMAIN="${value}" ;;
             FEATURES) CFG_FEATURES="${value}" ;;
             SINGBOX_PORT) CFG_PORT="${value}" ;;
+            ANYTLS_PORT) CFG_ANYTLS_PORT="${value}" ;;
             CDN_ORIGIN_PORT) CFG_CDN_ORIGIN_PORT="${value}" ;;
             CDN_PREFERRED_DOMAIN) CFG_CDN_PREFERRED_DOMAIN="${value}" ;;
             CDN_PATH) CFG_CDN_PATH="${value}" ;;
@@ -974,7 +1029,23 @@ read_env_file() {
     done < "${ENV_PATH}"
     [ -n "${CFG_CDN_PREFERRED_DOMAIN}" ] \
         || CFG_CDN_PREFERRED_DOMAIN="${DEFAULT_CDN_PREFERRED_DOMAIN}"
+    [ -n "${CFG_ANYTLS_PORT}" ] || CFG_ANYTLS_PORT="${DEFAULT_ANYTLS_PORT}"
+    [ -n "${CFG_ZONE}" ] || CFG_ZONE="${CFG_CAMO_ZONE}"
     [ -n "${CFG_CAMO_ZONE}" ] || CFG_CAMO_ZONE="${CFG_ZONE}"
+    # 存量状态可能没带 camo 但有 anytls/hy2：补上（TLS 用伪装域名）。
+    if { case ",${CFG_FEATURES}," in *",anytls,"*|*",hy2,"*) true ;; *) false ;; esac; } \
+        && [ -n "${CFG_FEATURES}" ]; then
+        CFG_FEATURES="$(normalize_features "${CFG_FEATURES}")"
+    fi
+}
+
+migrate_legacy_node_domain() {
+    # v2.3.0 起取消节点域名：旧状态里的 NODE_DOMAIN 废弃并提示。
+    # 调用方在 repair/变更落盘前调用；提示后清掉，避免重复提示。
+    if [ -n "${CFG_LEGACY_NODE_DOMAIN}" ]; then
+        warn "旧节点域名 ${CFG_LEGACY_NODE_DOMAIN} 已废弃（v2.3.0 起 AnyTLS/Hy2 的 TLS 改用伪装域名 ${CFG_CAMO_DOMAIN:-未定}，AnyTLS 改独立端口 ${CFG_ANYTLS_PORT}）。旧 DNS 记录未自动删除，如不需要请到 Cloudflare 手动删除；AnyTLS/Hy2 节点 SNI 与 AnyTLS 端口已变化，须重新导入节点。"
+        CFG_LEGACY_NODE_DOMAIN=""
+    fi
 }
 
 is_installed() {
@@ -1146,6 +1217,7 @@ firewall_backend() {
 needed_firewall_rules() {
     # 输出 "port/proto" 每行一条。
     if needs_nginx; then printf '%s/tcp\n' "${CFG_PORT}"; fi
+    if feature_enabled anytls; then printf '%s/tcp\n' "${CFG_ANYTLS_PORT}"; fi
     if feature_enabled cdn; then printf '%s/tcp\n' "${CFG_CDN_ORIGIN_PORT}"; fi
     if feature_enabled camo; then printf '%s/tcp\n' "${HTTP_PORT}"; fi
     if feature_enabled hy2; then printf '%s/udp\n' "${CFG_PORT}"; fi
@@ -1216,7 +1288,8 @@ remove_firewall_rules() {
 
 firewall_reminder() {
     log "防火墙提醒: 请确认云厂商安全组已放行（脚本只能管本机 ufw/firewalld）:"
-    needs_nginx && log "  ${CFG_PORT}/TCP（Reality/AnyTLS/伪装站）"
+    needs_nginx && log "  ${CFG_PORT}/TCP（Reality/伪装站/CDN 回源）"
+    feature_enabled anytls && log "  ${CFG_ANYTLS_PORT}/TCP（AnyTLS 独立端口）"
     if feature_enabled cdn; then
         log "  ${CFG_CDN_ORIGIN_PORT}/TCP（CDN 回源，Cloudflare 经 Origin Rule 回源到此端口）"
     fi
@@ -1443,9 +1516,10 @@ cf_get_ssl_mode() {
 }
 
 domain_proxied() {
-    # 节点/伪装域名是否开橙云。节点链接地址用本机 IP、域名只做 SNI/证书，
-    # 客户端不解析节点域名，伪装站是普通 HTTPS 站，两者都可橙云；
-    # 但 CF 代理回源端口受限，节点端口非 443 时橙云回源会断，保持灰云。
+    # 伪装域名是否开橙云。伪装站是普通 HTTPS 站，可橙云；
+    # AnyTLS/Hy2 客户端连本机 IP、只借伪装域名做 SNI/证书，不解析它，
+    # 不受橙云影响。但 CF 代理回源端口受限，主端口非 443 时
+    # 橙云回源会断，保持灰云。
     if [ "${CFG_PORT}" = "443" ]; then
         printf 'true'
     else
@@ -1486,15 +1560,12 @@ cf_set_ssl_strict() {
 
 cf_ensure_ssl_strict_for_proxied() {
     # 有橙云域名就确保对应 zone 为 Full (Strict)：CDN 恒橙云；
-    # 节点/伪装域名仅 443 端口橙云。伪装分开主域名时单独处理伪装 zone。
+    # 伪装域名仅主端口 443 时橙云。伪装分开主域名时单独处理伪装 zone。
     local need_main=0
     feature_enabled cdn && need_main=1
     if [ "$(domain_proxied)" = "true" ]; then
-        if feature_enabled anytls || feature_enabled hy2; then
-            need_main=1
-        fi
         if feature_enabled camo; then
-            if separate_camo_cert; then
+            if separate_camo_zone; then
                 [ -n "${CFG_CAMO_ZONE_ID}" ] \
                     || CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
                 cf_set_ssl_strict "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_ZONE}" camo
@@ -1608,21 +1679,16 @@ cf_remove_cdn_rules() {
 
 cert_groups() {
     # 每行: 组名|域名逗号列表|证书路径|私钥路径
-    local node_domains=""
-    if feature_enabled anytls || feature_enabled hy2; then
-        node_domains="${CFG_NODE_DOMAIN}"
-    fi
-    if feature_enabled cdn; then
-        node_domains="${node_domains:+${node_domains},}${CFG_CDN_DOMAIN}"
-    fi
+    # 伪装证书供伪装站 + AnyTLS/Hy2 TLS；CDN 证书供 CDN 回源。
+    # 分开主域名时两张（互不出现在对方 SAN），同主域名一张含两者。
     if separate_camo_cert; then
-        [ -n "${node_domains}" ] \
-            && printf 'node|%s|%s|%s\n' "${node_domains}" "${CERT_PATH}" "${KEY_PATH}"
         printf 'camo|%s|%s|%s\n' "${CFG_CAMO_DOMAIN}" "${CAMO_CERT_PATH}" "${CAMO_KEY_PATH}"
+        printf 'cdn|%s|%s|%s\n' "${CFG_CDN_DOMAIN}" "${CERT_PATH}" "${KEY_PATH}"
     else
-        local all="${node_domains}"
-        if feature_enabled camo; then
-            all="${CFG_CAMO_DOMAIN}${all:+,${all}}"
+        local all=""
+        feature_enabled camo && all="${CFG_CAMO_DOMAIN}"
+        if feature_enabled cdn; then
+            all="${all:+${all},}${CFG_CDN_DOMAIN}"
         fi
         [ -n "${all}" ] && printf 'main|%s|%s|%s\n' "${all}" "${CERT_PATH}" "${KEY_PATH}"
     fi
@@ -1810,19 +1876,20 @@ write_singbox_config() {
         isep=","
     fi
     if feature_enabled anytls; then
+        # AnyTLS 独立端口对外直连（不经 nginx），TLS 用伪装域名+证书。
         inbounds="${inbounds}${isep}
     {
       \"type\": \"anytls\",
       \"tag\": \"anytls-in\",
-      \"listen\": \"127.0.0.1\",
-      \"listen_port\": ${INTERNAL_ANYTLS_PORT},
+      \"listen\": \"::\",
+      \"listen_port\": ${CFG_ANYTLS_PORT},
       \"users\": [$(users_json_for anytls anytls_password)
       ],
       \"tls\": {
         \"enabled\": true,
-        \"server_name\": \"$(json_escape "${CFG_NODE_DOMAIN}")\",
-        \"certificate_path\": \"$(json_escape "${CERT_PATH}")\",
-        \"key_path\": \"$(json_escape "${KEY_PATH}")\"
+        \"server_name\": \"$(json_escape "${CFG_CAMO_DOMAIN}")\",
+        \"certificate_path\": \"$(json_escape "$(camo_cert_path)")\",
+        \"key_path\": \"$(json_escape "$(camo_key_path)")\"
       }
     }"
         isep=","
@@ -1837,12 +1904,12 @@ write_singbox_config() {
       ${obfs_block}
       \"users\": [$(users_json_for hy2 hy2_password)
       ],
-      \"masquerade\": \"https://$(json_escape "${CFG_CAMO_DOMAIN:-${CFG_NODE_DOMAIN}}")\",
+      \"masquerade\": \"http://127.0.0.1:${INTERNAL_HTTP_PORT}\",
       \"tls\": {
         \"enabled\": true,
-        \"server_name\": \"$(json_escape "${CFG_NODE_DOMAIN}")\",
-        \"certificate_path\": \"$(json_escape "${CERT_PATH}")\",
-        \"key_path\": \"$(json_escape "${KEY_PATH}")\"
+        \"server_name\": \"$(json_escape "${CFG_CAMO_DOMAIN}")\",
+        \"certificate_path\": \"$(json_escape "$(camo_cert_path)")\",
+        \"key_path\": \"$(json_escape "$(camo_key_path)")\"
       }
     }"
         isep=","
@@ -1928,10 +1995,6 @@ write_nginx_config() {
     if feature_enabled reality; then
         map_lines="${map_lines}
         ${CFG_REALITY_TARGET}  127.0.0.1:${INTERNAL_REALITY_PORT};"
-    fi
-    if feature_enabled anytls; then
-        map_lines="${map_lines}
-        ${CFG_NODE_DOMAIN}  127.0.0.1:${INTERNAL_ANYTLS_PORT};"
     fi
     if feature_enabled camo; then
         map_lines="${map_lines}
@@ -2019,6 +2082,18 @@ write_nginx_config() {
         ssl_protocols TLSv1.2 TLSv1.3;${security_headers}${root_location}${cdn_location}
     }"
         fi
+        if feature_enabled hy2; then
+            # Hy2 masquerade 目标：内部 HTTP 伪装站（只绑 127.0.0.1）。
+            servers="${servers}
+    server {
+        listen 127.0.0.1:${INTERNAL_HTTP_PORT};
+        server_name _;
+        root ${WEB_ROOT};
+        index index.html;
+        error_page 404 /404.html;${security_headers}
+        location / { try_files \$uri \$uri/ =404; }
+    }"
+        fi
         local redirect_block=""
         if feature_enabled camo; then
             redirect_block="
@@ -2046,7 +2121,7 @@ ${servers}${redirect_block}
     fi
 
     # CDN 回源端口独立监听（Origin Rule 把回源端口改到这里）；
-    # 与节点端口相同则共用，不重复 listen。
+    # 与主端口相同则共用，不重复 listen。
     local cdn_listen=""
     if feature_enabled cdn && [ "${CFG_CDN_ORIGIN_PORT}" != "${CFG_PORT}" ]; then
         cdn_listen="
@@ -2728,14 +2803,14 @@ vless://${uuid}@${link_addr}:${CFG_PORT}?encryption=none&flow=xtls-rprx-vision&s
                         local pw
                         pw="$(cred_field "${name}" anytls_password)"
                         links="${links}
-anytls://$(url_encode "${pw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_NODE_DOMAIN}&fp=chrome#${nname}"
+anytls://$(url_encode "${pw}")@${link_addr}:${CFG_ANYTLS_PORT}/?sni=${CFG_CAMO_DOMAIN}&fp=chrome#${nname}"
                         yaml="${yaml}
   - name: ${nname}
     type: anytls
     server: ${yaml_addr}
-    port: ${CFG_PORT}
+    port: ${CFG_ANYTLS_PORT}
     password: \"${pw}\"
-    sni: ${CFG_NODE_DOMAIN}
+    sni: ${CFG_CAMO_DOMAIN}
     client-fingerprint: chrome
     udp: true"
                         ;;
@@ -2744,10 +2819,10 @@ anytls://$(url_encode "${pw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_NODE_DOMAIN}&
                         hpw="$(cred_field "${name}" hy2_password)"
                         if [ "${CFG_HY2_OBFS}" = "1" ] && [ -n "${CFG_HY2_OBFS_PASSWORD}" ]; then
                             links="${links}
-hysteria2://$(url_encode "${hpw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_NODE_DOMAIN}&obfs=salamander&obfs-password=$(url_encode "${CFG_HY2_OBFS_PASSWORD}")#${nname}"
+hysteria2://$(url_encode "${hpw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_CAMO_DOMAIN}&obfs=salamander&obfs-password=$(url_encode "${CFG_HY2_OBFS_PASSWORD}")#${nname}"
                         else
                             links="${links}
-hysteria2://$(url_encode "${hpw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_NODE_DOMAIN}#${nname}"
+hysteria2://$(url_encode "${hpw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_CAMO_DOMAIN}#${nname}"
                         fi
                         yaml="${yaml}
   - name: ${nname}
@@ -2755,7 +2830,7 @@ hysteria2://$(url_encode "${hpw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_NODE_DOMA
     server: ${yaml_addr}
     port: ${CFG_PORT}
     password: \"${hpw}\"
-    sni: ${CFG_NODE_DOMAIN}"
+    sni: ${CFG_CAMO_DOMAIN}"
                         if [ "${CFG_HY2_OBFS}" = "1" ] && [ -n "${CFG_HY2_OBFS_PASSWORD}" ]; then
                             yaml="${yaml}
     obfs: salamander
@@ -2911,9 +2986,9 @@ status_summary() {
     for name in $(all_outbound_names); do
         printf '出站 %s 绑定: %s\n' "${name}" "$(outbound_bindings "${name}")"
     done
-    printf '节点端口: %s  本机 IPv4: %s  IPv6: %s\n' \
+    printf '主端口: %s  本机 IPv4: %s  IPv6: %s\n' \
         "${CFG_PORT}" "${CFG_PUBLIC_IPV4:-无}" "${CFG_PUBLIC_IPV6:-无}"
-    [ -n "${CFG_NODE_DOMAIN}" ] && printf '节点域名: %s\n' "${CFG_NODE_DOMAIN}"
+    feature_enabled anytls && printf 'AnyTLS 端口: %s（TLS SNI 为伪装域名）\n' "${CFG_ANYTLS_PORT}"
     [ -n "${CFG_CAMO_DOMAIN}" ] && printf '伪装域名: %s\n' "${CFG_CAMO_DOMAIN}"
     [ -n "${CFG_CDN_DOMAIN}" ] && printf 'CDN 域名: %s（回源端口 %s，优选 %s:443）\n' \
         "${CFG_CDN_DOMAIN}" "${CFG_CDN_ORIGIN_PORT}" "${CFG_CDN_PREFERRED_DOMAIN}"
@@ -2980,6 +3055,7 @@ rollback_change() {
 
 finish_change() {
     # 重生成配置、校验、重启；失败回滚并 die。
+    migrate_legacy_node_domain
     local ok=1
     mkdir -p "${ETC_DIR}" "${OUTBOUNDS_DIR}" "${CREDENTIALS_DIR}" \
         "${WEB_ROOT}" "${LOG_DIR}" "${CACHE_DIR}" "${UNIT_DIR}" \
@@ -3102,11 +3178,8 @@ issue_certs() {
         if cert_reusable "${cert}" "${key}" "${domains}"; then
             log "复用现有证书（${group}，SAN: ${domains}），不重新签发。"
             chmod 644 "${cert}"; chmod 600 "${key}"
-            if [ "${group}" != "camo" ]; then
-                chown "${SERVICE_USER}:${SERVICE_USER}" "${key}" 2>/dev/null || true
-            else
-                chown root:root "${key}" 2>/dev/null || true
-            fi
+            # sing-box 以服务用户读 AnyTLS/Hy2 的伪装证书私钥，nginx 以 root 读。
+            chown "${SERVICE_USER}:${SERVICE_USER}" "${key}" 2>/dev/null || true
             continue
         fi
         local args=()
@@ -3131,11 +3204,7 @@ issue_certs() {
             || die "证书安装到 ${ETC_DIR} 失败。"
         chmod 644 "${cert}"
         chmod 600 "${key}"
-        if [ "${group}" != "camo" ]; then
-            chown "${SERVICE_USER}:${SERVICE_USER}" "${key}" 2>/dev/null || true
-        else
-            chown root:root "${key}" 2>/dev/null || true
-        fi
+        chown "${SERVICE_USER}:${SERVICE_USER}" "${key}" 2>/dev/null || true
     done <<EOF
 $(cert_groups)
 EOF
@@ -3202,13 +3271,15 @@ ensure_apt_deps() {
 }
 
 check_install_ports() {
+    validate_port_conflicts
     if needs_nginx; then
         check_port_free "${CFG_PORT}" tcp "nginx SNI 分流"
-        check_port_free "${INTERNAL_ANYTLS_PORT}" tcp "AnyTLS 内部入站"
         check_port_free "${INTERNAL_REALITY_PORT}" tcp "Reality 内部入站"
         check_port_free "${INTERNAL_HTTPS_PORT}" tcp "伪装站 HTTPS 内部"
         check_port_free "${INTERNAL_CDN_WS_PORT}" tcp "CDN WS 内部入站"
     fi
+    feature_enabled anytls && check_port_free "${CFG_ANYTLS_PORT}" tcp "AnyTLS 入站"
+    feature_enabled hy2 && check_port_free "${INTERNAL_HTTP_PORT}" tcp "Hy2 masquerade 内部伪装站"
     if feature_enabled cdn && [ "${CFG_CDN_ORIGIN_PORT}" != "${CFG_PORT}" ]; then
         check_port_free "${CFG_CDN_ORIGIN_PORT}" tcp "CDN 回源"
     fi
@@ -3392,7 +3463,7 @@ probe_selected_zones_or_retry() {
             if [ "${choice}" = "2" ]; then
                 prompt_token_and_zones \
                     || die "未输入 Token 且所选功能需要域名，已退出，未写入任何文件。"
-                CFG_ZONE="$(choose_zone "节点/CDN ")"
+                CFG_ZONE="$(choose_zone "CDN ")"
                 if [ "${CFG_SEPARATE_CAMO_ZONE}" = "1" ]; then
                     CFG_CAMO_ZONE="$(choose_zone "伪装站 ")"
                 else
@@ -3404,7 +3475,7 @@ probe_selected_zones_or_retry() {
         fi
         [ -n "${CF_OPTIONAL_MISSING}" ] \
             && warn "可选权限缺失（不阻断）: ${CF_OPTIONAL_MISSING}"
-        if separate_camo_cert; then
+        if separate_camo_zone; then
             CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
             if ! cf_probe_zone "${CFG_CAMO_ZONE_ID}" 0; then
                 warn "伪装主域名 ${CFG_CAMO_ZONE} 权限不足，缺: ${CF_MISSING_PERMISSIONS}"
@@ -3565,16 +3636,16 @@ interactive_install_input() {
     local have_token=0
     if prompt_token_and_zones; then
         have_token=1
-        if ask_yes_no "伪装站和节点用同一域名？" y; then
+        if ask_yes_no "伪装站和 CDN 用同一主域名？" y; then
             CFG_ZONE="$(choose_zone "")"
             CFG_CAMO_ZONE="${CFG_ZONE}"
             CFG_SEPARATE_CAMO_ZONE=0
         else
-            CFG_ZONE="$(choose_zone "节点/CDN ")"
+            CFG_ZONE="$(choose_zone "CDN ")"
             CFG_CAMO_ZONE="$(choose_zone "伪装站 ")"
             CFG_SEPARATE_CAMO_ZONE=1
             [ "${CFG_ZONE}" != "${CFG_CAMO_ZONE}" ] \
-                || die "伪装站与节点选了同一个主域名 ${CFG_ZONE}，分开签证书无意义。已退出，未写入任何文件。"
+                || die "伪装站与 CDN 选了同一个主域名 ${CFG_ZONE}，分开签证书无意义。已退出，未写入任何文件。"
         fi
     fi
     # 2) 选协议（默认全不选）
@@ -3583,20 +3654,17 @@ interactive_install_input() {
         log "所选功能需要域名证书，补输入 Cloudflare API。"
         prompt_token_and_zones \
             || die "未输入 Token 且所选功能需要域名，已退出，未写入任何文件。"
-        if ask_yes_no "伪装站和节点用同一域名？" y; then
+        if ask_yes_no "伪装站和 CDN 用同一主域名？" y; then
             CFG_ZONE="$(choose_zone "")"
             CFG_CAMO_ZONE="${CFG_ZONE}"
             CFG_SEPARATE_CAMO_ZONE=0
         else
-            CFG_ZONE="$(choose_zone "节点/CDN ")"
+            CFG_ZONE="$(choose_zone "CDN ")"
             CFG_CAMO_ZONE="$(choose_zone "伪装站 ")"
             CFG_SEPARATE_CAMO_ZONE=1
         fi
     fi
-    # 3) 按协议收集输入（前缀）
-    if feature_enabled anytls || feature_enabled hy2; then
-        CFG_NODE_PREFIX="$(prompt_prefix "节点" "${CFG_ZONE}" "node")"
-    fi
+    # 3) 按协议收集输入（前缀）。AnyTLS/Hy2 的 TLS 用伪装域名，无节点域名。
     if feature_enabled cdn; then
         CFG_CDN_PREFIX="$(prompt_prefix "CDN" "${CFG_ZONE}" "cdn")"
         local origin_answer=""
@@ -3619,10 +3687,18 @@ interactive_install_input() {
         done
     fi
     local port_answer=""
-    printf '节点端口 [%s]: ' "${DEFAULT_PORT}"
+    printf '主端口（Reality/伪装站/CDN 回源）[%s]: ' "${DEFAULT_PORT}"
     read -r port_answer || true
     [ -n "${port_answer}" ] && CFG_PORT="${port_answer}"
-    validate_port "${CFG_PORT}" || die "节点端口不合法: ${CFG_PORT}"
+    validate_port "${CFG_PORT}" || die "主端口不合法: ${CFG_PORT}"
+    if feature_enabled anytls; then
+        local anytls_answer=""
+        printf 'AnyTLS 独立端口 [%s]: ' "${DEFAULT_ANYTLS_PORT}"
+        read -r anytls_answer || true
+        [ -n "${anytls_answer}" ] && CFG_ANYTLS_PORT="${anytls_answer}"
+        validate_port "${CFG_ANYTLS_PORT}" \
+            || die "AnyTLS 端口不合法: ${CFG_ANYTLS_PORT}"
+    fi
     if feature_enabled ss2022; then
         local ss_answer=""
         printf 'SS2022 端口（回车随机 20000-59999）: '
@@ -3653,9 +3729,9 @@ interactive_install_input() {
         probe_selected_zones_or_retry
         derive_domains
         validate_cfg_domains
-        cf_check_dns_conflicts "${CFG_ZONE_ID}" \
-            "${CFG_NODE_DOMAIN}" "${CFG_CDN_DOMAIN}"
-        if separate_camo_cert; then
+        feature_enabled cdn && cf_check_dns_conflicts "${CFG_ZONE_ID}" \
+            "${CFG_CDN_DOMAIN}"
+        if separate_camo_zone; then
             cf_check_dns_conflicts "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}"
         elif feature_enabled camo; then
             cf_check_dns_conflicts "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}"
@@ -3668,17 +3744,17 @@ interactive_install_input() {
 install_summary_and_confirm() {
     log "将安装 singbox-lite（全二进制），功能: ${CFG_FEATURES}"
     feature_enabled reality && log "  Reality: ${CFG_PORT}/TCP，SNI=${CFG_REALITY_TARGET}（用户输入）"
-    feature_enabled anytls && log "  AnyTLS: ${CFG_NODE_DOMAIN}:${CFG_PORT}（正规证书）"
+    feature_enabled anytls && log "  AnyTLS: TCP ${CFG_ANYTLS_PORT} 独立端口，TLS SNI=${CFG_CAMO_DOMAIN}（伪装域名证书）"
     feature_enabled hy2 && log "  Hysteria2: UDP ${CFG_PORT}（正规证书，混淆 $([ "${CFG_HY2_OBFS}" = "1" ] && printf '开' || printf '关')）"
     feature_enabled cdn && log "  CDN: ${CFG_CDN_DOMAIN} 橙云回源端口 ${CFG_CDN_ORIGIN_PORT}，客户端 ${CFG_CDN_PREFERRED_DOMAIN}:443"
     feature_enabled ss2022 && log "  SS2022: TCP+UDP ${CFG_SS_PORT:-随机}（中转站用）"
     feature_enabled camo && log "  伪装站: https://${CFG_CAMO_DOMAIN}/（公司内部门户页）"
     needs_cf_cert && log "  主域名: ${CFG_ZONE}；伪装主域名: ${CFG_CAMO_ZONE}$(separate_camo_cert && printf '（证书分开签）')"
-    if feature_enabled anytls || feature_enabled hy2 || feature_enabled camo; then
+    if feature_enabled camo; then
         if [ "$(domain_proxied)" = "true" ]; then
-            log "  节点/伪装域名: 橙云（proxied），zone SSL 将设为 Full (Strict)"
+            log "  伪装域名: 橙云（proxied），zone SSL 将设为 Full (Strict)"
         else
-            warn "节点端口 ${CFG_PORT} 非 443（CF 代理回源端口受限），节点/伪装域名保持灰云。"
+            warn "主端口 ${CFG_PORT} 非 443（CF 代理回源端口受限），伪装域名保持灰云。"
         fi
     fi
     local i
@@ -3719,15 +3795,15 @@ cmd_install() {
             fi
             [ -n "${CF_OPTIONAL_MISSING}" ] \
                 && warn "可选权限缺失（不阻断）: ${CF_OPTIONAL_MISSING}"
-            if separate_camo_cert; then
+            if separate_camo_zone; then
                 CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
                 if ! cf_probe_zone "${CFG_CAMO_ZONE_ID}" 0; then
                     die "伪装主域名 ${CFG_CAMO_ZONE} 权限不足，缺: ${CF_MISSING_PERMISSIONS}。"
                 fi
             fi
-            cf_check_dns_conflicts "${CFG_ZONE_ID}" \
-                "${CFG_NODE_DOMAIN}" "${CFG_CDN_DOMAIN}"
-            if separate_camo_cert; then
+            feature_enabled cdn && cf_check_dns_conflicts "${CFG_ZONE_ID}" \
+                "${CFG_CDN_DOMAIN}"
+            if separate_camo_zone; then
                 cf_check_dns_conflicts "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}"
             elif feature_enabled camo; then
                 cf_check_dns_conflicts "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}"
@@ -3771,14 +3847,11 @@ cmd_install() {
     # Cloudflare 外部副作用（DNS / Origin Rule / SSL 模式）
     if needs_cf_cert; then
         [ -n "${CFG_ZONE_ID}" ] || CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
-        if feature_enabled anytls || feature_enabled hy2; then
-            cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_NODE_DOMAIN}" "$(domain_proxied)"
-        fi
         if feature_enabled cdn; then
             cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}" true
         fi
         if feature_enabled camo; then
-            if separate_camo_cert; then
+            if separate_camo_zone; then
                 [ -n "${CFG_CAMO_ZONE_ID}" ] \
                     || CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
                 cf_upsert_domain_ips "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}" "$(domain_proxied)"
@@ -4088,7 +4161,7 @@ ensure_cf_for_feature() {
     fi
     [ -n "${CF_OPTIONAL_MISSING}" ] \
         && warn "可选权限缺失（不阻断）: ${CF_OPTIONAL_MISSING}"
-    if separate_camo_cert; then
+    if separate_camo_zone; then
         CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
         if ! cf_probe_zone "${CFG_CAMO_ZONE_ID}" 0; then
             die "伪装主域名 ${CFG_CAMO_ZONE} 权限不足，缺: ${CF_MISSING_PERMISSIONS}。"
@@ -4160,14 +4233,10 @@ cmd_enable() {
     fi
     parse_env_file "${SINGBOX_ENV_FILE:-.env}"
     # 新功能输入：环境变量/.env 优先，交互补问前缀
-    [ -n "${CFG_NODE_PREFIX}" ] \
-        || CFG_NODE_PREFIX="$(normalize_domain "$(input_value NODE_PREFIX)")"
     [ -n "${CFG_CAMO_PREFIX}" ] \
         || CFG_CAMO_PREFIX="$(normalize_domain "$(input_value CAMO_PREFIX)")"
     [ -n "${CFG_CDN_PREFIX}" ] \
         || CFG_CDN_PREFIX="$(normalize_domain "$(input_value CDN_PREFIX)")"
-    [ -n "${CFG_NODE_DOMAIN}" ] \
-        || CFG_NODE_DOMAIN="$(normalize_domain "$(input_value NODE_DOMAIN)")"
     [ -n "${CFG_CAMO_DOMAIN}" ] \
         || CFG_CAMO_DOMAIN="$(normalize_domain "$(input_value CAMO_DOMAIN)")"
     [ -n "${CFG_CDN_DOMAIN}" ] \
@@ -4187,10 +4256,6 @@ cmd_enable() {
     if needs_cf_cert; then
         ensure_cf_for_feature "${feature}"
         if [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ]; then
-            if { feature_enabled anytls || feature_enabled hy2; } \
-                && [ -z "${CFG_NODE_DOMAIN}" ] && [ -z "${CFG_NODE_PREFIX}" ]; then
-                CFG_NODE_PREFIX="$(prompt_prefix "节点" "${CFG_ZONE}" "node")"
-            fi
             if feature_enabled cdn && [ -z "${CFG_CDN_DOMAIN}" ] \
                 && [ -z "${CFG_CDN_PREFIX}" ]; then
                 CFG_CDN_PREFIX="$(prompt_prefix "CDN" "${CFG_ZONE}" "cdn")"
@@ -4200,6 +4265,12 @@ cmd_enable() {
                 CFG_CAMO_PREFIX="$(prompt_prefix "伪装站" "${CFG_CAMO_ZONE}" "www")"
             fi
         fi
+    fi
+    if [ "${feature}" = "anytls" ]; then
+        local anytls_spec="${CLI_ANYTLS_PORT:-$(input_value ANYTLS_PORT)}"
+        [ -n "${anytls_spec}" ] && CFG_ANYTLS_PORT="${anytls_spec}"
+        validate_port "${CFG_ANYTLS_PORT}" \
+            || die "AnyTLS 端口不合法: ${CFG_ANYTLS_PORT}"
     fi
     derive_domains
     validate_cfg_domains
@@ -4224,6 +4295,9 @@ cmd_enable() {
     if [ "${feature}" = "hy2" ]; then
         check_port_free "${CFG_PORT}" udp "Hysteria2"
     fi
+    if [ "${feature}" = "anytls" ]; then
+        check_port_free "${CFG_ANYTLS_PORT}" tcp "AnyTLS 入站"
+    fi
     if needs_cf_cert; then
         CFG_PUBLIC_IPV4="$(detect_public_ipv4 || true)"
         CFG_PUBLIC_IPV6="$(detect_public_ipv6 || true)"
@@ -4231,20 +4305,19 @@ cmd_enable() {
             || die "探测不到公网 IP。用 PUBLIC_IPV4/PUBLIC_IPV6 指定后重试。"
         [ -n "${CFG_ZONE_ID}" ] || CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
         case "${feature}" in
-            anytls|hy2)
-                cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_NODE_DOMAIN}" "$(domain_proxied)" ;;
-            cdn)
-                cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}" true
-                cf_set_cdn_rules "${CFG_ZONE_ID}"
-                ;;
-            camo)
-                if separate_camo_cert; then
+            anytls|hy2|camo)
+                # TLS/伪装域名记录（anytls/hy2 自动带 camo）
+                if separate_camo_zone; then
                     [ -n "${CFG_CAMO_ZONE_ID}" ] \
                         || CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
                     cf_upsert_domain_ips "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}" "$(domain_proxied)"
                 else
                     cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}" "$(domain_proxied)"
                 fi
+                ;;
+            cdn)
+                cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}" true
+                cf_set_cdn_rules "${CFG_ZONE_ID}"
                 ;;
         esac
         cf_ensure_ssl_strict_for_proxied
@@ -4267,6 +4340,10 @@ cmd_disable() {
     feature="$(printf '%s' "${feature}" | tr 'A-Z' 'a-z')"
     feature_enabled "${feature}" \
         || die "功能 ${feature} 当前未启用。当前功能: ${CFG_FEATURES}"
+    if [ "${feature}" = "camo" ] \
+        && { feature_enabled anytls || feature_enabled hy2; }; then
+        die "anytls/hy2 的 TLS 用伪装域名，不能单独禁用 camo。先禁用 anytls 与 hy2，或用 uninstall。"
+    fi
     local remaining
     remaining="$(printf '%s' ",${CFG_FEATURES}," \
         | sed "s/,${feature},/,/; s/^,//; s/,$//")"
@@ -4293,22 +4370,52 @@ cmd_set_port() {
     [ -n "${new_port}" ] || die "用法: $0 set-port <端口>（默认 443）"
     validate_port "${new_port}" || die "端口不合法: ${new_port}"
     [ "${new_port}" != "${CFG_PORT}" ] \
-        || { log "当前节点端口已经是 ${new_port}。"; return 0; }
+        || { log "当前主端口已经是 ${new_port}。"; return 0; }
     if needs_nginx && ! { feature_enabled cdn \
         && [ "${new_port}" = "${CFG_CDN_ORIGIN_PORT}" ]; }; then
         check_port_free "${new_port}" tcp "nginx SNI 分流"
     fi
     feature_enabled hy2 && check_port_free "${new_port}" udp "Hysteria2"
-    confirm "确认把节点端口从 ${CFG_PORT} 改为 ${new_port}？（客户端须重新导入）"
+    if feature_enabled anytls && [ "${new_port}" = "${CFG_ANYTLS_PORT}" ]; then
+        die "主端口不能与 AnyTLS 端口 ${CFG_ANYTLS_PORT} 相同。"
+    fi
+    confirm "确认把主端口从 ${CFG_PORT} 改为 ${new_port}？（客户端须重新导入）"
     begin_change
     trap on_exit_trap EXIT INT TERM
     CFG_PORT="${new_port}"
     finish_change
-    # 端口变化影响节点/伪装域名橙云状态（443 橙云、自定义灰云），立即同步 DNS
+    # 端口变化影响伪装域名橙云状态（443 橙云、自定义灰云），立即同步 DNS
     if needs_cf_cert; then
         cmd_ddns || warn "DNS 橙云状态同步失败，下次 DDNS 会自动修正。"
     fi
-    log "节点端口已改为 ${CFG_PORT}。"
+    log "主端口已改为 ${CFG_PORT}。"
+    print_client_info
+    firewall_reminder
+}
+
+cmd_set_anytls_port() {
+    require_installed
+    feature_enabled anytls || die "anytls 功能未启用。先 $0 enable anytls。"
+    local new_port="${1:-}"
+    [ -n "${new_port}" ] || die "用法: $0 set-anytls-port <端口>（默认 ${DEFAULT_ANYTLS_PORT}）"
+    validate_port "${new_port}" || die "端口不合法: ${new_port}"
+    [ "${new_port}" != "${CFG_ANYTLS_PORT}" ] \
+        || { log "当前 AnyTLS 端口已经是 ${new_port}。"; return 0; }
+    [ "${new_port}" != "${CFG_PORT}" ] \
+        || die "AnyTLS 端口不能与主端口 ${CFG_PORT} 相同。"
+    if feature_enabled cdn && [ "${new_port}" = "${CFG_CDN_ORIGIN_PORT}" ]; then
+        die "AnyTLS 端口不能与 CDN 回源端口 ${CFG_CDN_ORIGIN_PORT} 相同。"
+    fi
+    if feature_enabled ss2022 && [ "${new_port}" = "${CFG_SS_PORT}" ]; then
+        die "AnyTLS 端口不能与 SS2022 端口 ${CFG_SS_PORT} 相同。"
+    fi
+    check_port_free "${new_port}" tcp "AnyTLS 入站"
+    confirm "确认把 AnyTLS 端口从 ${CFG_ANYTLS_PORT} 改为 ${new_port}？（客户端须重新导入）"
+    begin_change
+    trap on_exit_trap EXIT INT TERM
+    CFG_ANYTLS_PORT="${new_port}"
+    finish_change
+    log "AnyTLS 端口已改为 ${CFG_ANYTLS_PORT}。"
     print_client_info
     firewall_reminder
 }
@@ -4321,6 +4428,9 @@ cmd_set_cdn_origin_port() {
     new_port="$(resolve_cdn_origin_port "${spec}")"
     [ "${new_port}" != "${CFG_CDN_ORIGIN_PORT}" ] \
         || { log "CDN 回源端口已经是 ${new_port}。"; return 0; }
+    if feature_enabled anytls && [ "${new_port}" = "${CFG_ANYTLS_PORT}" ]; then
+        die "CDN 回源端口不能与 AnyTLS 端口 ${CFG_ANYTLS_PORT} 相同。"
+    fi
     [ "${new_port}" = "${CFG_PORT}" ] \
         || check_port_free "${new_port}" tcp "CDN 回源"
     confirm "确认把 CDN 回源端口从 ${CFG_CDN_ORIGIN_PORT} 改为 ${new_port}？（同步 Origin Rule；客户端地址不变）"
@@ -4465,17 +4575,16 @@ cmd_reset_credentials() {
 }
 
 cmd_set_domain() {
-    # 用法: set-domain <node|camo|cdn> <前缀> [主域名]
+    # 用法: set-domain <camo|cdn> <前缀> [主域名]
     require_installed
     local kind="${1:-}" prefix="${2:-}" zone="${3:-}"
-    case "${kind}" in node|camo|cdn) ;; *) die "用法: $0 set-domain <node|camo|cdn> <前缀> [主域名]" ;; esac
+    case "${kind}" in camo|cdn) ;; *) die "用法: $0 set-domain <camo|cdn> <前缀> [主域名]（v2.3.0 起无节点域名，AnyTLS/Hy2 用伪装域名）" ;; esac
     [ -n "${prefix}" ] || die "缺少新前缀。"
     validate_prefix "$(normalize_domain "${prefix}")" \
         || die "前缀不合法: ${prefix}"
     prefix="$(normalize_domain "${prefix}")"
     local old_domain=""
     case "${kind}" in
-        node) old_domain="${CFG_NODE_DOMAIN}" ;;
         camo) old_domain="${CFG_CAMO_DOMAIN}" ;;
         cdn) old_domain="${CFG_CDN_DOMAIN}" ;;
     esac
@@ -4487,10 +4596,6 @@ cmd_set_domain() {
     begin_change
     trap on_exit_trap EXIT INT TERM
     case "${kind}" in
-        node)
-            CFG_NODE_PREFIX="${prefix}"; CFG_NODE_DOMAIN=""
-            [ -n "${zone}" ] && CFG_ZONE="${zone}"
-            ;;
         cdn)
             CFG_CDN_PREFIX="${prefix}"; CFG_CDN_DOMAIN=""
             [ -n "${zone}" ] && CFG_ZONE="${zone}"
@@ -4511,13 +4616,12 @@ cmd_set_domain() {
     CFG_PUBLIC_IPV6="$(detect_public_ipv6 || true)"
     [ -n "${CFG_ZONE_ID}" ] || CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
     case "${kind}" in
-        node) cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_NODE_DOMAIN}" "$(domain_proxied)" ;;
         cdn)
             cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}" true
             cf_set_cdn_rules "${CFG_ZONE_ID}"
             ;;
         camo)
-            if separate_camo_cert; then
+            if separate_camo_zone; then
                 [ -n "${CFG_CAMO_ZONE_ID}" ] \
                     || CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
                 cf_upsert_domain_ips "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}" "$(domain_proxied)"
@@ -4841,9 +4945,12 @@ cmd_update_singbox() {
 }
 
 migrate_state() {
-    # 状态迁移占位：当前 STATE_VERSION=2，旧字段缺失时 read_env_file 给默认值。
+    # 状态迁移：旧字段缺失时 read_env_file 给默认值；
+    # v2.3.0 取消节点域名，旧 NODE_DOMAIN 在此废弃并提示。
     read_env_file
+    migrate_legacy_node_domain
     write_env_file
+    warn "脚本已更新：如需应用新架构（AnyTLS 独立端口 ${CFG_ANYTLS_PORT}、TLS 改伪装域名），请运行 singbox repair 或在修改菜单做一次变更，之后重新导入 AnyTLS/Hy2 节点。"
 }
 
 cmd_update_script() {
@@ -4927,7 +5034,7 @@ cmd_uninstall() {
         local delete_dns="${DELETE_DNS}" remove_rules=0 restore_ssl=0
         if [ "${ASSUME_YES}" -ne 1 ] && [ -t 0 ]; then
             if [ "${delete_dns}" -ne 1 ] \
-                && ask_yes_no "同时删除 Cloudflare 上节点/伪装/CDN 的 A/AAAA 记录？" n; then
+                && ask_yes_no "同时删除 Cloudflare 上伪装/CDN 的 A/AAAA 记录？" n; then
                 delete_dns=1
             fi
             if feature_enabled cdn \
@@ -4950,18 +5057,18 @@ cmd_uninstall() {
             fi
             if [ "${restore_ssl}" -eq 1 ]; then
                 cf_restore_ssl_mode "${CFG_ZONE_ID}" main
-                if separate_camo_cert && [ "${CFG_CAMO_SSL_CHANGED}" = "1" ]; then
+                if separate_camo_zone && [ "${CFG_CAMO_SSL_CHANGED}" = "1" ]; then
                     CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
                     cf_restore_ssl_mode "${CFG_CAMO_ZONE_ID}" camo
                 fi
             fi
             if [ "${delete_dns}" -eq 1 ]; then
-                [ -n "${CFG_NODE_DOMAIN}" ] \
-                    && cf_delete_domain_records "${CFG_ZONE_ID}" "${CFG_NODE_DOMAIN}"
+                [ -n "${CFG_LEGACY_NODE_DOMAIN}" ] \
+                    && cf_delete_domain_records "${CFG_ZONE_ID}" "${CFG_LEGACY_NODE_DOMAIN}"
                 [ -n "${CFG_CDN_DOMAIN}" ] \
                     && cf_delete_domain_records "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}"
                 if [ -n "${CFG_CAMO_DOMAIN}" ]; then
-                    if separate_camo_cert; then
+                    if separate_camo_zone; then
                         CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
                         cf_delete_domain_records "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}"
                     else
@@ -5022,6 +5129,7 @@ cmd_repair() {
     [ -f "${ENV_PATH}" ] \
         || die "残缺安装且状态文件缺失，无法自动修复。请选择卸载清理后重新安装。"
     read_env_file
+    migrate_legacy_node_domain
     confirm "按保存的状态修复安装（补二进制/配置/服务）？"
     local arch
     arch="$(detect_arch "$(uname -m)")" \
@@ -5086,14 +5194,11 @@ cmd_ddns() {
     fi
     if needs_cf_cert; then
         CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
-        if feature_enabled anytls || feature_enabled hy2; then
-            cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_NODE_DOMAIN}" "$(domain_proxied)"
-        fi
         if feature_enabled cdn; then
             cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}" true
         fi
         if feature_enabled camo; then
-            if separate_camo_cert; then
+            if separate_camo_zone; then
                 CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
                 cf_upsert_domain_ips "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}" "$(domain_proxied)"
             else
@@ -5164,10 +5269,10 @@ menu_modify() {
 修改:
   1) 增删协议
   2) 出站管理（添加多条/编辑/删除/改绑定）
-  3) 改节点端口
+  3) 改主端口 / AnyTLS 端口
   4) 改 CDN 回源端口 / 优选域名
   5) 改 Reality 域名
-  6) 改节点/伪装/CDN 名称或主域名
+  6) 改伪装/CDN 名称或主域名
   7) 更换 Cloudflare API Token
   8) 重置凭据（含 CDN 秘密路径）
   9) 改节点名前缀
@@ -5218,9 +5323,18 @@ EOF
                 esac
                 ;;
             3)
-                printf '新节点端口（当前 %s）: ' "${CFG_PORT}"
+                printf '1) 改主端口（当前 %s）  2) 改 AnyTLS 端口（当前 %s）: ' \
+                    "${CFG_PORT}" "${CFG_ANYTLS_PORT}"
                 read -r answer || true
-                [ -n "${answer}" ] && cmd_set_port "${answer}"
+                if [ "${answer}" = "1" ]; then
+                    printf '新主端口: '
+                    read -r answer || true
+                    [ -n "${answer}" ] && cmd_set_port "${answer}"
+                elif [ "${answer}" = "2" ]; then
+                    printf '新 AnyTLS 端口: '
+                    read -r answer || true
+                    [ -n "${answer}" ] && cmd_set_anytls_port "${answer}"
+                fi
                 ;;
             4)
                 printf '1) 改回源端口  2) 改优选域名: '
@@ -5241,7 +5355,7 @@ EOF
                 [ -n "${answer}" ] && cmd_set_reality_domain "${answer}"
                 ;;
             6)
-                printf '改哪个？node/camo/cdn: '
+                printf '改哪个？camo/cdn: '
                 read -r answer || true
                 local prefix="" zone=""
                 printf '新前缀（只输前缀）: '
@@ -5342,8 +5456,8 @@ singbox-lite ${SCRIPT_VERSION}: 全二进制轻量版（sing-box + nginx），�
 
 用法:
   singbox                               交互菜单（三态判断；已安装第一项查看现有节点）
-  ./install.sh install [--with reality,anytls,hy2,cdn,camo] [--port 端口]
-                       [--cdn-origin-port 端口|random]
+  ./install.sh install [--with reality,anytls,hy2,cdn,camo] [--port 主端口]
+                       [--anytls-port 端口] [--cdn-origin-port 端口|random]
                        [--outbound name=file:reality,anytls] [--yes]
                                         安装（默认协议全不选，至少选一个协议）
   ./install.sh install-relay [端口] [--yes]
@@ -5363,19 +5477,20 @@ singbox-lite ${SCRIPT_VERSION}: 全二进制轻量版（sing-box + nginx），�
   ./install.sh set-binding <name> <reality,anytls|all> [--yes]
   ./install.sh list-outbounds
   ./install.sh remove-outbound <name> [--yes]
-  ./install.sh set-port <端口> [--yes]
+  ./install.sh set-port <主端口> [--yes]
+  ./install.sh set-anytls-port <端口> [--yes]   默认 ${DEFAULT_ANYTLS_PORT}
   ./install.sh set-cdn-origin-port <端口|random> [--yes]
   ./install.sh set-cdn-preferred-domain <域名> [--yes]   默认 ${DEFAULT_CDN_PREFERRED_DOMAIN}
   ./install.sh set-reality-domain <完整域名> [--yes]
-  ./install.sh set-domain <node|camo|cdn> <前缀> [主域名] [--yes]
+  ./install.sh set-domain <camo|cdn> <前缀> [主域名] [--yes]
   ./install.sh set-token [--yes]        更换 CF Token（验证通过才替换）
   ./install.sh reset-credentials [协议|cdn-path|all] [出站名] [--yes]
   ./install.sh set-node-name-prefix <前缀> [--yes]
 
 非交互输入（环境变量优先，其次 .env）:
   CLOUDFLARE_TOKEN / ZONE_NAME / CAMO_ZONE_NAME（伪装分主域名时）
-  NODE_PREFIX / CAMO_PREFIX / CDN_PREFIX（只输前缀；或 NODE_DOMAIN 等完整域名）
-  FEATURES / SINGBOX_PORT / CDN_ORIGIN_PORT / CDN_PREFERRED_DOMAIN
+  CAMO_PREFIX / CDN_PREFIX（只输前缀；或 CAMO_DOMAIN/CDN_DOMAIN 完整域名）
+  FEATURES / SINGBOX_PORT / ANYTLS_PORT / CDN_ORIGIN_PORT / CDN_PREFERRED_DOMAIN
   REALITY_DOMAIN / PUBLIC_IPV4 / PUBLIC_IPV6 / NODE_NAME_PREFIX
   SS_PORT / SS_ALLOW_IP / HY2_OBFS（默认 1）/ ACME_EMAIL / FIREWALL_AUTO
 EOF
@@ -5414,7 +5529,7 @@ main() {
                 fi ;;
             set-domain)
                 cmd="$1"; shift
-                [ $# -ge 2 ] || die "用法: $0 set-domain <node|camo|cdn> <前缀> [主域名]"
+                [ $# -ge 2 ] || die "用法: $0 set-domain <camo|cdn> <前缀> [主域名]"
                 cmd_arg="$1"; cmd_arg2="$2"; shift
                 if [ $# -ge 2 ]; then
                     case "$2" in --*) ;; *) cmd_arg3="$2"; shift ;; esac
@@ -5427,7 +5542,7 @@ main() {
                 if [ $# -ge 2 ]; then
                     case "$2" in --*) ;; *) shift; cmd_arg2="$1" ;; esac
                 fi ;;
-            remove-outbound|enable|disable|set-port|set-cdn-origin-port|\
+            remove-outbound|enable|disable|set-port|set-anytls-port|set-cdn-origin-port|\
             set-cdn-preferred-domain|set-reality-domain|set-node-name-prefix)
                 cmd="$1"; shift
                 [ $# -gt 0 ] || die "用法: $0 ${cmd} <参数>"
@@ -5439,6 +5554,9 @@ main() {
             --port) shift; [ $# -gt 0 ] || die "用法: --port <端口>"
                 CLI_PORT="$1" ;;
             --port=*) CLI_PORT="${1#--port=}" ;;
+            --anytls-port) shift; [ $# -gt 0 ] || die "用法: --anytls-port <端口>"
+                CLI_ANYTLS_PORT="$1" ;;
+            --anytls-port=*) CLI_ANYTLS_PORT="${1#--anytls-port=}" ;;
             --cdn-origin-port) shift
                 [ $# -gt 0 ] || die "用法: --cdn-origin-port <端口|random>"
                 CLI_CDN_ORIGIN_PORT="$1" ;;
@@ -5501,6 +5619,7 @@ main() {
         list-outbounds) cmd_list_outbounds ;;
         remove-outbound) cmd_remove_outbound "${cmd_arg}" ;;
         set-port) cmd_set_port "${cmd_arg}" ;;
+        set-anytls-port) cmd_set_anytls_port "${cmd_arg}" ;;
         set-cdn-origin-port) cmd_set_cdn_origin_port "${cmd_arg}" ;;
         set-cdn-preferred-domain) cmd_set_cdn_preferred_domain "${cmd_arg}" ;;
         set-reality-domain) cmd_set_reality_domain "${cmd_arg}" ;;

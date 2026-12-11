@@ -68,8 +68,10 @@ if (detect_arch riscv64) >/dev/null 2>&1; then bad "detect_arch 拒绝 riscv64";
     && ok "url_encode 特殊字符" || bad "url_encode 特殊字符"
 
 # ---- 功能选择：默认全不选、至少一个协议 ----
-[ "$(normalize_features 'hy2,reality')" = "reality,hy2" ] \
-    && ok "normalize_features 顺序规范化" || bad "normalize_features 顺序规范化"
+[ "$(normalize_features 'hy2,reality')" = "reality,hy2,camo" ] \
+    && ok "normalize_features 顺序规范化+hy2自动带camo" || bad "normalize_features 顺序规范化+hy2自动带camo"
+[ "$(normalize_features 'anytls')" = "anytls,camo" ] \
+    && ok "anytls 自动带 camo" || bad "anytls 自动带 camo"
 if (normalize_features 'reality,bogus') >/dev/null 2>&1; then
     bad "normalize_features 拒绝未知功能"
 else
@@ -86,7 +88,6 @@ check "选协议+camo 通过" validate_feature_selection "anytls,camo"
 cat > "${TMP}/.env" <<'EOF'
 CLOUDFLARE_TOKEN=test-token-dummy
 ZONE_NAME=Example.COM
-NODE_PREFIX=node
 CAMO_PREFIX=www
 CDN_PREFIX=cdn
 FEATURES=reality,anytls,hy2,cdn,camo
@@ -97,8 +98,9 @@ PUBLIC_IPV6=2001:db8::10
 NODE_NAME_PREFIX=hk1
 EOF
 SINGBOX_ENV_FILE="${TMP}/.env" load_input
-[ "${CFG_NODE_DOMAIN}" = "node.example.com" ] \
-    && ok "load_input 前缀拼节点域名" || bad "load_input 前缀拼节点域名"
+[ "${CFG_CAMO_DOMAIN}" = "www.example.com" ] \
+    && [ "${CFG_ANYTLS_PORT}" = "8443" ] \
+    && ok "load_input 伪装域名+AnyTLS默认8443" || bad "load_input 伪装域名+AnyTLS默认8443"
 [ "${CFG_CDN_ORIGIN_PORT}" = "23456" ] \
     && ok "load_input CDN 任意回源端口" || bad "load_input CDN 任意回源端口"
 [ "${CFG_CDN_PREFERRED_DOMAIN}" = "cf.877774.xyz" ] \
@@ -109,7 +111,6 @@ cat > "${TMP}/sep.env" <<'EOF'
 CLOUDFLARE_TOKEN=test-token-dummy
 ZONE_NAME=example.com
 CAMO_ZONE_NAME=example.org
-NODE_PREFIX=node
 CAMO_PREFIX=www
 FEATURES=anytls,camo
 EOF
@@ -146,14 +147,14 @@ printf 'FEATURES=ss2022\n' > "${TMP}/relay.env"
 cat > "${TMP}/clash.env" <<'EOF'
 CLOUDFLARE_TOKEN=test-token-dummy
 ZONE_NAME=example.com
-NODE_PREFIX=node
+CAMO_PREFIX=www
 FEATURES=reality,anytls
-REALITY_DOMAIN=NODE.example.com.
+REALITY_DOMAIN=WWW.example.com.
 EOF
 if (SINGBOX_ENV_FILE="${TMP}/clash.env" load_input) >/dev/null 2>&1; then
-    bad "Reality 与节点域名冲突应拒绝"
+    bad "Reality 与伪装域名冲突应拒绝"
 else
-    ok "Reality 与节点域名冲突拒绝"
+    ok "Reality 与伪装域名冲突拒绝"
 fi
 
 # ---- 状态文件往返 ----
@@ -171,7 +172,8 @@ printf '#!/bin/sh\nexit 0\n' > "${BIN_PATH}"; chmod +x "${BIN_PATH}"
 [ "$(install_state)" = "installed" ] \
     && ok "三态判断 installed" || bad "三态判断 installed"
 read_env_file
-[ "${CFG_NODE_DOMAIN}" = "node.example.com" ] \
+[ "${CFG_CAMO_DOMAIN}" = "www.example.com" ] \
+    && [ "${CFG_ANYTLS_PORT}" = "8443" ] \
     && [ "${CFG_CDN_ORIGIN_PORT}" = "23456" ] \
     && [ "${CFG_PUBLIC_IPV6}" = "2001:db8::10" ] \
     && ok "状态文件往返" || bad "状态文件往返"
@@ -207,6 +209,10 @@ assert [u["name"] for u in inb["anytls-in"]["users"]] == ["direct", "relay-hk"]
 assert [u["name"] for u in inb["hysteria2-in"]["users"]] == ["direct", "relay-hk"]
 assert [u["name"] for u in inb["vless-cdn-in"]["users"]] == ["direct"]
 assert inb["hysteria2-in"]["obfs"]["type"] == "salamander"
+assert inb["anytls-in"]["listen"] == "::" and inb["anytls-in"]["listen_port"] == 8443, inb["anytls-in"]
+assert inb["anytls-in"]["tls"]["server_name"] == "www.example.com"
+assert inb["hysteria2-in"]["tls"]["server_name"] == "www.example.com"
+assert inb["hysteria2-in"]["masquerade"] == "http://127.0.0.1:18080", inb["hysteria2-in"]
 rules = cfg["route"]["rules"]
 assert "10.0.0.0/8" in rules[0]["ip_cidr"] and rules[0]["action"] == "reject"
 assert {"auth_user": ["relay-hk"], "outbound": "relay-hk"} in rules
@@ -232,8 +238,10 @@ CFG_FEATURES="reality,anytls,hy2,cdn,camo"
 INFO="$(print_client_info)"
 printf '%s' "${INFO}" | grep -q '@203.0.113.10:443.*#hk1-Reality-direct-v4' \
     && ok "Reality 节点用 IPv4 地址" || bad "Reality 节点用 IPv4 地址"
-printf '%s' "${INFO}" | grep -q '@\[2001:db8::10\]:443.*#hk1-AnyTLS-direct-v6' \
-    && ok "AnyTLS 节点用 IPv6 地址" || bad "AnyTLS 节点用 IPv6 地址"
+printf '%s' "${INFO}" | grep -q '@\[2001:db8::10\]:8443/?sni=www.example.com.*#hk1-AnyTLS-direct-v6' \
+    && ok "AnyTLS 节点 IPv6+8443+伪装SNI" || bad "AnyTLS 节点 IPv6+8443+伪装SNI"
+printf '%s' "${INFO}" | grep -q 'hysteria2://.*@203.0.113.10:443/?sni=www.example.com' \
+    && ok "Hy2 节点伪装SNI" || bad "Hy2 节点伪装SNI"
 printf '%s' "${INFO}" | grep -q '#hk1-AnyTLS-relay-hk-v4' \
     && ok "绑定组合节点存在" || bad "绑定组合节点存在"
 if printf '%s' "${INFO}" | grep -q 'Reality-relay-hk'; then
@@ -287,8 +295,14 @@ CFG_CDN_PATH="/test-secret-path"
 write_nginx_config "${TMP}/nginx.conf"
 grep -q 'www.debian.org.*127.0.0.1:10444' "${TMP}/nginx.conf" \
     && ok "nginx map Reality 路由" || bad "nginx map Reality 路由"
-grep -q 'node.example.com.*127.0.0.1:10443' "${TMP}/nginx.conf" \
-    && ok "nginx map AnyTLS 路由" || bad "nginx map AnyTLS 路由"
+if grep -q '10443' "${TMP}/nginx.conf"; then
+    bad "nginx 不应再分流 AnyTLS（独立端口）"
+else
+    ok "nginx 不分流 AnyTLS（独立端口）"
+fi
+grep -q 'www.example.com.*127.0.0.1:11443' "${TMP}/nginx.conf" \
+    && grep -q 'listen 127.0.0.1:18080' "${TMP}/nginx.conf" \
+    && ok "nginx 伪装路由+masquerade内部HTTP" || bad "nginx 伪装路由+masquerade内部HTTP"
 grep -q 'listen 23456;' "${TMP}/nginx.conf" \
     && ok "nginx CDN 回源端口监听" || bad "nginx CDN 回源端口监听"
 grep -q 'ssl_preread on' "${TMP}/nginx.conf" \
@@ -495,13 +509,13 @@ recs = [r for r in json.load(open(sys.argv[1]))["records"]
 assert {r["type"] for r in recs} == {"A", "AAAA"}, recs
 assert all(r["proxied"] is False for r in recs)
 PY
-# 节点/伪装域名橙云：443 开、自定义端口关（CF 回源端口受限）
+# 伪装域名橙云：主端口 443 开、自定义端口关（CF 回源端口受限）
 CFG_PORT=443
 [ "$(domain_proxied)" = "true" ] \
     && ok "domain_proxied 443 为 true" || bad "domain_proxied 443 为 true"
 cf_upsert_domain_ips zone123 node443.example.com "$(domain_proxied)" >/dev/null
 cf_upsert_domain_ips zone123 www443.example.com "$(domain_proxied)" >/dev/null
-python3 - "${TMP}/cf-state.json" <<'PYEOF' && ok "443 时 node/camo 橙云" || bad "443 时 node/camo 橙云"
+python3 - "${TMP}/cf-state.json" <<'PYEOF' && ok "443 时伪装域名橙云" || bad "443 时伪装域名橙云"
 import json, sys
 recs = [r for r in json.load(open(sys.argv[1]))["records"]
         if r["name"] in ("node443.example.com", "www443.example.com")]
@@ -513,7 +527,7 @@ CFG_PORT=8443
     && ok "domain_proxied 自定义端口为 false" || bad "domain_proxied 自定义端口为 false"
 cf_upsert_domain_ips zone123 node8443.example.com "$(domain_proxied)" >/dev/null
 cf_upsert_domain_ips zone123 www8443.example.com "$(domain_proxied)" >/dev/null
-python3 - "${TMP}/cf-state.json" <<'PYEOF' && ok "自定义端口 node/camo 灰云" || bad "自定义端口 node/camo 灰云"
+python3 - "${TMP}/cf-state.json" <<'PYEOF' && ok "自定义主端口伪装域名灰云" || bad "自定义主端口伪装域名灰云"
 import json, sys
 recs = [r for r in json.load(open(sys.argv[1]))["records"]
         if r["name"] in ("node8443.example.com", "www8443.example.com")]
@@ -967,6 +981,72 @@ APTFAIL_RC=$?
 [ "${APTFAIL_RC}" -ne 0 ] \
     && printf '%s' "${APTFAIL_OUT}" | grep -q 'apt 锁被占用' \
     && ok "apt 失败友好报错" || bad "apt 失败报错: rc=${APTFAIL_RC} ${APTFAIL_OUT}"
+
+# ---- v2.3.0 独立端口架构 ----
+CFG_FEATURES="anytls,hy2,camo"; CFG_PORT=443; CFG_ANYTLS_PORT=443
+if (validate_port_conflicts) >/dev/null 2>&1; then
+    bad "AnyTLS 端口与主端口冲突应拒绝"
+else
+    ok "AnyTLS 端口与主端口冲突拒绝"
+fi
+CFG_ANYTLS_PORT=8443; CFG_FEATURES="anytls,cdn,camo"; CFG_CDN_ORIGIN_PORT=8443
+if (validate_port_conflicts) >/dev/null 2>&1; then
+    bad "AnyTLS 端口与 CDN 回源冲突应拒绝"
+else
+    ok "AnyTLS 端口与 CDN 回源冲突拒绝"
+fi
+CFG_CDN_ORIGIN_PORT=443
+check "CDN 回源与主端口相同允许" validate_port_conflicts
+# 旧状态迁移：NODE_DOMAIN 废弃提示且不写回
+cat > "${ENV_PATH}" <<'EOF'
+ZONE_NAME=example.com
+CAMO_ZONE_NAME=example.org
+NODE_PREFIX=node
+NODE_DOMAIN=node.example.com
+CAMO_PREFIX=www
+CAMO_DOMAIN=www.example.org
+FEATURES=anytls,hy2,camo
+SINGBOX_PORT=443
+EOF
+read_env_file
+[ "${CFG_LEGACY_NODE_DOMAIN}" = "node.example.com" ] \
+    && [ "${CFG_ANYTLS_PORT}" = "8443" ] \
+    && ok "旧状态兼容读取 NODE_DOMAIN+AnyTLS默认端口" \
+    || bad "旧状态兼容读取 NODE_DOMAIN+AnyTLS默认端口"
+migrate_legacy_node_domain >"${TMP}/migrate.log" 2>&1
+grep -q '旧节点域名 node.example.com 已废弃' "${TMP}/migrate.log" \
+    && grep -q '须重新导入' "${TMP}/migrate.log" \
+    && [ -z "${CFG_LEGACY_NODE_DOMAIN}" ] \
+    && ok "迁移提示旧节点域名废弃" || bad "迁移提示旧节点域名废弃"
+write_env_file
+if grep -qE '^NODE_(PREFIX|DOMAIN)=' "${ENV_PATH}"; then
+    bad "新状态不应写回 NODE_ 字段"
+else
+    ok "新状态不写回 NODE_ 字段"
+fi
+grep -q '^ANYTLS_PORT=8443' "${ENV_PATH}" \
+    && ok "新状态写 ANYTLS_PORT" || bad "新状态写 ANYTLS_PORT"
+# anytls 在时不能单独禁用 camo
+CFG_FEATURES="anytls,camo"
+if (ASSUME_YES=1 cmd_disable camo) >/dev/null 2>&1; then
+    bad "anytls 在时禁用 camo 应拒绝"
+else
+    ok "anytls 在时禁用 camo 拒绝"
+fi
+# 无 CDN 时分主域名也只有伪装一张证书；有 CDN 分开两张
+CFG_FEATURES="anytls,camo"; CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.org"
+CFG_CAMO_DOMAIN="www.example.org"
+[ "$(cert_groups | wc -l)" = "1" ] \
+    && cert_groups | grep -q 'www.example.org' \
+    && ok "无CDN时伪装证书一张" || bad "无CDN时伪装证书一张"
+CFG_FEATURES="anytls,cdn,camo"; CFG_CDN_DOMAIN="cdn.example.com"
+[ "$(cert_groups | wc -l)" = "2" ] \
+    && ok "分主域名伪装/CDN两张证书" || bad "分主域名伪装/CDN两张证书"
+# 防火墙规则含 AnyTLS 端口
+CFG_FEATURES="anytls,hy2,camo"; CFG_PORT=443; CFG_ANYTLS_PORT=8443
+needed_firewall_rules | grep -qx '8443/tcp' \
+    && needed_firewall_rules | grep -qx '443/udp' \
+    && ok "防火墙规则含 AnyTLS/Hy2 端口" || bad "防火墙规则含 AnyTLS/Hy2 端口"
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]

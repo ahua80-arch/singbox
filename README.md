@@ -4,7 +4,7 @@
 Origin Rule 与 ACME DNS-01 证书签发。一台入口机可同时跑多个协议，
 节点按「协议 × 出站」组合生成，用哪个节点就是哪个出站（直连或经中转 VPS）。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.2.1
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.3.0
 - 支持系统：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
 - 不使用 Docker，不带面板；装好后用快捷命令 `singbox` 管理
 - 模型是要么安装、要么卸载：没有备份/恢复、订阅链接、流量统计、
@@ -24,11 +24,13 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
    直接装，拒绝则退出不留文件），其余依赖（nginx 等）确认安装后再装。
 2. 先输入 Cloudflare API Token（隐藏输入），验证后列出可用域名供选择。
    只装 Reality 或只装 SS2022 时可回车跳过 Token。
-3. 询问伪装站与节点是否用同一主域名（默认同一；分开则各自选域名、
-   分开签证书，互不出现在对方证书 SAN 里）。
+3. 询问伪装站与 CDN 是否用同一主域名（默认同一；分开则各自选域名、
+   分开签证书，互不出现在对方证书 SAN 里）。v2.3.0 起没有节点域名，
+   只剩伪装域名 + CDN 域名（不装 CDN 就一个）。
 4. 多选要装的协议：**默认全不选**，至少选一个协议（只选伪装站不算）。
-5. 节点 / 伪装 / CDN 名称只输前缀（如 `node`），脚本自动拼接所选域名；
-   Reality 域名由用户完整输入。
+   选 AnyTLS / Hy2 会自动带上伪装站（其 TLS 用伪装域名，网页常开）。
+5. 伪装 / CDN 名称只输前缀（如 `www`），脚本自动拼接所选域名；
+   Reality 域名由用户完整输入；AnyTLS 独立端口默认 8443。
 6. 可选添加多个中转出站，每建一条立即询问绑定哪些已建节点（多选），
    只生成绑定的组合，不做全展开。
 7. 权限与 DNS 冲突复查 → 确认汇总 → 确认后才下载二进制执行安装，
@@ -54,7 +56,7 @@ export CF_TOKEN='你的 Cloudflare API Token'
 bash install.sh install --yes \
   --with reality,anytls,hy2,cdn,camo \
   --zone example.com \
-  --node-prefix node --camo-prefix www --cdn-prefix cdn \
+  --camo-prefix www --cdn-prefix cdn \
   --reality-domain www.microsoft.com \
   --port 443 \
   --outbound 'relay-hk=/root/relay-hk.json:anytls,hy2'
@@ -62,7 +64,8 @@ bash install.sh install --yes \
 
 `--outbound` 可重复，格式 `名称=outbound JSON 文件:绑定协议列表`
 （绑定也可写 `all`）。其它常用参数：`--camo-zone`（伪装分主域名）、
-`--cdn-origin-port`、`--cdn-preferred-domain`、`--node-name-prefix`、
+`--anytls-port`（默认 8443）、`--cdn-origin-port`、
+`--cdn-preferred-domain`、`--node-name-prefix`、
 `--public-ipv4/--public-ipv6`、`--firewall-auto`、`--ss-port`、
 `--ss-allow-ip`。完整列表见 `bash install.sh --help`。
 
@@ -70,30 +73,37 @@ bash install.sh install --yes \
 
 | 协议 | 说明 | 对外端口 |
 |---|---|---|
-| Reality | VLESS + Reality，域名用户自备，脚本不做扫描 | 节点端口 TCP（默认 443） |
-| AnyTLS | 节点域名 + 正规证书 | 节点端口 TCP（默认 443） |
-| Hysteria2 | UDP，Salamander 混淆默认开，与 AnyTLS 共用节点域名和证书 | 节点端口 UDP（默认 443） |
+| Reality | VLESS + Reality，域名用户自备，脚本不做扫描 | 主端口 TCP（默认 443） |
+| AnyTLS | 伪装域名 + 正规证书，独立端口 sing-box 直连 | AnyTLS 端口 TCP（默认 8443） |
+| Hysteria2 | UDP，Salamander 混淆默认开，TLS 用伪装域名，带 masquerade | 主端口同号 UDP（默认 443） |
 | CDN | VLESS + WebSocket + TLS，经 Cloudflare 橙云回源 | 客户端 443，回源端口任意 |
 | SS2022 | 只用在中转站上，入口机以出站方式连接 | 随机 20000–59999，可自定义 |
-| 伪装站 | 公司内部门户多页网站 | 节点端口 TCP（SNI 分流） |
+| 伪装站 | 公司内部门户多页网站 | 主端口 TCP（SNI 分流） |
 
-节点端口默认 443、可自定义；无论默认还是自定义都会查占用，
-被占用时显示占用进程并拒绝，不强占。已有的系统 nginx 若占用所需端口
-同样拒绝；不占端口则不碰它的配置。脚本自装 nginx 时会停用系统
-`nginx.service`，卸载不删 apt 包。
+主端口默认 443、可自定义；AnyTLS 独立端口默认 8443、可自定义，
+不能与主端口 / CDN 回源 / SS2022 冲突。无论默认还是自定义都会查
+占用，被占用时显示占用进程并拒绝，不强占。已有的系统 nginx 若占用
+所需端口同样拒绝；不占端口则不碰它的配置。脚本自装 nginx 时会
+停用系统 `nginx.service`，卸载不删 apt 包。
 
-TCP 节点端口由 nginx 做 SNI 分流（`ssl_preread`，不终结
-Reality/AnyTLS 的 TLS），内部后端只绑 `127.0.0.1`：
+TCP 主端口由 nginx 做 SNI 分流（`ssl_preread`，不终结 Reality 的
+TLS），内部后端只绑 `127.0.0.1`：
 
 | SNI | 去向 |
 |---|---|
 | Reality 域名 | sing-box VLESS + Reality |
-| 节点域名 | sing-box AnyTLS |
 | CDN 域名 | nginx HTTPS，秘密 WS 路径反代 sing-box，其余路径伪装站 |
 | 伪装域名 / 未知 SNI / 无 SNI | 伪装站；未启用伪装时普通 404 |
 
+AnyTLS 不经 nginx 分流：sing-box 直接在独立端口监听，SNI 与证书
+都是伪装域名——探测该端口拿到的是伪装站正规证书（官方 sing-box
+AnyTLS 无 fallback，浏览器直访该端口为空响应，伪装站本体在主端口
+正常打开）。Hy2 未认证 QUIC 探测经 masquerade 拿到伪装网页。
+选 AnyTLS / Hy2 自动启用伪装站且不可单独关闭（TLS 依赖伪装域名）；
+只装 Reality / CDN / SS2022 时伪装站可选。
+
 Reality 域名扫描不是本脚本功能：域名全部由用户输入，能不能用由用户
-自己导入节点实测。脚本只做内部一致性校验（不能与节点 / 伪装 / CDN
+自己导入节点实测。脚本只做内部一致性校验（不能与伪装 / CDN
 域名重复，不能解析到本机 IP）。
 
 CDN 回源端口可以任意（只要未被占用，默认随机高位端口），脚本通过
@@ -101,21 +111,21 @@ Cloudflare Origin Rule 把回源端口改写到该端口，并尝试加 Cache By
 规则；只增删自己的规则，不动 Zone 里已有的其它规则。客户端看到的
 CDN 节点统一为优选域名 `cf.877774.xyz:443`，SNI / Host 仍是用户
 输入的 CDN 域名；优选域名失效时可在修改菜单里换，优选域名能不能用
-由用户导入节点自测。CDN 域名不能与节点域名合并：AnyTLS 直连与 CDN
-回源的 SNI 会相同，nginx 无法靠 SNI 分流，所以保持伪装 / 节点 / CDN
-三个子域名（可分两个主域名）。
+由用户导入节点自测。CDN 域名不能与伪装域名合并：两者同在主端口
+靠 SNI 分流，SNI 相同 nginx 无法区分，所以保持伪装 / CDN 两个
+子域名（可分两个主域名；不装 CDN 时只有一个伪装域名）。
 
-## 三域名黄云（橙云）
+## 域名黄云（橙云）
 
-节点端口为 443 时，节点、伪装、CDN 三个域名全部建橙云记录：节点
-域名只做 SNI / 证书名、客户端直连 IP 并不解析它，橙云可藏起源站 IP；
-伪装站经 Cloudflare 回源正常打开。改成自定义端口时节点 / 伪装域名
+主端口为 443 时，伪装、CDN 域名建橙云记录：伪装域名只做 SNI /
+证书名（AnyTLS / Hy2 客户端直连 IP 并不解析它），橙云可藏起源站
+IP，伪装站经 Cloudflare 回源正常打开。改成自定义主端口时伪装域名
 自动翻回灰云（橙云回源到自定义端口会断），改端口时立即同步 DNS，
 存量安装下次 DDNS 也会自动翻。橙云要求对应 Zone 的 SSL 模式为
 Full (Strict)，脚本会自动设置并记录原值（伪装分主域名时两个 Zone
 分别记录、卸载分别恢复）；注意这是 Zone 级设置，会影响该域名下其它
 子域名的回源方式。证书走 DNS-01，与橙云 / 灰云无关。Hy2 是 UDP，
-不经 Cloudflare 代理，只借节点域名做 SNI / 证书，不受橙云影响。
+不经 Cloudflare 代理，只借伪装域名做 SNI / 证书，不受橙云影响。
 
 ## 出站与节点池
 
@@ -163,7 +173,7 @@ singbox add-outbound relay-hk /root/relay-hk.json anytls,hy2
 在 Cloudflare 控制台创建 API Token，至少需要：
 
 - Zone / Zone / Read（列域名）
-- Zone / DNS / Edit（节点、伪装、CDN 记录与 DDNS、证书 DNS-01）
+- Zone / DNS / Edit（伪装、CDN 记录与 DDNS、证书 DNS-01）
 
 装 CDN 时还需要 Zone / Origin Rules / Edit；Zone Settings / Edit
 （设置 Full (Strict)）与 Cache Rules / Edit 为可选，缺了不阻断安装，
@@ -179,9 +189,9 @@ A/AAAA 会被更新。
 
 ## 修改、更新与卸载
 
-修改菜单（也可命令行）：增删协议、增删改出站与绑定、改节点端口、
-改 CDN 回源端口 / 优选域名、改 Reality 域名、改节点 / 伪装 / CDN
-前缀或主域名、换 Cloudflare Token（验证通过才替换）、重置凭据
+修改菜单（也可命令行）：增删协议、增删改出站与绑定、改主端口 /
+AnyTLS 端口、改 CDN 回源端口 / 优选域名、改 Reality 域名、改伪装 /
+CDN 前缀或主域名、换 Cloudflare Token（验证通过才替换）、重置凭据
 （含 CDN 秘密路径）、改节点名前缀。规则：
 
 - 删除协议保留凭据 / 绑定 / DNS / 证书，重新添加恢复原节点信息；
@@ -227,8 +237,9 @@ nginx 版本。各单项行为：
 
 - 检测到 ufw / firewalld 运行时会询问是否自动放行所需端口
   （TCP 与 UDP 分开列），脚本加的规则会被记录，卸载时可删。
-  云厂商安全组仍需手动放行：节点端口 TCP（Reality/AnyTLS/伪装）、
-  同号 UDP（Hy2）、CDN 回源端口 TCP、SS2022 端口 TCP+UDP。
+  云厂商安全组仍需手动放行：主端口 TCP（Reality/伪装/CDN 回源）、
+  AnyTLS 端口 TCP（默认 8443）、主端口同号 UDP（Hy2）、
+  CDN 回源端口 TCP、SS2022 端口 TCP+UDP。
 - Token 与凭据只存本机 0600 文件，不回显到菜单与日志；
   节点链接本身含客户端凭据，注意保管。acme.sh 的账号配置里也会
   保存 Cloudflare Token（DNS-01 需要），同样按 0600 处理。
@@ -236,8 +247,8 @@ nginx 版本。各单项行为：
   （logrotate 与 journald 上限）。nginx stream 不向 sing-box 发
   PROXY protocol（sing-box 不支持接收），服务端日志里来源 IP
   可能显示为 127.0.0.1。
-- 443 时三域名橙云，DNS 查不到源站 IP；自定义端口时节点 / 伪装
-  灰云会暴露源站 IP。伪装站与节点分主域名做到域名 / 证书层面不关联，
+- 443 时伪装 / CDN 橙云，DNS 查不到源站 IP；自定义主端口时伪装
+  灰云会暴露源站 IP。伪装站与 CDN 分主域名做到域名 / 证书层面不关联，
   但节点链接里写着 IP 本身，直接探测 IP 仍能探到各后端。
 - 伪装站是英文公司内部门户页（登录框、公告、常用系统、帮助、404
   多页，内联 SVG 图标插画无外部资源）。每台机器新安装时随机抽
@@ -261,9 +272,20 @@ bash test/integration-local.sh  # 本地 nginx + sing-box 集成（需 sing-box 
 `SING_BOX_BIN` 指定；找不到二进制时明确跳过。测试凭据只放 /tmp，
 不调用真实 Cloudflare 账号。
 
-已在测试机实测（v2.1.6；v2.2.0 合并更新待测试机验证）：入口机五协议 + 伪装站全功能、SNI 四路
-分流、Reality / AnyTLS / Hy2（含 UDP 与混淆）/ CDN 经优选域名实连、
-三域名黄云、伪装与节点分主域名双证书、证书复用、中转形态安装与
-卸载清理、自环 SS2022 出站绑定。仍需验证：真双机中转（出口变中转
-IP）、四客户端逐协议真机导入、IPv6 实机、已有系统 nginx 共存、
-生产部署。
+已在测试机实测（v2.1.6 旧架构；v2.2.0 合并更新与 v2.3.0 独立端口
+待测试机验证）：入口机五协议 + 伪装站全功能、SNI 分流、Reality /
+AnyTLS / Hy2（含 UDP 与混淆）/ CDN 经优选域名实连、域名黄云、
+伪装分主域名双证书、证书复用、中转形态安装与卸载清理、自环
+SS2022 出站绑定。仍需验证：v2.3.0 迁移与 AnyTLS 独立端口 /
+Hy2 masquerade 实机、真双机中转（出口变中转 IP）、四客户端逐协议
+真机导入、IPv6 实机、已有系统 nginx 共存、生产部署。
+
+## v2.3.0 迁移说明
+
+旧版（≤v2.2.1）有独立节点域名，AnyTLS / Hy2 的 TLS 用节点域名、
+AnyTLS 经主端口 SNI 分流。升级脚本后运行 `singbox repair`（或在
+修改菜单做一次变更）即应用新架构：节点域名废弃（旧 DNS 记录不自动
+删除，如不需要请到 Cloudflare 手动删），AnyTLS 改独立端口
+（默认 8443）、AnyTLS / Hy2 的 SNI 改伪装域名，**须重新导入
+AnyTLS / Hy2 节点**；Reality / CDN 节点不受影响。防火墙 / 安全组
+记得放行 AnyTLS 端口 TCP。

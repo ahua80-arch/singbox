@@ -44,9 +44,9 @@ set +e
 
 # 高位端口，避免特权与冲突
 CFG_PORT=18443 HTTP_PORT=18080 CFG_CDN_ORIGIN_PORT=18448  # CDN 独立回源端口监听
-INTERNAL_ANYTLS_PORT=18444 INTERNAL_REALITY_PORT=18445 INTERNAL_HTTPS_PORT=18446
+CFG_ANYTLS_PORT=18449 INTERNAL_REALITY_PORT=18445 INTERNAL_HTTPS_PORT=18446 INTERNAL_HTTP_PORT=18089
 CFG_FEATURES="reality,anytls,hy2,cdn,camo"
-CFG_NODE_DOMAIN="node.example.com" CFG_CAMO_DOMAIN="www.example.com"
+CFG_CAMO_DOMAIN="www.example.com"
 CFG_CDN_DOMAIN="cdn.example.com" CFG_CDN_PATH="/integ-secret-path" CFG_CDN_PREFERRED_DOMAIN="cf.877774.xyz"
 CFG_REALITY_TARGET="target.test"
 CFG_HY2_OBFS_PASSWORD="integ-obfs-password"
@@ -55,7 +55,7 @@ CFG_HY2_OBFS_PASSWORD="integ-obfs-password"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
     -keyout "${KEY_PATH}" -out "${CERT_PATH}" -days 1 \
     -subj "/CN=${CFG_CAMO_DOMAIN}" \
-    -addext "subjectAltName=DNS:${CFG_CAMO_DOMAIN},DNS:${CFG_NODE_DOMAIN},DNS:${CFG_CDN_DOMAIN}" \
+    -addext "subjectAltName=DNS:${CFG_CAMO_DOMAIN},DNS:${CFG_CDN_DOMAIN}" \
     >/dev/null 2>&1
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
     -keyout "${TMP}/target-key.pem" -out "${TMP}/target-cert.pem" -days 1 \
@@ -155,13 +155,17 @@ CODE="$(curl_noproxy -o /dev/null -w '%{http_code} %{redirect_url}' \
     "http://127.0.0.1:${HTTP_PORT}/abc" || true)"
 [ "${CODE}" = "301 https://${CFG_CAMO_DOMAIN}/abc" ] \
     && ok "80 跳转伪装站" || bad "80 跳转伪装站: ${CODE}"
-# 浏览器直访节点域名: AnyTLS 无 fallback，空响应（已知限制）
-if curl_noproxy -k --resolve "${CFG_NODE_DOMAIN}:${CFG_PORT}:127.0.0.1" \
-    "https://${CFG_NODE_DOMAIN}:${CFG_PORT}/" >/dev/null 2>&1; then
-    bad "节点域名浏览器访问应为空响应（AnyTLS 无 fallback）"
+# 浏览器直访 AnyTLS 独立端口: 无 fallback，空响应；伪装站本体在主端口
+if curl_noproxy -k --resolve "${CFG_CAMO_DOMAIN}:${CFG_ANYTLS_PORT}:127.0.0.1" \
+    "https://${CFG_CAMO_DOMAIN}:${CFG_ANYTLS_PORT}/" >/dev/null 2>&1; then
+    bad "AnyTLS 端口浏览器访问应为空响应（无 fallback）"
 else
-    ok "节点域名浏览器访问为空响应（AnyTLS 无 fallback，已知限制）"
+    ok "AnyTLS 独立端口浏览器访问为空响应（无 fallback，已知限制）"
 fi
+# masquerade 内部 HTTP 服务应返回伪装网页
+BODY="$(curl_noproxy "http://127.0.0.1:${INTERNAL_HTTP_PORT}/" || true)"
+printf '%s' "${BODY}" | grep -q 'Employee Sign In' \
+    && ok "Hy2 masquerade 内部 HTTP 返回伪装网页" || bad "Hy2 masquerade 内部 HTTP"
 # Reality SNI 未认证探针: 应拿到目标站证书（fallback 转发）
 SUBJECT="$(echo | timeout 5 openssl s_client -connect "127.0.0.1:${CFG_PORT}" \
     -servername "${CFG_REALITY_TARGET}" 2>/dev/null | grep -m1 '^subject=' || true)"
@@ -178,9 +182,9 @@ make_client() { # $1 文件 $2 socks端口 $3 outbound JSON
 EOF
 }
 make_client "${TMP}/c-reality.json" 11080 "{\"type\":\"vless\",\"tag\":\"proxy\",\"server\":\"127.0.0.1\",\"server_port\":${CFG_PORT},\"uuid\":\"${DIRECT_UUID}\",\"flow\":\"xtls-rprx-vision\",\"tls\":{\"enabled\":true,\"server_name\":\"${CFG_REALITY_TARGET}\",\"utls\":{\"enabled\":true,\"fingerprint\":\"chrome\"},\"reality\":{\"enabled\":true,\"public_key\":\"${CFG_REALITY_PUBLIC_KEY}\",\"short_id\":\"${CFG_REALITY_SHORT_ID}\" }}}"
-make_client "${TMP}/c-anytls.json" 11081 "{\"type\":\"anytls\",\"tag\":\"proxy\",\"server\":\"127.0.0.1\",\"server_port\":${CFG_PORT},\"password\":\"integ-anytls-relay\",\"tls\":{\"enabled\":true,\"server_name\":\"${CFG_NODE_DOMAIN}\",\"insecure\":true,\"utls\":{\"enabled\":true,\"fingerprint\":\"chrome\"}}}"
-make_client "${TMP}/c-hy2.json" 11082 "{\"type\":\"hysteria2\",\"tag\":\"proxy\",\"server\":\"127.0.0.1\",\"server_port\":${CFG_PORT},\"password\":\"integ-hy2-direct\",\"obfs\":{\"type\":\"salamander\",\"password\":\"${CFG_HY2_OBFS_PASSWORD}\"},\"tls\":{\"enabled\":true,\"server_name\":\"${CFG_NODE_DOMAIN}\",\"insecure\":true}}"
-make_client "${TMP}/c-hy2-relay.json" 11083 "{\"type\":\"hysteria2\",\"tag\":\"proxy\",\"server\":\"127.0.0.1\",\"server_port\":${CFG_PORT},\"password\":\"integ-hy2-relay\",\"obfs\":{\"type\":\"salamander\",\"password\":\"${CFG_HY2_OBFS_PASSWORD}\"},\"tls\":{\"enabled\":true,\"server_name\":\"${CFG_NODE_DOMAIN}\",\"insecure\":true}}"
+make_client "${TMP}/c-anytls.json" 11081 "{\"type\":\"anytls\",\"tag\":\"proxy\",\"server\":\"127.0.0.1\",\"server_port\":${CFG_ANYTLS_PORT},\"password\":\"integ-anytls-relay\",\"tls\":{\"enabled\":true,\"server_name\":\"${CFG_CAMO_DOMAIN}\",\"insecure\":true,\"utls\":{\"enabled\":true,\"fingerprint\":\"chrome\"}}}"
+make_client "${TMP}/c-hy2.json" 11082 "{\"type\":\"hysteria2\",\"tag\":\"proxy\",\"server\":\"127.0.0.1\",\"server_port\":${CFG_PORT},\"password\":\"integ-hy2-direct\",\"obfs\":{\"type\":\"salamander\",\"password\":\"${CFG_HY2_OBFS_PASSWORD}\"},\"tls\":{\"enabled\":true,\"server_name\":\"${CFG_CAMO_DOMAIN}\",\"insecure\":true}}"
+make_client "${TMP}/c-hy2-relay.json" 11083 "{\"type\":\"hysteria2\",\"tag\":\"proxy\",\"server\":\"127.0.0.1\",\"server_port\":${CFG_PORT},\"password\":\"integ-hy2-relay\",\"obfs\":{\"type\":\"salamander\",\"password\":\"${CFG_HY2_OBFS_PASSWORD}\"},\"tls\":{\"enabled\":true,\"server_name\":\"${CFG_CAMO_DOMAIN}\",\"insecure\":true}}"
 CDN_UUID="$(cred_field direct cdn_uuid)"
 make_client "${TMP}/c-cdn.json" 11084 "{\"type\":\"vless\",\"tag\":\"proxy\",\"server\":\"127.0.0.1\",\"server_port\":${CFG_CDN_ORIGIN_PORT},\"uuid\":\"${CDN_UUID}\",\"tls\":{\"enabled\":true,\"server_name\":\"${CFG_CDN_DOMAIN}\",\"insecure\":true,\"utls\":{\"enabled\":true,\"fingerprint\":\"chrome\"}},\"transport\":{\"type\":\"ws\",\"path\":\"${CFG_CDN_PATH}\",\"headers\":{\"Host\":\"${CFG_CDN_DOMAIN}\"}}}"
 for c in reality anytls hy2 hy2-relay cdn; do
@@ -191,7 +195,7 @@ via_socks() { curl_noproxy --socks5-hostname "127.0.0.1:$1" "http://${DEST_IP}:1
 [ "$(via_socks 11080)" = "dest-ok" ] \
     && ok "Reality-direct 经 stream 透传连通" || bad "Reality-direct 连通"
 [ "$(via_socks 11081)" = "dest-ok" ] \
-    && ok "AnyTLS-relay-hk 经 SS2022 中转连通" || bad "AnyTLS-relay-hk 连通"
+    && ok "AnyTLS 独立端口 relay-hk 经 SS2022 中转连通" || bad "AnyTLS-relay-hk 连通"
 # 沙箱可能禁止 UDP socket（EPERM），此时 Hy2 无法本地实测，跳过并标注
 if python3 -c 'import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(("127.0.0.1",0)); s.sendto(b"x",s.getsockname())' 2>/dev/null; then
     [ "$(via_socks 11082)" = "dest-ok" ] \
