@@ -21,7 +21,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="2.0.9"
+SCRIPT_VERSION="2.1.0"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -104,6 +104,7 @@ reset_cfg() {
     CFG_PUBLIC_IPV4="" CFG_PUBLIC_IPV6="" CFG_NODE_NAME_PREFIX=""
     CFG_ACME_EMAIL="" CFG_VERSION="" CFG_USER_CREATED=0 CFG_NGINX_BY_US=0
     CFG_SSL_ORIGINAL="" CFG_SSL_CHANGED=0 CFG_FIREWALL_RULES=""
+    CFG_CAMO_SSL_ORIGINAL="" CFG_CAMO_SSL_CHANGED=0
     CFG_SEPARATE_CAMO_ZONE=0
 }
 reset_cfg
@@ -896,6 +897,8 @@ USER_CREATED=${CFG_USER_CREATED}
 NGINX_INSTALLED_BY_US=${CFG_NGINX_BY_US}
 SSL_ORIGINAL=${CFG_SSL_ORIGINAL}
 SSL_CHANGED=${CFG_SSL_CHANGED}
+CAMO_SSL_ORIGINAL=${CFG_CAMO_SSL_ORIGINAL}
+CAMO_SSL_CHANGED=${CFG_CAMO_SSL_CHANGED}
 FIREWALL_RULES=${CFG_FIREWALL_RULES}
 EOF
     chmod 600 "${tmp}"
@@ -944,6 +947,8 @@ read_env_file() {
             NGINX_INSTALLED_BY_US) CFG_NGINX_BY_US="${value}" ;;
             SSL_ORIGINAL) CFG_SSL_ORIGINAL="${value}" ;;
             SSL_CHANGED) CFG_SSL_CHANGED="${value}" ;;
+            CAMO_SSL_ORIGINAL) CFG_CAMO_SSL_ORIGINAL="${value}" ;;
+            CAMO_SSL_CHANGED) CFG_CAMO_SSL_CHANGED="${value}" ;;
             FIREWALL_RULES) CFG_FIREWALL_RULES="${value}" ;;
         esac
     done < "${ENV_PATH}"
@@ -1350,35 +1355,92 @@ cf_get_ssl_mode() {
     printf '%s' "${resp}" | jq -r '.result.value // empty'
 }
 
+domain_proxied() {
+    # 节点/伪装域名是否开橙云。节点链接地址用本机 IP、域名只做 SNI/证书，
+    # 客户端不解析节点域名，伪装站是普通 HTTPS 站，两者都可橙云；
+    # 但 CF 代理回源端口受限，节点端口非 443 时橙云回源会断，保持灰云。
+    if [ "${CFG_PORT}" = "443" ]; then
+        printf 'true'
+    else
+        printf 'false'
+    fi
+}
+
 cf_set_ssl_strict() {
-    # $1 zone_id。记录原值（卸载可恢复），尽力设 Full (Strict)。
-    local zone_id="$1" current=""
+    # $1 zone_id, $2 zone 名（提示文案）, $3 main|camo（原值记录到对应变量，
+    # 卸载分别恢复）。尽力设 Full (Strict)：橙云域名需要它，
+    # 否则 Flexible 回源走 HTTP 会和源站 80->443 跳转打架。
+    local zone_id="$1" zone_name="${2:-${CFG_ZONE}}" kind="${3:-main}" current=""
     current="$(cf_get_ssl_mode "${zone_id}" || true)"
     if [ "${current}" = "strict" ]; then
-        log "Cloudflare: zone SSL 模式已是 Full (Strict)。"
+        log "Cloudflare: zone ${zone_name} SSL 模式已是 Full (Strict)。"
         return 0
     fi
-    if [ -n "${current}" ] && [ -z "${CFG_SSL_ORIGINAL}" ]; then
-        CFG_SSL_ORIGINAL="${current}"
+    if [ -n "${current}" ]; then
+        if [ "${kind}" = "camo" ]; then
+            [ -n "${CFG_CAMO_SSL_ORIGINAL}" ] || CFG_CAMO_SSL_ORIGINAL="${current}"
+        else
+            [ -n "${CFG_SSL_ORIGINAL}" ] || CFG_SSL_ORIGINAL="${current}"
+        fi
     fi
-    warn "将把 zone ${CFG_ZONE} 的 SSL 模式从 ${current:-未知} 改为 Full (Strict)。这是 Zone 级设置，会影响该域名下其他子域名。"
+    warn "将把 zone ${zone_name} 的 SSL 模式从 ${current:-未知} 改为 Full (Strict)。这是 Zone 级设置，会影响该域名下其他子域名。"
     if cf_api_raw PATCH "/zones/${zone_id}/settings/ssl" '{"value":"strict"}' >/dev/null; then
-        CFG_SSL_CHANGED=1
-        log "Cloudflare: zone SSL 模式已设为 Full (Strict)（原值 ${CFG_SSL_ORIGINAL:-未知} 已记录，卸载时可恢复）。"
+        if [ "${kind}" = "camo" ]; then
+            CFG_CAMO_SSL_CHANGED=1
+            log "Cloudflare: zone ${zone_name} SSL 模式已设为 Full (Strict)（原值 ${CFG_CAMO_SSL_ORIGINAL:-未知} 已记录，卸载时可恢复）。"
+        else
+            CFG_SSL_CHANGED=1
+            log "Cloudflare: zone ${zone_name} SSL 模式已设为 Full (Strict)（原值 ${CFG_SSL_ORIGINAL:-未知} 已记录，卸载时可恢复）。"
+        fi
     else
-        warn "未能自动设置 Cloudflare SSL 模式（Token 可能缺 Zone Settings Edit 权限）。请手动到 Cloudflare 面板 SSL/TLS -> 概述，把加密模式设为 Full (Strict)，否则 CDN 节点回源会失败。"
+        warn "未能自动设置 Cloudflare SSL 模式（Token 可能缺 Zone Settings Edit 权限）。请手动到 Cloudflare 面板 SSL/TLS -> 概述，把 zone ${zone_name} 加密模式设为 Full (Strict)，否则橙云域名回源会失败。"
+    fi
+}
+
+cf_ensure_ssl_strict_for_proxied() {
+    # 有橙云域名就确保对应 zone 为 Full (Strict)：CDN 恒橙云；
+    # 节点/伪装域名仅 443 端口橙云。伪装分开主域名时单独处理伪装 zone。
+    local need_main=0
+    feature_enabled cdn && need_main=1
+    if [ "$(domain_proxied)" = "true" ]; then
+        if feature_enabled anytls || feature_enabled hy2; then
+            need_main=1
+        fi
+        if feature_enabled camo; then
+            if separate_camo_cert; then
+                [ -n "${CFG_CAMO_ZONE_ID}" ] \
+                    || CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
+                cf_set_ssl_strict "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_ZONE}" camo
+            else
+                need_main=1
+            fi
+        fi
+    fi
+    if [ "${need_main}" -eq 1 ]; then
+        [ -n "${CFG_ZONE_ID}" ] || CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
+        cf_set_ssl_strict "${CFG_ZONE_ID}" "${CFG_ZONE}" main
     fi
 }
 
 cf_restore_ssl_mode() {
-    local zone_id="$1"
-    [ "${CFG_SSL_CHANGED}" = "1" ] && [ -n "${CFG_SSL_ORIGINAL}" ] || return 0
-    if cf_api_raw PATCH "/zones/${zone_id}/settings/ssl" \
-        "$(jq -cn --arg v "${CFG_SSL_ORIGINAL}" '{value:$v}')" >/dev/null; then
-        log "Cloudflare: zone SSL 模式已恢复为 ${CFG_SSL_ORIGINAL}。"
-        CFG_SSL_CHANGED=0
+    # $1 zone_id, $2 main|camo
+    local zone_id="$1" kind="${2:-main}" changed="" original=""
+    if [ "${kind}" = "camo" ]; then
+        changed="${CFG_CAMO_SSL_CHANGED}"; original="${CFG_CAMO_SSL_ORIGINAL}"
     else
-        warn "恢复 zone SSL 模式失败，请手动到 Cloudflare 面板改回 ${CFG_SSL_ORIGINAL}。"
+        changed="${CFG_SSL_CHANGED}"; original="${CFG_SSL_ORIGINAL}"
+    fi
+    [ "${changed}" = "1" ] && [ -n "${original}" ] || return 0
+    if cf_api_raw PATCH "/zones/${zone_id}/settings/ssl" \
+        "$(jq -cn --arg v "${original}" '{value:$v}')" >/dev/null; then
+        log "Cloudflare: zone SSL 模式已恢复为 ${original}。"
+        if [ "${kind}" = "camo" ]; then
+            CFG_CAMO_SSL_CHANGED=0
+        else
+            CFG_SSL_CHANGED=0
+        fi
+    else
+        warn "恢复 zone SSL 模式失败，请手动到 Cloudflare 面板改回 ${original}。"
     fi
 }
 
@@ -3276,6 +3338,13 @@ install_summary_and_confirm() {
     feature_enabled ss2022 && log "  SS2022: TCP+UDP ${CFG_SS_PORT:-随机}（中转站用）"
     feature_enabled camo && log "  伪装站: https://${CFG_CAMO_DOMAIN}/（公司内部门户页）"
     needs_cf_cert && log "  主域名: ${CFG_ZONE}；伪装主域名: ${CFG_CAMO_ZONE}$(separate_camo_cert && printf '（证书分开签）')"
+    if feature_enabled anytls || feature_enabled hy2 || feature_enabled camo; then
+        if [ "$(domain_proxied)" = "true" ]; then
+            log "  节点/伪装域名: 橙云（proxied），zone SSL 将设为 Full (Strict)"
+        else
+            warn "节点端口 ${CFG_PORT} 非 443（CF 代理回源端口受限），节点/伪装域名保持灰云。"
+        fi
+    fi
     local i
     for i in "${!PENDING_OUTBOUND_NAMES[@]}"; do
         log "  中转出站 ${PENDING_OUTBOUND_NAMES[${i}]} 绑定: ${PENDING_OUTBOUND_BINDINGS[${i}]}"
@@ -3367,7 +3436,7 @@ cmd_install() {
     if needs_cf_cert; then
         [ -n "${CFG_ZONE_ID}" ] || CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
         if feature_enabled anytls || feature_enabled hy2; then
-            cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_NODE_DOMAIN}" false
+            cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_NODE_DOMAIN}" "$(domain_proxied)"
         fi
         if feature_enabled cdn; then
             cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}" true
@@ -3376,13 +3445,13 @@ cmd_install() {
             if separate_camo_cert; then
                 [ -n "${CFG_CAMO_ZONE_ID}" ] \
                     || CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
-                cf_upsert_domain_ips "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}" false
+                cf_upsert_domain_ips "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}" "$(domain_proxied)"
             else
-                cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}" false
+                cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}" "$(domain_proxied)"
             fi
         fi
+        cf_ensure_ssl_strict_for_proxied
         if feature_enabled cdn; then
-            cf_set_ssl_strict "${CFG_ZONE_ID}"
             cf_set_cdn_rules "${CFG_ZONE_ID}"
         fi
     fi
@@ -3827,22 +3896,22 @@ cmd_enable() {
         [ -n "${CFG_ZONE_ID}" ] || CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
         case "${feature}" in
             anytls|hy2)
-                cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_NODE_DOMAIN}" false ;;
+                cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_NODE_DOMAIN}" "$(domain_proxied)" ;;
             cdn)
                 cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}" true
-                cf_set_ssl_strict "${CFG_ZONE_ID}"
                 cf_set_cdn_rules "${CFG_ZONE_ID}"
                 ;;
             camo)
                 if separate_camo_cert; then
                     [ -n "${CFG_CAMO_ZONE_ID}" ] \
                         || CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
-                    cf_upsert_domain_ips "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}" false
+                    cf_upsert_domain_ips "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}" "$(domain_proxied)"
                 else
-                    cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}" false
+                    cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}" "$(domain_proxied)"
                 fi
                 ;;
         esac
+        cf_ensure_ssl_strict_for_proxied
         ensure_acme
         issue_certs
     fi
@@ -3899,6 +3968,10 @@ cmd_set_port() {
     trap on_exit_trap EXIT INT TERM
     CFG_PORT="${new_port}"
     finish_change
+    # 端口变化影响节点/伪装域名橙云状态（443 橙云、自定义灰云），立即同步 DNS
+    if needs_cf_cert; then
+        cmd_ddns || warn "DNS 橙云状态同步失败，下次 DDNS 会自动修正。"
+    fi
     log "节点端口已改为 ${CFG_PORT}。"
     print_client_info
     firewall_reminder
@@ -4102,7 +4175,7 @@ cmd_set_domain() {
     CFG_PUBLIC_IPV6="$(detect_public_ipv6 || true)"
     [ -n "${CFG_ZONE_ID}" ] || CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
     case "${kind}" in
-        node) cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_NODE_DOMAIN}" false ;;
+        node) cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_NODE_DOMAIN}" "$(domain_proxied)" ;;
         cdn)
             cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}" true
             cf_set_cdn_rules "${CFG_ZONE_ID}"
@@ -4111,9 +4184,9 @@ cmd_set_domain() {
             if separate_camo_cert; then
                 [ -n "${CFG_CAMO_ZONE_ID}" ] \
                     || CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
-                cf_upsert_domain_ips "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}" false
+                cf_upsert_domain_ips "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}" "$(domain_proxied)"
             else
-                cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}" false
+                cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}" "$(domain_proxied)"
             fi
             ;;
     esac
@@ -4214,8 +4287,8 @@ cmd_uninstall() {
                 && ask_yes_no "同时删除 singbox-lite 的 Origin/Cache 规则（他人规则保留）？" y; then
                 remove_rules=1
             fi
-            if [ "${CFG_SSL_CHANGED}" = "1" ] \
-                && ask_yes_no "把 zone SSL 模式恢复为原值 ${CFG_SSL_ORIGINAL}？" y; then
+            if { [ "${CFG_SSL_CHANGED}" = "1" ] || [ "${CFG_CAMO_SSL_CHANGED}" = "1" ]; } \
+                && ask_yes_no "把 zone SSL 模式恢复为原值（主域名 ${CFG_SSL_ORIGINAL:-未改}，伪装域名 ${CFG_CAMO_SSL_ORIGINAL:-未改}）？" y; then
                 restore_ssl=1
             fi
         else
@@ -4229,7 +4302,11 @@ cmd_uninstall() {
                 cf_remove_cdn_rules "${CFG_ZONE_ID}"
             fi
             if [ "${restore_ssl}" -eq 1 ]; then
-                cf_restore_ssl_mode "${CFG_ZONE_ID}"
+                cf_restore_ssl_mode "${CFG_ZONE_ID}" main
+                if separate_camo_cert && [ "${CFG_CAMO_SSL_CHANGED}" = "1" ]; then
+                    CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
+                    cf_restore_ssl_mode "${CFG_CAMO_ZONE_ID}" camo
+                fi
             fi
             if [ "${delete_dns}" -eq 1 ]; then
                 [ -n "${CFG_NODE_DOMAIN}" ] \
@@ -4363,7 +4440,7 @@ cmd_ddns() {
     if needs_cf_cert; then
         CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
         if feature_enabled anytls || feature_enabled hy2; then
-            cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_NODE_DOMAIN}" false
+            cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_NODE_DOMAIN}" "$(domain_proxied)"
         fi
         if feature_enabled cdn; then
             cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}" true
@@ -4371,9 +4448,9 @@ cmd_ddns() {
         if feature_enabled camo; then
             if separate_camo_cert; then
                 CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
-                cf_upsert_domain_ips "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}" false
+                cf_upsert_domain_ips "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}" "$(domain_proxied)"
             else
-                cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}" false
+                cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}" "$(domain_proxied)"
             fi
         fi
     fi

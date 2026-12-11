@@ -394,6 +394,32 @@ recs = [r for r in json.load(open(sys.argv[1]))["records"]
 assert {r["type"] for r in recs} == {"A", "AAAA"}, recs
 assert all(r["proxied"] is False for r in recs)
 PY
+# 节点/伪装域名橙云：443 开、自定义端口关（CF 回源端口受限）
+CFG_PORT=443
+[ "$(domain_proxied)" = "true" ] \
+    && ok "domain_proxied 443 为 true" || bad "domain_proxied 443 为 true"
+cf_upsert_domain_ips zone123 node443.example.com "$(domain_proxied)" >/dev/null
+cf_upsert_domain_ips zone123 www443.example.com "$(domain_proxied)" >/dev/null
+python3 - "${TMP}/cf-state.json" <<'PYEOF' && ok "443 时 node/camo 橙云" || bad "443 时 node/camo 橙云"
+import json, sys
+recs = [r for r in json.load(open(sys.argv[1]))["records"]
+        if r["name"] in ("node443.example.com", "www443.example.com")]
+assert len(recs) == 4, recs
+assert all(r["proxied"] is True for r in recs), recs
+PYEOF
+CFG_PORT=8443
+[ "$(domain_proxied)" = "false" ] \
+    && ok "domain_proxied 自定义端口为 false" || bad "domain_proxied 自定义端口为 false"
+cf_upsert_domain_ips zone123 node8443.example.com "$(domain_proxied)" >/dev/null
+cf_upsert_domain_ips zone123 www8443.example.com "$(domain_proxied)" >/dev/null
+python3 - "${TMP}/cf-state.json" <<'PYEOF' && ok "自定义端口 node/camo 灰云" || bad "自定义端口 node/camo 灰云"
+import json, sys
+recs = [r for r in json.load(open(sys.argv[1]))["records"]
+        if r["name"] in ("node8443.example.com", "www8443.example.com")]
+assert len(recs) == 4, recs
+assert all(r["proxied"] is False for r in recs), recs
+PYEOF
+CFG_PORT=443
 # 预置他人 Origin 规则，验证保留
 python3 - "${TMP}/cf-state.json" <<'PY'
 import json, sys
@@ -440,6 +466,16 @@ python3 - "${TMP}/cf-state.json" <<'PY' && ok "SSL 恢复原值" || bad "SSL 恢
 import json, sys
 assert json.load(open(sys.argv[1]))["ssl"]["zone123"] == "full"
 PY
+CFG_CAMO_SSL_ORIGINAL="" CFG_CAMO_SSL_CHANGED=0
+cf_set_ssl_strict zone456 example.org camo >/dev/null 2>&1
+[ "${CFG_CAMO_SSL_ORIGINAL}" = "full" ] && [ "${CFG_CAMO_SSL_CHANGED}" = "1" ] \
+    && [ "${CFG_SSL_CHANGED}" = "0" ] \
+    && ok "伪装 zone SSL 原值独立记录" || bad "伪装 zone SSL 原值独立记录"
+cf_restore_ssl_mode zone456 camo >/dev/null
+python3 - "${TMP}/cf-state.json" <<'PYEOF' && ok "伪装 zone SSL 恢复原值" || bad "伪装 zone SSL 恢复原值"
+import json, sys
+assert json.load(open(sys.argv[1]))["ssl"]["zone456"] == "full"
+PYEOF
 # CNAME 冲突
 python3 - "${TMP}/cf-state.json" <<'PY'
 import json, sys
