@@ -301,8 +301,8 @@ grep -q 'Employee Sign In' "${TMP}/www/index.html" \
     && grep -q 'Announcements' "${TMP}/www/index.html" \
     && grep -q 'lang="en"' "${TMP}/www/index.html" \
     && ok "伪装站内部门户内容" || bad "伪装站内部门户内容"
-grep -q 'it-helpdesk@www.example.com' "${TMP}/www/index.html" \
-    && ok "伪装站页脚邮箱用伪装域名后缀" || bad "伪装站页脚邮箱用伪装域名后缀"
+grep -q 'it-helpdesk@example.com' "${TMP}/www/index.html" \
+    && ok "伪装站页脚邮箱用主域名后缀" || bad "伪装站页脚邮箱用主域名后缀"
 grep -q 'noindex' "${TMP}/www/index.html" \
     && ok "伪装站 noindex" || bad "伪装站 noindex"
 if grep -qE 'action=|fetch\(|XMLHttpRequest|sendBeacon' \

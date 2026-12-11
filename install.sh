@@ -21,7 +21,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="2.0.6"
+SCRIPT_VERSION="2.0.7"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -1943,7 +1943,12 @@ write_camo_site() {
     # $1: WEB_ROOT。公司内部门户多页（英文）；登录框纯前端演示，
     # 不收集、不传输任何输入（无表单提交、无网络请求）。
     local root="$1"
-    local mail_domain="${CFG_CAMO_DOMAIN:-example.internal}"
+    # 页脚邮箱只用绑定的主域名，不带伪装站子域名前缀（带前缀太假）
+    local mail_domain="${CFG_CAMO_ZONE:-}"
+    if [ -z "${mail_domain}" ] && [ -n "${CFG_CAMO_DOMAIN:-}" ]; then
+        mail_domain="${CFG_CAMO_DOMAIN#*.}"
+    fi
+    [ -n "${mail_domain}" ] || mail_domain="example.internal"
     mkdir -p "${root}/assets"
     cat > "${root}/assets/style.css" <<'EOF'
 :root{--ink:#1c2733;--muted:#5b6b7a;--brand:#14539e;--brand-dark:#0d3f78;--line:#d9e2ec}
@@ -3372,7 +3377,11 @@ cmd_install() {
     install -m 0755 "${TMP_DIR}/sing-box" "${BIN_PATH}"
     local self_path
     self_path="$(readlink -f "$0")"
-    install -m 0700 "${self_path}" "${OPT_DIR}/install.sh"
+    if [ "${self_path}" != "${OPT_DIR}/install.sh" ]; then
+        install -m 0700 "${self_path}" "${OPT_DIR}/install.sh"
+    else
+        chmod 0700 "${OPT_DIR}/install.sh"
+    fi
     ln -sfn "${OPT_DIR}/install.sh" "${SHORTCUT_PATH}"
 
     if needs_cf_cert; then
@@ -4242,7 +4251,11 @@ cmd_repair() {
     fi
     local self_path
     self_path="$(readlink -f "$0")"
-    install -m 0700 "${self_path}" "${OPT_DIR}/install.sh"
+    if [ "${self_path}" != "${OPT_DIR}/install.sh" ]; then
+        install -m 0700 "${self_path}" "${OPT_DIR}/install.sh"
+    else
+        chmod 0700 "${OPT_DIR}/install.sh"
+    fi
     ln -sfn "${OPT_DIR}/install.sh" "${SHORTCUT_PATH}"
     prepare_secrets "${BIN_PATH}"
     if needs_cf_cert && [ ! -f "${CERT_PATH}" ]; then
