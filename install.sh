@@ -21,7 +21,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="2.1.6"
+SCRIPT_VERSION="2.2.0"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -67,6 +67,8 @@ HTTP_PORT=80
 PROTOCOL_FEATURES="reality anytls hy2 cdn ss2022"
 
 ASSUME_YES=0
+UPDATE_ALL=0
+SCRIPT_UPDATED=0
 DELETE_DNS=0
 KEEP_CERT=0
 WITH_FEATURES=""
@@ -1646,14 +1648,8 @@ script_version_of() {
 download_script_update() {
     # $1: 输出路径。来源默认目标仓库 raw 地址，可用 SINGBOX_LITE_UPDATE_URL 覆盖；
     # SINGBOX_LITE_UPDATE_SHA256 给了就强制校验。
-    local dest="$1" url="${SINGBOX_LITE_UPDATE_URL:-${DEFAULT_UPDATE_URL}}"
-    case "${url}" in
-        https://*) ;;
-        file://*)
-            [ "${SINGBOX_LITE_ALLOW_FILE_UPDATE:-0}" = "1" ] \
-                || die "脚本更新来源必须是 https 地址: ${url}" ;;
-        *) die "脚本更新来源必须是 https 地址: ${url}" ;;
-    esac
+    local dest="$1" url
+    url="$(script_update_url)"
     log "下载脚本更新: ${url}" >&2
     curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120 \
         -o "${dest}" "${url}" \
@@ -2839,6 +2835,9 @@ save_client_info() {
 status_summary() {
     printf 'singbox-lite 脚本 %s / sing-box %s\n' \
         "${SCRIPT_VERSION}" "${CFG_VERSION:-未知}"
+    local nginx_ver
+    nginx_ver="$(nginx_current_version)"
+    [ -n "${nginx_ver}" ] && printf 'nginx 版本: %s\n' "${nginx_ver}"
     printf '已装协议: %s\n' "${CFG_FEATURES}"
     local name
     for name in $(all_outbound_names); do
@@ -4468,6 +4467,280 @@ cmd_set_domain() {
 
 # ---------- 更新 / 卸载 / 修复 / 定时任务 ----------
 
+# ---------- 统一更新检查（脚本 / sing-box / nginx） ----------
+
+UPD_SCRIPT_CUR="" UPD_SCRIPT_LATEST="" UPD_SCRIPT_STATE=""
+UPD_SINGBOX_CUR="" UPD_SINGBOX_LATEST="" UPD_SINGBOX_STATE=""
+UPD_NGINX_CUR="" UPD_NGINX_LATEST="" UPD_NGINX_STATE=""
+UPD_SELECTABLE=()
+
+version_newer() {
+    # $1 是否比 $2 新（Debian 版本比较优先，含 nginx 的发行版修订号）
+    local a="${1#v}" b="${2#v}"
+    [ -n "${a}" ] && [ -n "${b}" ] && [ "${a}" != "${b}" ] || return 1
+    if command -v dpkg >/dev/null 2>&1; then
+        dpkg --compare-versions "${a}" gt "${b}" 2>/dev/null
+        return $?
+    fi
+    [ "$(printf '%s\n%s\n' "${b}" "${a}" | sort -V | tail -n 1)" = "${a}" ]
+}
+
+update_state_for() {
+    # $1 当前版本 $2 最新版本 -> latest|update|failed
+    [ -n "$2" ] || { printf 'failed'; return 0; }
+    if version_newer "$2" "$1"; then printf 'update'; else printf 'latest'; fi
+}
+
+script_update_url() {
+    local url="${SINGBOX_LITE_UPDATE_URL:-${DEFAULT_UPDATE_URL}}"
+    case "${url}" in
+        https://*) ;;
+        file://*)
+            [ "${SINGBOX_LITE_ALLOW_FILE_UPDATE:-0}" = "1" ] \
+                || die "脚本更新来源必须是 https 地址: ${url}" ;;
+        *) die "脚本更新来源必须是 https 地址: ${url}" ;;
+    esac
+    printf '%s' "${url}"
+}
+
+check_script_latest() {
+    # 只取头部解析版本（range 请求），取不到再全量下载解析
+    local url tmp version=""
+    url="$(script_update_url)" || return 1
+    tmp="$(mktemp "${TMPDIR:-/tmp}/singbox-lite-ver.XXXXXX")" || return 1
+    if curl -fsSL -r 0-8191 --connect-timeout 10 --max-time 30 \
+            -o "${tmp}" "${url}" 2>/dev/null; then
+        version="$(script_version_of "${tmp}")"
+    fi
+    if [ -z "${version}" ] && curl -fsSL --connect-timeout 10 --max-time 120 \
+            -o "${tmp}" "${url}" 2>/dev/null; then
+        version="$(script_version_of "${tmp}")"
+    fi
+    rm -f "${tmp}"
+    [ -n "${version}" ] || return 1
+    printf '%s' "${version}"
+}
+
+check_singbox_latest() {
+    local api="${SINGBOX_LITE_GITHUB_API:-${GITHUB_API_LATEST}}" tag
+    tag="$(curl -fsSL --connect-timeout 10 --max-time 60 \
+        -H 'Accept: application/vnd.github+json' "${api}" 2>/dev/null \
+        | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)"
+    [ -n "${tag}" ] || return 1
+    printf '%s' "${tag#v}"
+}
+
+singbox_current_version() {
+    local v=""
+    if [ -x "${BIN_PATH}" ]; then
+        v="$("${BIN_PATH}" version 2>/dev/null | head -n 1 | awk '{print $3}')"
+    fi
+    printf '%s' "${v:-${CFG_VERSION:-}}"
+}
+
+nginx_current_version() {
+    local out
+    out="$(dpkg-query -W -f='${Status} ${Version}' nginx 2>/dev/null)" || return 0
+    case "${out}" in
+        "install ok installed "*) printf '%s' "${out##* }" ;;
+    esac
+}
+
+parse_nginx_candidate() {
+    awk '/^[[:space:]]*Candidate:/ { print $2; exit }'
+}
+
+run_apt_logged() {
+    # $1 说明, 其余 apt 命令。输出收进日志，失败打印尾部；锁占用给友好提示。
+    local label="$1"; shift
+    local apt_log rc=0
+    apt_log="$(mktemp "${TMPDIR:-/tmp}/singbox-lite-apt.XXXXXX")" || return 1
+    log "${label}（可能需要一会）..." >&2
+    DEBIAN_FRONTEND=noninteractive "$@" >"${apt_log}" 2>&1 || rc=$?
+    if [ "${rc}" -ne 0 ]; then
+        if grep -qiE 'could not get lock|dpkg frontend lock|another process' \
+                "${apt_log}"; then
+            warn "apt 正被其他进程占用（可能有系统自动更新在跑），等它结束后再试。"
+        else
+            warn "${label}失败，apt 输出尾部:"
+            tail -n 15 "${apt_log}" >&2 || true
+        fi
+    fi
+    rm -f "${apt_log}"
+    return "${rc}"
+}
+
+check_nginx_latest() {
+    run_apt_logged "正在 apt-get update 检查 nginx 最新版" \
+        apt-get update -qq || return 1
+    local candidate
+    candidate="$(apt-cache policy nginx 2>/dev/null | parse_nginx_candidate)"
+    [ -n "${candidate}" ] && [ "${candidate}" != "(none)" ] || return 1
+    printf '%s' "${candidate}"
+}
+
+check_updates() {
+    # 统一检查三项，填充 UPD_* 全局变量；单项失败不中断其他项
+    UPD_SCRIPT_CUR="${SCRIPT_VERSION}"
+    log "检查脚本最新版..."
+    UPD_SCRIPT_LATEST="$(check_script_latest || true)"
+    UPD_SCRIPT_STATE="$(update_state_for "${UPD_SCRIPT_CUR}" "${UPD_SCRIPT_LATEST}")"
+
+    UPD_SINGBOX_CUR="$(singbox_current_version)"
+    log "检查 sing-box 最新版..."
+    UPD_SINGBOX_LATEST="$(check_singbox_latest || true)"
+    UPD_SINGBOX_STATE="$(update_state_for "${UPD_SINGBOX_CUR}" "${UPD_SINGBOX_LATEST}")"
+
+    UPD_NGINX_CUR="$(nginx_current_version)"
+    if [ -z "${UPD_NGINX_CUR}" ]; then
+        UPD_NGINX_LATEST=""
+        UPD_NGINX_STATE="not-installed"
+    else
+        UPD_NGINX_LATEST="$(check_nginx_latest || true)"
+        UPD_NGINX_STATE="$(update_state_for "${UPD_NGINX_CUR}" "${UPD_NGINX_LATEST}")"
+    fi
+
+    UPD_SELECTABLE=()
+    [ "${UPD_SCRIPT_STATE}" = "update" ] && UPD_SELECTABLE+=(script)
+    [ "${UPD_SINGBOX_STATE}" = "update" ] && UPD_SELECTABLE+=(singbox)
+    [ "${UPD_NGINX_STATE}" = "update" ] && UPD_SELECTABLE+=(nginx)
+    return 0
+}
+
+update_state_cn() {
+    case "$1" in
+        latest) printf '已最新' ;;
+        update) printf '可更新' ;;
+        not-installed) printf '未安装（跳过）' ;;
+        *) printf '检查失败' ;;
+    esac
+}
+
+update_item_num() {
+    # $1 项名 -> 可更新编号（不可更新输出 -）
+    local i
+    for i in "${!UPD_SELECTABLE[@]}"; do
+        if [ "${UPD_SELECTABLE[${i}]}" = "$1" ]; then
+            printf '%d' $((i + 1))
+            return 0
+        fi
+    done
+    printf '-'
+}
+
+print_update_table() {
+    printf '\n更新检查（当前版本 -> 最新版本）:\n'
+    printf '  [%s] %-10s %s -> %s  %s\n' "$(update_item_num script)" "脚本" \
+        "${UPD_SCRIPT_CUR:-未知}" "${UPD_SCRIPT_LATEST:-未知}" \
+        "$(update_state_cn "${UPD_SCRIPT_STATE}")"
+    printf '  [%s] %-10s %s -> %s  %s\n' "$(update_item_num singbox)" "sing-box" \
+        "${UPD_SINGBOX_CUR:-未知}" "${UPD_SINGBOX_LATEST:-未知}" \
+        "$(update_state_cn "${UPD_SINGBOX_STATE}")"
+    if [ "${UPD_NGINX_STATE}" = "not-installed" ]; then
+        printf '  [%s] %-10s %s  %s\n' "-" "nginx" "未安装" \
+            "$(update_state_cn "${UPD_NGINX_STATE}")"
+    else
+        printf '  [%s] %-10s %s -> %s  %s\n' "$(update_item_num nginx)" "nginx" \
+            "${UPD_NGINX_CUR:-未知}" "${UPD_NGINX_LATEST:-未知}" \
+            "$(update_state_cn "${UPD_NGINX_STATE}")"
+    fi
+}
+
+parse_update_selection() {
+    # $1 用户输入 $2 可选项总数 -> 输出空格分隔的编号；空输出=取消；非法返回 1
+    local input count="$2" tok out="" seen=" "
+    input="$(printf '%s' "$1" | tr 'A-Z' 'a-z' | tr ',' ' ')"
+    input="$(printf '%s' "${input}" | sed 's/^ *//; s/ *$//')"
+    case "${input}" in
+        ''|0) return 0 ;;
+        a|all|全部)
+            local i
+            for i in $(seq 1 "${count}"); do out="${out:+${out} }${i}"; done
+            printf '%s' "${out}"
+            return 0 ;;
+    esac
+    for tok in ${input}; do
+        case "${tok}" in
+            ''|*[!0-9]*) return 1 ;;
+        esac
+        [ "${tok}" -ge 1 ] && [ "${tok}" -le "${count}" ] || return 1
+        case "${seen}" in
+            *" ${tok} "*) ;;
+            *) seen="${seen}${tok} "; out="${out:+${out} }${tok}" ;;
+        esac
+    done
+    printf '%s' "${out}"
+}
+
+update_item_cn() {
+    case "$1" in
+        script) printf '脚本' ;;
+        singbox) printf 'sing-box' ;;
+        nginx) printf 'nginx' ;;
+    esac
+}
+
+execute_update_items() {
+    # $@ 项名（script/singbox/nginx）。调用前已确认；执行顺序 sing-box -> nginx
+    # -> 脚本（脚本最后换，避免中途换脚本）。单项失败不中断其余项，
+    # 全部跑完汇总；有失败返回 1。
+    local items=" $* " item failed="" saved_yes="${ASSUME_YES}"
+    ASSUME_YES=1
+    for item in singbox nginx script; do
+        case "${items}" in *" ${item} "*) ;; *) continue ;; esac
+        log "---- 更新$(update_item_cn "${item}") ----"
+        local rc=0
+        case "${item}" in
+            singbox) ( cmd_update_singbox ) || rc=$? ;;
+            nginx) ( cmd_update_nginx skip-apt-update ) || rc=$? ;;
+            script) ( cmd_update_script ) || rc=$? ;;
+        esac
+        if [ "${rc}" -eq 0 ]; then
+            [ "${item}" = "script" ] && SCRIPT_UPDATED=1
+        else
+            failed="${failed:+${failed} }$(update_item_cn "${item}")"
+        fi
+        read_env_file 2>/dev/null || true
+    done
+    ASSUME_YES="${saved_yes}"
+    if [ -n "${failed}" ]; then
+        warn "以下更新失败: ${failed}（其余所选项已处理，见上方日志）。"
+        return 1
+    fi
+    log "所选更新全部完成。"
+    [ "${SCRIPT_UPDATED}" -eq 1 ] \
+        && log "脚本已更新，请退出后重新运行 singbox 使用新版菜单。"
+    return 0
+}
+
+cmd_check_update() {
+    require_installed
+    check_updates
+    print_update_table
+    if [ "${#UPD_SELECTABLE[@]}" -gt 0 ]; then
+        log "有可更新项。运行 singbox 选「更新」多选更新，或: $0 update --all --yes（全部）/ update（sing-box）/ update-nginx / update-script"
+    else
+        log "没有可更新项（检查失败的项见上表，可稍后重试）。"
+    fi
+}
+
+cmd_update_all() {
+    require_installed
+    check_updates
+    print_update_table
+    if [ "${#UPD_SELECTABLE[@]}" -eq 0 ]; then
+        log "全部已最新（或检查失败，见上表），无需更新。"
+        return 0
+    fi
+    local names="" item
+    for item in "${UPD_SELECTABLE[@]}"; do
+        names="${names:+${names}、}$(update_item_cn "${item}")"
+    done
+    confirm "确认更新全部可更新项（${names}）？"
+    execute_update_items "${UPD_SELECTABLE[@]}" \
+        || die "部分更新失败，见上方日志。"
+}
+
 cmd_update_singbox() {
     require_installed
     local arch
@@ -4528,6 +4801,43 @@ cmd_update_script() {
         install -m 0700 "${TMP_DIR}/install.sh.old" "${OPT_DIR}/install.sh"
         die "脚本更新失败，已恢复旧版 ${SCRIPT_VERSION}。"
     fi
+}
+
+cmd_update_nginx() {
+    # $1=skip-apt-update 时跳过 apt-get update（统一检查刚跑过）
+    require_installed
+    local current candidate new_version
+    current="$(nginx_current_version)"
+    [ -n "${current}" ] \
+        || die "未检测到 nginx 软件包（纯中转机不需要 nginx），无需更新。"
+    if [ "${1:-}" != "skip-apt-update" ]; then
+        run_apt_logged "正在 apt-get update 检查 nginx 最新版" \
+            apt-get update -qq \
+            || die "apt-get update 失败，nginx 未更新。检查网络/软件源或等 apt 锁释放后重试。"
+    fi
+    candidate="$(apt-cache policy nginx 2>/dev/null | parse_nginx_candidate)"
+    [ -n "${candidate}" ] && [ "${candidate}" != "(none)" ] \
+        || die "查不到 nginx 候选版本（apt-cache policy 无 Candidate），未更新。"
+    if ! version_newer "${candidate}" "${current}"; then
+        log "nginx 已是最新版 ${current}，无需更新。"
+        return 0
+    fi
+    log "nginx ${current} -> ${candidate}（apt 只升级 nginx 与 stream 模块，不动其他系统包）"
+    confirm "确认更新 nginx？"
+    run_apt_logged "正在升级 nginx" \
+        apt-get install -y --only-upgrade nginx libnginx-mod-stream \
+        || die "nginx 升级失败（apt 报错见上）。服务状态: $(systemctl is-active singbox-lite-nginx.service 2>/dev/null || printf '未知')；可稍后重试或手动 apt-get install --only-upgrade nginx。"
+    new_version="$(nginx_current_version)"
+    if needs_nginx && [ -f "${NGINX_CONF}" ]; then
+        if ! /usr/sbin/nginx -t -c "${NGINX_CONF}" -q; then
+            die "nginx 已升级到 ${new_version:-未知}，但用本脚本配置校验失败（nginx -t）。服务状态: $(systemctl is-active singbox-lite-nginx.service 2>/dev/null || printf '未知')；请查看上方报错，必要时手动处理（脚本不做 apt 降级）。"
+        fi
+        if ! systemctl restart singbox-lite-nginx.service \
+            || ! systemctl is-active --quiet singbox-lite-nginx.service; then
+            die "nginx 已升级到 ${new_version:-未知} 且配置校验通过，但服务重启失败。服务状态: $(systemctl is-active singbox-lite-nginx.service 2>/dev/null || printf '未知')；用 journalctl -u singbox-lite-nginx 查看原因。"
+        fi
+    fi
+    log "更新完成: nginx ${new_version:-${candidate}}，服务运行正常。"
 }
 
 cmd_uninstall() {
@@ -4752,25 +5062,31 @@ cmd_renew_cert() {
 # ---------- 菜单 ----------
 
 menu_update() {
+    check_updates
+    print_update_table
+    if [ "${#UPD_SELECTABLE[@]}" -eq 0 ]; then
+        log "全部已最新（或检查失败，见上表），无需更新。"
+        return 0
+    fi
+    local answer="" selection="" num items="" names="" item
     while :; do
-        cat <<'EOF'
-
-更新:
-  1) 更新 sing-box（官方源，校验后替换）
-  2) 更新脚本本身（目标仓库 raw 地址）
-  0) 返回
-EOF
-        local choice=""
-        printf '选择: '
-        read -r choice || true
-        case "${choice}" in
-            1) cmd_update_singbox ;;
-            2) cmd_update_script; return 0 ;;
-            0|'') return 0 ;;
-            *) printf '输入不合法，请重选。\n' ;;
-        esac
-        read_env_file
+        printf '输入要更新的编号（空格/逗号分隔多选，a=全部，0/回车=取消）: '
+        read -r answer || true
+        if selection="$(parse_update_selection "${answer}" "${#UPD_SELECTABLE[@]}")"; then
+            break
+        fi
+        printf '输入不合法，请重输（编号 1-%d，或 a 全部）。\n' "${#UPD_SELECTABLE[@]}"
     done
+    [ -n "${selection}" ] || { log "已取消，未做更新。"; return 0; }
+    for num in ${selection}; do
+        item="${UPD_SELECTABLE[$((num - 1))]}"
+        items="${items:+${items} }${item}"
+        names="${names:+${names}、}$(update_item_cn "${item}")"
+    done
+    confirm "确认更新所选（${names}）？"
+    # shellcheck disable=SC2086
+    execute_update_items ${items} || true
+    read_env_file 2>/dev/null || true
 }
 
 menu_modify() {
@@ -4902,7 +5218,8 @@ EOF
         read -r choice || true
         case "${choice}" in
             1) menu_show_nodes ;;
-            2) menu_update ;;
+            2) menu_update
+               [ "${SCRIPT_UPDATED}" -eq 1 ] && return 0 ;;
             3) menu_modify ;;
             4) cmd_uninstall; return 0 ;;
             0|'') return 0 ;;
@@ -4965,7 +5282,10 @@ singbox-lite ${SCRIPT_VERSION}: 全二进制轻量版（sing-box + nginx），�
                                         中转机 = install --with ss2022
   ./install.sh show [links|yaml|outbound|all]
                                         查看节点（默认只链接；yaml/outbound/all 按需）
+  ./install.sh check-update             统一检查脚本/sing-box/nginx 版本（只查不装）
   ./install.sh update [--yes]           更新 sing-box（官方源校验）
+  ./install.sh update --all [--yes]     更新全部可更新项（脚本/sing-box/nginx）
+  ./install.sh update-nginx [--yes]     更新 nginx（apt 只升级 nginx 与 stream 模块）
   ./install.sh update-script [--yes]    更新脚本本身（${DEFAULT_UPDATE_URL}）
   ./install.sh uninstall [--yes] [--delete-dns] [--keep-cert]
   ./install.sh enable <功能> [--bind 出站名列表] [--yes]
@@ -4997,7 +5317,7 @@ main() {
     local cmd="" cmd_arg="" cmd_arg2="" cmd_arg3=""
     while [ $# -gt 0 ]; do
         case "$1" in
-            install|update|update-script|uninstall|list-outbounds|ddns|renew-cert|repair)
+            install|update|update-all|update-script|update-nginx|check-update|uninstall|list-outbounds|ddns|renew-cert|repair)
                 cmd="$1" ;;
             show)
                 cmd="$1"
@@ -5064,6 +5384,7 @@ main() {
             --outbound=*) CLI_OUTBOUND_SPECS+=("${1#--outbound=}") ;;
             --firewall-auto) FIREWALL_AUTO_CLI=1 ;;
             --yes|-y) ASSUME_YES=1 ;;
+            --all) UPDATE_ALL=1 ;;
             --delete-dns) DELETE_DNS=1 ;;
             --keep-cert) KEEP_CERT=1 ;;
             -h|--help|help) usage; return 0 ;;
@@ -5095,8 +5416,12 @@ main() {
     trap on_exit_trap EXIT INT TERM
     case "${cmd}" in
         install) cmd_install ;;
-        update) cmd_update_singbox ;;
+        update)
+            if [ "${UPDATE_ALL}" -eq 1 ]; then cmd_update_all; else cmd_update_singbox; fi ;;
+        update-all) cmd_update_all ;;
         update-script) cmd_update_script ;;
+        update-nginx) cmd_update_nginx ;;
+        check-update) cmd_check_update ;;
         uninstall) cmd_uninstall ;;
         repair) cmd_repair ;;
         show) cmd_show "${cmd_arg}" ;;

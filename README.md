@@ -187,11 +187,27 @@ A/AAAA 会被更新。
   （Cloudflare 侧已发生的 DNS / 规则变更不在回滚范围）。
 - 换域名会建新 DNS 记录并按需重签证书，旧记录保留并提示手动清理。
 
-更新菜单：更新 sing-box（官方 GitHub Release，校验发布方 digest，
-先用新二进制校验现有配置，通过才替换重启，失败保留旧版）；
-更新脚本自身（从目标仓库 raw 地址下载，语法与版本检查，可选
-SHA256 校验，保留状态与配置，失败保留旧脚本）。nginx 与 acme.sh
-不随 sing-box 自动更新。
+更新菜单（v2.2.0 起合并）：选「更新」后统一检查脚本、sing-box
+内核、nginx 三项，显示当前版本 -> 最新版本对照表（已最新 / 可更新 /
+检查失败；纯中转机无 nginx 显示未安装跳过），有可更新项时输入编号
+多选（空格 / 逗号分隔，`a` = 全部，`0` / 回车 = 取消），只更新所选。
+执行顺序 sing-box -> nginx -> 脚本（脚本最后换，更新后提示重新运行
+`singbox`）；单项失败不中断其余所选项，跑完汇总。状态摘要同时显示
+nginx 版本。各单项行为：
+
+- sing-box：官方 GitHub Release，校验发布方 digest，先用新二进制
+  校验现有配置，通过才替换重启，失败保留旧版。
+- nginx：`apt-get update` 后查候选版本，升级时只
+  `--only-upgrade nginx libnginx-mod-stream`，不动其他系统包；升级后
+  用本脚本配置 `nginx -t` 校验并重启服务，失败报错并显示服务状态
+  （不做 apt 降级）。apt 锁被占用时提示等系统自动更新结束再试。
+- 脚本自身：从目标仓库 raw 地址下载，语法与版本检查，可选 SHA256
+  校验，保留状态与配置，失败保留旧脚本。
+
+命令行等价入口：`singbox check-update` 只查三项版本不安装；
+`singbox update --all --yes` 非交互更新全部可更新项；单项仍可用
+`update`（sing-box）/ `update-nginx` / `update-script`。acme.sh
+不自动更新。
 
 卸载：确认后列明删除内容，可选删除 DNS 记录、脚本的 Origin/Cache
 规则、恢复 Zone SSL 原值（含伪装 Zone）、删除脚本加的防火墙规则；
@@ -242,7 +258,7 @@ bash test/integration-local.sh  # 本地 nginx + sing-box 集成（需 sing-box 
 `SING_BOX_BIN` 指定；找不到二进制时明确跳过。测试凭据只放 /tmp，
 不调用真实 Cloudflare 账号。
 
-已在测试机实测（v2.1.6）：入口机五协议 + 伪装站全功能、SNI 四路
+已在测试机实测（v2.1.6；v2.2.0 合并更新待测试机验证）：入口机五协议 + 伪装站全功能、SNI 四路
 分流、Reality / AnyTLS / Hy2（含 UDP 与混淆）/ CDN 经优选域名实连、
 三域名黄云、伪装与节点分主域名双证书、证书复用、中转形态安装与
 卸载清理、自环 SS2022 出站绑定。仍需验证：真双机中转（出口变中转

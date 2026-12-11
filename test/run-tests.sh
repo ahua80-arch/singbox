@@ -792,5 +792,104 @@ else
     bad "防火墙规则清单: ${RULES}"
 fi
 
+# ---- 统一更新检查（脚本/sing-box/nginx）----
+check "version_newer 新版" version_newer 2.2.0 2.1.6
+check "version_newer Debian 修订号" version_newer 1.26.3-3ubuntu1 1.24.0-2ubuntu7
+check "version_newer v 前缀" version_newer v1.99.0 1.14.9
+if version_newer 2.2.0 2.2.0; then bad "version_newer 相同不算新"; else ok "version_newer 相同不算新"; fi
+if version_newer 1.14.9 1.99.0; then bad "version_newer 旧版不算新"; else ok "version_newer 旧版不算新"; fi
+[ "$(update_state_for 2.1.6 2.2.0)" = "update" ] \
+    && ok "update_state_for 可更新" || bad "update_state_for 可更新"
+[ "$(update_state_for 2.2.0 2.2.0)" = "latest" ] \
+    && ok "update_state_for 已最新" || bad "update_state_for 已最新"
+[ "$(update_state_for 2.2.0 '')" = "failed" ] \
+    && ok "update_state_for 检查失败" || bad "update_state_for 检查失败"
+[ "$(printf 'nginx:\n  Installed: 1.24.0-2ubuntu7\n  Candidate: 1.26.3-3ubuntu1\n  Version table:\n' \
+    | parse_nginx_candidate)" = "1.26.3-3ubuntu1" ] \
+    && ok "parse_nginx_candidate" || bad "parse_nginx_candidate"
+[ "$(parse_update_selection '1,3' 3)" = "1 3" ] \
+    && ok "多选解析逗号" || bad "多选解析逗号"
+[ "$(parse_update_selection '2 2' 3)" = "2" ] \
+    && ok "多选解析去重" || bad "多选解析去重"
+[ "$(parse_update_selection 'a' 3)" = "1 2 3" ] \
+    && ok "多选解析全部" || bad "多选解析全部"
+[ -z "$(parse_update_selection '' 3)" ] && [ -z "$(parse_update_selection '0' 3)" ] \
+    && ok "多选解析取消" || bad "多选解析取消"
+if parse_update_selection '4' 3 >/dev/null; then bad "多选解析拒绝越界"; else ok "多选解析拒绝越界"; fi
+if parse_update_selection 'x' 3 >/dev/null; then bad "多选解析拒绝非法"; else ok "多选解析拒绝非法"; fi
+
+# mock apt/dpkg，脚本与 sing-box 最新版走 file:// 夹具
+STUB_BIN="${TMP}/stubbin"; mkdir -p "${STUB_BIN}"
+printf '1.24.0-2ubuntu7' > "${TMP}/nginx-ver"
+cat > "${STUB_BIN}/apt-get" <<EOF
+#!/bin/sh
+echo "apt-get \$*" >> "${TMP}/apt.log"
+case "\$*" in *install*) printf '1.26.3-3ubuntu1' > "${TMP}/nginx-ver" ;; esac
+exit 0
+EOF
+cat > "${STUB_BIN}/apt-cache" <<'EOF'
+#!/bin/sh
+printf 'nginx:\n  Installed: 1.24.0-2ubuntu7\n  Candidate: 1.26.3-3ubuntu1\n'
+EOF
+cat > "${STUB_BIN}/dpkg-query" <<EOF
+#!/bin/sh
+[ -f "${TMP}/nginx-absent" ] && exit 1
+printf 'install ok installed %s' "\$(cat "${TMP}/nginx-ver")"
+EOF
+chmod +x "${STUB_BIN}/apt-get" "${STUB_BIN}/apt-cache" "${STUB_BIN}/dpkg-query"
+printf '{"tag_name":"v1.99.0"}' > "${TMP}/release.json"
+OLD_PATH="${PATH}"
+export PATH="${STUB_BIN}:${PATH}"
+export SINGBOX_LITE_ALLOW_FILE_UPDATE=1
+export SINGBOX_LITE_UPDATE_URL="file://${TMP}/new-install.sh"
+export SINGBOX_LITE_GITHUB_API="file://${TMP}/release.json"
+[ "$(check_script_latest)" = "9.9.9" ] \
+    && ok "check_script_latest 头部解析" || bad "check_script_latest"
+[ "$(check_singbox_latest)" = "1.99.0" ] \
+    && ok "check_singbox_latest 解析" || bad "check_singbox_latest"
+CFG_FEATURES="ss2022" CFG_VERSION="1.14.9"
+rm -f "${BIN_PATH}"
+check_updates >"${TMP}/check.log" 2>&1
+[ "${UPD_SCRIPT_STATE}" = "update" ] && [ "${UPD_SINGBOX_STATE}" = "update" ] \
+    && [ "${UPD_NGINX_STATE}" = "update" ] \
+    && [ "${UPD_SELECTABLE[*]}" = "script singbox nginx" ] \
+    && ok "统一检查三项可更新" \
+    || bad "统一检查三项: ${UPD_SCRIPT_STATE}/${UPD_SINGBOX_STATE}/${UPD_NGINX_STATE} ${UPD_SELECTABLE[*]}"
+TABLE_OUT="$(print_update_table)"
+printf '%s' "${TABLE_OUT}" | grep -q '\[1\] 脚本.*2.2.0 -> 9.9.9.*可更新' \
+    && printf '%s' "${TABLE_OUT}" | grep -q '\[3\] nginx.*1.24.0-2ubuntu7 -> 1.26.3-3ubuntu1.*可更新' \
+    && ok "更新对照表编号与版本" || bad "更新对照表: ${TABLE_OUT}"
+# 纯中转机无 nginx：显示未安装/跳过且不可选
+: > "${TMP}/nginx-absent"
+check_updates >"${TMP}/check2.log" 2>&1
+[ "${UPD_NGINX_STATE}" = "not-installed" ] \
+    && [ "${UPD_SELECTABLE[*]}" = "script singbox" ] \
+    && print_update_table | grep -q 'nginx.*未安装（跳过）' \
+    && ok "无 nginx 显示未安装跳过" || bad "无 nginx 状态: ${UPD_NGINX_STATE}"
+rm -f "${TMP}/nginx-absent"
+
+# 菜单多选只更新 nginx（脚本/sing-box 已最新夹具）
+cat > "${TMP}/cur-install.sh" <<EOF
+#!/usr/bin/env bash
+SCRIPT_VERSION="${SCRIPT_VERSION}"
+EOF
+printf '{"tag_name":"v1.14.9"}' > "${TMP}/release-cur.json"
+export SINGBOX_LITE_UPDATE_URL="file://${TMP}/cur-install.sh"
+export SINGBOX_LITE_GITHUB_API="file://${TMP}/release-cur.json"
+printf '1.24.0-2ubuntu7' > "${TMP}/nginx-ver"
+: > "${TMP}/apt.log"
+mkdir -p "$(dirname "${BIN_PATH}")" "${UNIT_DIR}"
+printf '#!/bin/sh\necho "sing-box version 1.14.9"\n' > "${BIN_PATH}"
+chmod +x "${BIN_PATH}"
+: > "${UNIT_DIR}/singbox-lite.service"
+CFG_FEATURES="ss2022" CFG_VERSION="1.14.9"
+write_env_file
+MENU_UPD_OUT="$(printf '1\ny\n' | menu_update 2>&1)"
+printf '%s' "${MENU_UPD_OUT}" | grep -q '更新完成: nginx 1.26.3-3ubuntu1' \
+    && grep -q 'apt-get install -y --only-upgrade nginx libnginx-mod-stream' "${TMP}/apt.log" \
+    && ok "菜单多选更新 nginx" || bad "菜单多选更新 nginx: ${MENU_UPD_OUT}"
+export PATH="${OLD_PATH}"
+unset SINGBOX_LITE_ALLOW_FILE_UPDATE SINGBOX_LITE_UPDATE_URL SINGBOX_LITE_GITHUB_API
+
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]
