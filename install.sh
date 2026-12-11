@@ -21,7 +21,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="2.0.0"
+SCRIPT_VERSION="2.0.1"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -841,9 +841,21 @@ load_input() {
     validate_cfg_domains
 }
 
-write_env_file() {
+ensure_etc_perms() {
+    # ETC_DIR 里有状态文件（含 Token）和 sing-box 配置/证书私钥。
+    # 服务用户只需穿过目录读自己的 config.json 与私钥，不能列目录：
+    # root:singboxlite 710；状态文件本身 600 root，服务用户读不到。
     mkdir -p "${ETC_DIR}"
-    chmod 700 "${ETC_DIR}"
+    if [ -z "${PREFIX}" ] && id "${SERVICE_USER}" >/dev/null 2>&1; then
+        chgrp "${SERVICE_USER}" "${ETC_DIR}" 2>/dev/null || true
+        chmod 710 "${ETC_DIR}"
+    else
+        chmod 700 "${ETC_DIR}"
+    fi
+}
+
+write_env_file() {
+    ensure_etc_perms
     local tmp="${ENV_PATH}.tmp"
     umask 077
     cat > "${tmp}" <<EOF
@@ -3296,7 +3308,8 @@ cmd_install() {
     mkdir -p "${OPT_DIR}/bin" "${ETC_DIR}" "${OUTBOUNDS_DIR}" \
         "${CREDENTIALS_DIR}" "${WEB_ROOT}" "${LOG_DIR}" "${CACHE_DIR}" \
         "${UNIT_DIR}" "${PREFIX}/run" "$(dirname "${SHORTCUT_PATH}")"
-    chmod 700 "${ETC_DIR}" "${OUTBOUNDS_DIR}" "${CREDENTIALS_DIR}"
+    ensure_etc_perms
+    chmod 700 "${OUTBOUNDS_DIR}" "${CREDENTIALS_DIR}"
     chmod 755 "${WEB_ROOT}" "${LOG_DIR}" "${CACHE_DIR}"
     chown "${SERVICE_USER}:${SERVICE_USER}" "${LOG_DIR}" "${CACHE_DIR}" 2>/dev/null || true
     install -m 0755 "${TMP_DIR}/sing-box" "${BIN_PATH}"
