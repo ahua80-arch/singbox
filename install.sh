@@ -21,7 +21,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="2.0.7"
+SCRIPT_VERSION="2.0.8"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -2277,6 +2277,13 @@ node_name() {
 }
 
 print_client_info() {
+    # $1: links（默认，只链接）| yaml（只 Clash YAML）|
+    #     outbound（只中转 JSON）| all（全部，存 nodes.txt 用）
+    local mode="${1:-links}"
+    case "${mode}" in
+        links|yaml|outbound|all) ;;
+        *) die "未知显示模式: ${mode}（可选 links/yaml/outbound/all）。" ;;
+    esac
     local links="" yaml="" group_names=""
     local name proto addr suffix display
     # 直连协议：地址用本机 v4/v6，SNI/Host 仍为域名。
@@ -2412,26 +2419,30 @@ vless://${cdn_uuid}@${CFG_CDN_PREFERRED_DOMAIN}:443?encryption=none&security=tls
         done
     fi
 
-    cat <<EOF
+    if [ "${mode}" = "links" ] || [ "${mode}" = "all" ]; then
+        cat <<EOF
 
 ==================== 节点池 ====================
 功能: ${CFG_FEATURES}
 出站绑定:
 EOF
-    for name in $(all_outbound_names); do
-        printf '  %s -> %s\n' "${name}" "$(outbound_bindings "${name}")"
-    done
-    printf '只列实际绑定的组合；选哪个节点，流量就从哪个出站出去。\n'
-    printf '服务器地址为本机 IP（v4/v6 分开出节点），SNI/Host 为域名。\n'
-    feature_enabled camo && printf '伪装站: https://%s/\n' "${CFG_CAMO_DOMAIN}"
-    feature_enabled reality && printf 'Reality SNI: %s（域名能不能用请导入节点实测）\n' "${CFG_REALITY_TARGET}"
-    if feature_enabled cdn; then
-        printf 'CDN 节点: %s:443（优选域名，SNI/Host 为 %s；回源端口 %s）\n' \
-            "${CFG_CDN_PREFERRED_DOMAIN}" "${CFG_CDN_DOMAIN}" "${CFG_CDN_ORIGIN_PORT}"
+        for name in $(all_outbound_names); do
+            printf '  %s -> %s\n' "${name}" "$(outbound_bindings "${name}")"
+        done
+        printf '只列实际绑定的组合；选哪个节点，流量就从哪个出站出去。\n'
+        printf '服务器地址为本机 IP（v4/v6 分开出节点），SNI/Host 为域名。\n'
+        feature_enabled camo && printf '伪装站: https://%s/\n' "${CFG_CAMO_DOMAIN}"
+        feature_enabled reality && printf 'Reality SNI: %s（域名能不能用请导入节点实测）\n' "${CFG_REALITY_TARGET}"
+        if feature_enabled cdn; then
+            printf 'CDN 节点: %s:443（优选域名，SNI/Host 为 %s；回源端口 %s）\n' \
+                "${CFG_CDN_PREFERRED_DOMAIN}" "${CFG_CDN_DOMAIN}" "${CFG_CDN_ORIGIN_PORT}"
+        fi
     fi
-    cat <<EOF
-
---- 节点链接 ---${links}
+    if [ "${mode}" = "links" ] || [ "${mode}" = "all" ]; then
+        printf '\n--- 节点链接 ---%s\n' "${links}"
+    fi
+    if [ "${mode}" = "yaml" ] || [ "${mode}" = "all" ]; then
+        cat <<EOF
 
 --- Clash Verge (Mihomo) YAML 片段 ---
 proxies:${yaml}
@@ -2439,13 +2450,22 @@ proxy-groups:
   - name: Singbox-Lite
     type: select
     proxies:${group_names}
+EOF
+    fi
+    if [ "${mode}" = "all" ]; then
+        cat <<'EOF'
 
 导入说明:
 - Clash Verge: YAML 片段加进配置（Mihomo 需较新版本）。
 - v2rayN / Shadowrocket / Anywhere: 导入节点链接（需较新版本）。
 - 地址用 IP、SNI 用域名，做链式代理时不用解析入口域名。
 EOF
-    if feature_enabled ss2022; then
+    fi
+    if [ "${mode}" = "outbound" ] && ! feature_enabled ss2022; then
+        printf '\n未启用 SS2022，无中转 outbound JSON。\n'
+    fi
+    if { [ "${mode}" = "outbound" ] || [ "${mode}" = "all" ]; } \
+        && feature_enabled ss2022; then
         printf '\n--- 中转 outbound JSON（复制到入口机，add-outbound 时选绑定节点）---\n'
         for name in $(bound_outbounds_for ss2022); do
             local variant addr suffix
@@ -2468,12 +2488,15 @@ EOF
             done
         done
     fi
+    if [ "${mode}" = "links" ]; then
+        printf '\nClash YAML 用 singbox show yaml，中转 outbound JSON 用 singbox show outbound。\n'
+    fi
     printf '====================================================\n'
 }
 
 save_client_info() {
     mkdir -p "${ETC_DIR}"
-    print_client_info > "${NODES_PATH}.tmp"
+    print_client_info all > "${NODES_PATH}.tmp"
     chmod 600 "${NODES_PATH}.tmp"
     mv "${NODES_PATH}.tmp" "${NODES_PATH}"
 }
@@ -3457,12 +3480,53 @@ require_installed() {
 }
 
 cmd_show() {
+    # $1: 空/links（默认）| yaml | outbound | all
+    local mode="${1:-links}"
+    case "${mode}" in
+        links|yaml|outbound|all) ;;
+        *) die "用法: $0 show [links|yaml|outbound|all]" ;;
+    esac
     require_root
     is_installed || die "尚未安装。先运行: $0 install"
     read_env_file
-    status_summary
-    print_client_info
-    firewall_reminder
+    if [ "${mode}" = "links" ] || [ "${mode}" = "all" ]; then
+        status_summary
+    fi
+    print_client_info "${mode}"
+    if [ "${mode}" = "links" ] || [ "${mode}" = "all" ]; then
+        firewall_reminder
+    fi
+}
+
+menu_show_nodes() {
+    while :; do
+        cat <<'EOF'
+
+查看现有节点:
+  1) 节点链接
+  2) Clash YAML
+EOF
+        if feature_enabled ss2022; then
+            printf '  3) 中转 outbound JSON\n'
+        fi
+        printf '  0) 返回\n'
+        local choice=""
+        printf '选择: '
+        read -r choice || true
+        case "${choice}" in
+            1) print_client_info links; firewall_reminder ;;
+            2) print_client_info yaml ;;
+            3)
+                if feature_enabled ss2022; then
+                    print_client_info outbound
+                else
+                    printf '输入不合法，请重选。\n'
+                fi
+                ;;
+            0|'') return 0 ;;
+            *) printf '输入不合法，请重选。\n' ;;
+        esac
+    done
 }
 
 cmd_add_outbound() {
@@ -4487,7 +4551,7 @@ EOF
         printf '选择: '
         read -r choice || true
         case "${choice}" in
-            1) print_client_info; firewall_reminder ;;
+            1) menu_show_nodes ;;
             2) menu_update ;;
             3) menu_modify ;;
             4) cmd_uninstall; return 0 ;;
@@ -4549,7 +4613,8 @@ singbox-lite ${SCRIPT_VERSION}: 全二进制轻量版（sing-box + nginx），�
                                         安装（默认协议全不选，至少选一个协议）
   ./install.sh install-relay [端口] [--yes]
                                         中转机 = install --with ss2022
-  ./install.sh show                     查看现有节点与健康状态
+  ./install.sh show [links|yaml|outbound|all]
+                                        查看节点（默认只链接；yaml/outbound/all 按需）
   ./install.sh update [--yes]           更新 sing-box（官方源校验）
   ./install.sh update-script [--yes]    更新脚本本身（${DEFAULT_UPDATE_URL}）
   ./install.sh uninstall [--yes] [--delete-dns] [--keep-cert]
@@ -4582,8 +4647,13 @@ main() {
     local cmd="" cmd_arg="" cmd_arg2="" cmd_arg3=""
     while [ $# -gt 0 ]; do
         case "$1" in
-            install|update|update-script|uninstall|show|list-outbounds|ddns|renew-cert|repair)
+            install|update|update-script|uninstall|list-outbounds|ddns|renew-cert|repair)
                 cmd="$1" ;;
+            show)
+                cmd="$1"
+                if [ $# -ge 2 ]; then
+                    case "$2" in --*) ;; *) shift; cmd_arg="$1" ;; esac
+                fi ;;
             install-relay)
                 cmd="install"
                 WITH_FEATURES="ss2022"
@@ -4679,7 +4749,7 @@ main() {
         update-script) cmd_update_script ;;
         uninstall) cmd_uninstall ;;
         repair) cmd_repair ;;
-        show) cmd_show ;;
+        show) cmd_show "${cmd_arg}" ;;
         enable) cmd_enable "${cmd_arg}" ;;
         disable) cmd_disable "${cmd_arg}" ;;
         add-outbound) cmd_add_outbound "${cmd_arg}" "${cmd_arg2}" ;;

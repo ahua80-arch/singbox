@@ -248,12 +248,36 @@ if printf '%s' "${INFO}" | grep -q 'CDN-relay-hk'; then
 else
     ok "未绑定 CDN 不出现"
 fi
-printf '%s' "${INFO}" | grep -q 'server: 203.0.113.10' \
-    && printf '%s' "${INFO}" | grep -q 'server: cf.877774.xyz' \
+YAML_INFO="$(print_client_info yaml)"
+printf '%s' "${YAML_INFO}" | grep -q 'server: 203.0.113.10' \
+    && printf '%s' "${YAML_INFO}" | grep -q 'server: cf.877774.xyz' \
     && ok "Clash YAML 地址 IP/CDN 优选域名" || bad "Clash YAML 地址"
+# 显示分层：links 默认不含 YAML，yaml 不含链接行，outbound 未启用 SS2022 时提示
+if printf '%s' "${INFO}" | grep -q 'proxies:'; then
+    bad "links 模式不应含 YAML proxies:"
+else
+    ok "links 模式不含 YAML"
+fi
+printf '%s' "${INFO}" | grep -q 'singbox show yaml' \
+    && ok "links 模式提示按需显示命令" || bad "links 模式提示按需显示命令"
+printf '%s' "${YAML_INFO}" | grep -q 'proxies:' \
+    && ok "yaml 模式含 proxies:" || bad "yaml 模式含 proxies:"
+if printf '%s' "${YAML_INFO}" | grep -qE '^(vless|anytls|hysteria2|ss)://'; then
+    bad "yaml 模式不应含节点链接行"
+else
+    ok "yaml 模式不含节点链接"
+fi
+print_client_info outbound | grep -q '未启用 SS2022' \
+    && ok "outbound 模式未启用 SS2022 提示" || bad "outbound 模式未启用 SS2022 提示"
+ALL_INFO="$(print_client_info all)"
+printf '%s' "${ALL_INFO}" | grep -q 'proxies:' \
+    && printf '%s' "${ALL_INFO}" | grep -q 'vless://' \
+    && ok "all 模式含链接与 YAML" || bad "all 模式含链接与 YAML"
 save_client_info
 [ "$(stat -c '%a' "${NODES_PATH}")" = "600" ] \
     && ok "节点结果文件 600" || bad "节点结果文件 600"
+grep -q 'proxies:' "${NODES_PATH}" && grep -q 'vless://' "${NODES_PATH}" \
+    && ok "nodes.txt 保存全量" || bad "nodes.txt 保存全量"
 
 # ---- nginx 配置 + 伪装站 ----
 if ! nginx_stream_module_line >/dev/null 2>&1; then
@@ -592,10 +616,12 @@ if prompt_token_and_zones < "${TMP}/token-input.txt" >/dev/null 2>&1; then
     TOKEN_OK=1
 fi
 [ "${TOKEN_OK}" = "1" ] && ok "交互输入 Token 验证列域名" || bad "交互输入 Token"
-# 已安装菜单第一项查看节点（选 1 后退出）
+# 已安装菜单第一项查看节点（进子菜单选链接，再返回退出）
 write_env_file
-MENU_OUT="$(printf '1\n0\n' | menu_installed 2>&1)"
+MENU_OUT="$(printf '1\n1\n0\n0\n' | menu_installed 2>&1)"
 printf '%s' "${MENU_OUT}" | grep -q '1) 查看现有节点' \
+    && printf '%s' "${MENU_OUT}" | grep -q '1) 节点链接' \
+    && printf '%s' "${MENU_OUT}" | grep -q '2) Clash YAML' \
     && printf '%s' "${MENU_OUT}" | grep -q '节点池' \
     && ok "已安装菜单第一项查看现有节点" || bad "已安装菜单第一项查看现有节点"
 
