@@ -329,6 +329,17 @@ grep -q 'it-helpdesk@example.com' "${TMP}/www/index.html" \
     && ok "伪装站页脚邮箱用主域名后缀" || bad "伪装站页脚邮箱用主域名后缀"
 grep -q 'noindex' "${TMP}/www/index.html" \
     && ok "伪装站 noindex" || bad "伪装站 noindex"
+grep -q '<svg' "${TMP}/www/index.html" \
+    && grep -q 'hero-art' "${TMP}/www/index.html" \
+    && grep -q '<svg' "${TMP}/www/404.html" \
+    && grep -q 'sysgrid' "${TMP}/www/systems.html" \
+    && ok "伪装站内联 SVG 插画与图标" || bad "伪装站内联 SVG 插画与图标"
+if grep -qE 'src="http|href="http|url\(http|@import' \
+        "${TMP}/www/index.html" "${TMP}/www/assets/style.css"; then
+    bad "伪装站不应引用外部资源"
+else
+    ok "伪装站无外部资源"
+fi
 if grep -qE 'action=|fetch\(|XMLHttpRequest|sendBeacon' \
         "${TMP}/www/index.html" "${TMP}/www/assets/app.js"; then
     bad "登录框不应收集/传输凭据"
