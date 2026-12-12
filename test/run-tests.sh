@@ -2284,5 +2284,173 @@ bash "${TMP}/uninstall-driver.sh" "${UN_TMP}" "${SCRIPT_DIR}" 0 >/dev/null 2>&1
 kill "${WARP_MOCK_PID}" 2>/dev/null; WARP_MOCK_PID=""
 
 
+# ---- v2.4.2 doctor / test-nodes / logs ----
+CFG_FEATURES="reality,anytls,hy2,cdn,ss2022,camo"
+CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.com"; CFG_SEPARATE_CAMO_ZONE=0
+CFG_CAMO_DOMAIN="www.example.com"; CFG_CDN_DOMAIN="cdn.example.com"
+CFG_PORT=443; CFG_ANYTLS_PORT=8443; CFG_CDN_ORIGIN_PORT=23456
+CFG_SS_PORT=23457; CFG_PUBLIC_IPV4="203.0.113.10"; CFG_PUBLIC_IPV6=""
+CFG_NODE_NAME_PREFIX="hk1"; CFG_WARP_ENABLED=0; CFG_WARP_READY=0
+CFG_TOKEN="test-token-dummy"
+gen_credentials direct all
+gen_credentials relay-hk "anytls,hy2"
+write_env_file
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "${KEY_PATH}" -out "${CERT_PATH}" -days 365 \
+    -subj "/CN=www.example.com" >/dev/null 2>&1
+printf '%s 正常 IPv4=203.0.113.10\n' "$(date '+%Y-%m-%d %H:%M:%S')" > "${DDNS_STATUS_PATH}"
+printf '%s 正常（已检查）\n' "$(date '+%Y-%m-%d %H:%M:%S')" > "${RENEW_STATUS_PATH}"
+# 假 sing-box 客户端：check 通过；run 时监听配置里的 socks 端口
+cat > "${TMP}/fake-sing-box-client" <<'STUB'
+#!/bin/sh
+if [ "$1" = "check" ]; then exit 0; fi
+if [ "$1" = "generate" ] && [ "$2" = "uuid" ]; then
+    cat /proc/sys/kernel/random/uuid; exit 0
+fi
+if [ "$1" = "run" ]; then
+    port="$(sed -n 's/.*"listen_port": \([0-9]*\).*/\1/p' "$3" | head -n 1)"
+    exec python3 -c 'import socket,sys,time
+s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+s.bind(("127.0.0.1",int(sys.argv[1]))); s.listen(1); time.sleep(30)' "${port}"
+fi
+exit 0
+STUB
+chmod +x "${TMP}/fake-sing-box-client"
+BIN_PATH="${TMP}/fake-sing-box-client"
+systemctl() {
+    if [ "$1" = "is-active" ]; then printf 'active\n'; return 0; fi
+    return 0
+}
+curl() {
+    case "$*" in
+        *socks5-hostname*) printf '203.0.113.99' ;;
+        *--resolve*) printf '200' ;;
+        *) return 1 ;;
+    esac
+}
+cf_api_raw() {
+    case "$2" in
+        /zones\?name=*) printf '{"success":true,"result":[{"id":"zone123"}]}' ;;
+        *dns_records*) printf '{"success":true,"result":[{"type":"A","proxied":true}]}' ;;
+        *) return 1 ;;
+    esac
+}
+port_in_use() { return 0; }
+udp_port_in_use() { return 0; }
+DOCTOR_OUT="$(doctor_run 2>&1)"; DOCTOR_RC=$?
+if [ "${DOCTOR_RC}" -eq 0 ] \
+    && printf '%s' "${DOCTOR_OUT}" | grep -q '✓ sing-box 服务' \
+    && printf '%s' "${DOCTOR_OUT}" | grep -q '✓ AnyTLS 端口：8443/TCP' \
+    && printf '%s' "${DOCTOR_OUT}" | grep -q '✓ Hy2 端口：443/UDP' \
+    && printf '%s' "${DOCTOR_OUT}" | grep -q '✓ 主证书：剩余' \
+    && printf '%s' "${DOCTOR_OUT}" | grep -q '✓ DDNS 最近结果' \
+    && printf '%s' "${DOCTOR_OUT}" | grep -q '✓ 伪装域名黄云' \
+    && printf '%s' "${DOCTOR_OUT}" | grep -q '✓ CDN 域名黄云' \
+    && printf '%s' "${DOCTOR_OUT}" | grep -q '✓ 伪装站：本地 HTTPS 200' \
+    && printf '%s' "${DOCTOR_OUT}" | grep -q '汇总: ✓'; then
+    ok "doctor 全项通过汇总"
+else bad "doctor 全项通过 rc=${DOCTOR_RC}"; printf '%s\n' "${DOCTOR_OUT}"; fi
+# doctor 有 ✗ 时退出码非零
+port_in_use() { [ "$1" != "8443" ]; }
+DOCTOR_OUT="$(doctor_run 2>&1)"; DOCTOR_RC=$?
+if [ "${DOCTOR_RC}" -ne 0 ] \
+    && printf '%s' "${DOCTOR_OUT}" | grep -q '✗ AnyTLS 端口：8443/TCP 未监听'; then
+    ok "doctor 失败项退出码非零"
+else bad "doctor 失败退出码 rc=${DOCTOR_RC}"; fi
+# 恢复真实 port_in_use（test-nodes 选空闲端口要用）
+port_in_use() {
+    if command -v ss >/dev/null 2>&1; then
+        ss -tlnH 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]$1\$"
+        return $?
+    fi
+    return 1
+}
+udp_port_in_use() {
+    if command -v ss >/dev/null 2>&1; then
+        ss -ulnH 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]$1\$"
+        return $?
+    fi
+    return 1
+}
+# 证书临期警告
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "${TMP}/short-key.pem" -out "${TMP}/short-cert.pem" -days 1 \
+    -subj "/CN=www.example.com" >/dev/null 2>&1
+DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
+DOCTOR_CERT_OUT="$(doctor_cert "${TMP}/short-cert.pem" 测试证书)"
+printf '%s' "${DOCTOR_CERT_OUT}" | grep -q '⚠ 测试证书：剩余' \
+    && ok "doctor 证书临期警告" || bad "doctor 证书临期: ${DOCTOR_CERT_OUT}"
+# WARP 启用时经出口查 IP
+CFG_WARP_ENABLED=1; CFG_WARP_READY=1; CFG_WARP_MODE="manual"
+CFG_WARP_DOMAINS="example.org"
+DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
+DOCTOR_WARP_OUT="$(doctor_warp)"
+printf '%s' "${DOCTOR_WARP_OUT}" | grep -q '✓ WARP：.*出口 IP 203.0.113.99' \
+    && ok "doctor WARP 出口连通" || bad "doctor WARP: ${DOCTOR_WARP_OUT}"
+CFG_WARP_ENABLED=0; CFG_WARP_READY=0
+# 节点自测：全协议 + 绑定中转组合，出口 IP/耗时，不回显凭据
+TEST_PW="$(cred_field direct anytls_password)"
+TEST_NODES_OUT="$(test_nodes_run 2>&1)"; TEST_NODES_RC=$?
+if [ "${TEST_NODES_RC}" -eq 0 ] \
+    && printf '%s' "${TEST_NODES_OUT}" | grep -q '✓ hk1-Reality-direct-v4：通，出口 IP 203.0.113.99' \
+    && printf '%s' "${TEST_NODES_OUT}" | grep -q '✓ hk1-AnyTLS-relay-hk-v4' \
+    && printf '%s' "${TEST_NODES_OUT}" | grep -q '✓ hk1-Hy2-relay-hk-v4' \
+    && printf '%s' "${TEST_NODES_OUT}" | grep -q '✓ hk1-CDN-direct' \
+    && printf '%s' "${TEST_NODES_OUT}" | grep -q '✓ hk1-SS2022-direct-v4' \
+    && printf '%s' "${TEST_NODES_OUT}" | grep -q '汇总: 7/7 个节点通' \
+    && ! printf '%s' "${TEST_NODES_OUT}" | grep -qF "${TEST_PW}"; then
+    ok "test-nodes 全节点通且不回显凭据"
+else bad "test-nodes rc=${TEST_NODES_RC}"; printf '%s\n' "${TEST_NODES_OUT}"; fi
+# 客户端 outbound JSON 各协议合法
+for p in reality anytls hy2 ss2022 cdn; do
+    node_client_outbound_json "${p}" direct 203.0.113.10 \
+        | jq -e '.tag == "proxy" and .server_port > 0' >/dev/null \
+        || bad "node_client_outbound_json ${p}"
+done
+ok "node_client_outbound_json 五协议合法"
+# 节点不通时汇总与退出码
+curl() { return 1; }
+TEST_NODES_OUT="$(test_nodes_run 2>&1)"; TEST_NODES_RC=$?
+if [ "${TEST_NODES_RC}" -ne 0 ] \
+    && printf '%s' "${TEST_NODES_OUT}" | grep -q '汇总: 0/7 个节点通'; then
+    ok "test-nodes 不通退出码非零"
+else bad "test-nodes 不通 rc=${TEST_NODES_RC}"; fi
+unset -f curl
+# logs 命令与菜单（mock journalctl）
+journalctl() { printf 'journalctl %s\n' "$*"; }
+LOGS_OUT="$(cmd_logs nginx 20)"
+printf '%s' "${LOGS_OUT}" | grep -q -- '-n 20 -u singbox-lite-nginx.service' \
+    && ok "logs nginx 指定行数" || bad "logs nginx: ${LOGS_OUT}"
+LOGS_OUT="$(cmd_logs timers)"
+printf '%s' "${LOGS_OUT}" | grep -q 'singbox-lite-ddns.service' \
+    && printf '%s' "${LOGS_OUT}" | grep -q 'singbox-lite-renew.service' \
+    && ok "logs timers 默认 50 行" || bad "logs timers: ${LOGS_OUT}"
+if (cmd_logs bogus) >/dev/null 2>&1; then bad "logs 拒绝非法目标"; else ok "logs 拒绝非法目标"; fi
+if (cmd_logs singbox 0) >/dev/null 2>&1; then bad "logs 拒绝 0 行"; else ok "logs 拒绝 0 行"; fi
+MENU_LOGS_OUT="$(printf '2\n20\n0\n' | menu_logs 2>&1)"
+printf '%s' "${MENU_LOGS_OUT}" | grep -q '1) sing-box' \
+    && printf '%s' "${MENU_LOGS_OUT}" | grep -q 'singbox-lite-nginx.service' \
+    && ok "日志菜单选项式" || bad "日志菜单"
+unset -f journalctl
+# 主菜单含 doctor/test-nodes/logs 入口，help 同步
+MENU_OUT="$(printf '0\n' | menu_installed 2>&1)"
+printf '%s' "${MENU_OUT}" | grep -q '5) 健康自检（doctor）' \
+    && printf '%s' "${MENU_OUT}" | grep -q '6) 节点连通性自测' \
+    && printf '%s' "${MENU_OUT}" | grep -q '7) 查看日志' \
+    && ok "主菜单 doctor/test-nodes/logs 入口" || bad "主菜单新入口"
+HELP_OUT="$(usage)"
+printf '%s' "${HELP_OUT}" | grep -q 'install.sh doctor' \
+    && printf '%s' "${HELP_OUT}" | grep -q 'install.sh test-nodes' \
+    && printf '%s' "${HELP_OUT}" | grep -q 'install.sh logs' \
+    && ok "help 含 doctor/test-nodes/logs" || bad "help 新命令"
+# 安装/修改完成提示：--yes 只提示不跑，抑制开关无输出
+ASSUME_YES=1
+OFFER_OUT="$(offer_test_nodes)"
+printf '%s' "${OFFER_OUT}" | grep -q 'singbox test-nodes' \
+    && ok "完成提示 test-nodes（--yes 不自动跑）" || bad "offer 提示"
+[ -z "$(SINGBOX_LITE_NO_TEST_NODES_PROMPT=1 offer_test_nodes)" ] \
+    && ok "offer 抑制开关" || bad "offer 抑制"
+ASSUME_YES=0
+
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]

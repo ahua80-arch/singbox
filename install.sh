@@ -27,7 +27,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="2.4.1"
+SCRIPT_VERSION="2.4.2"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -5357,6 +5357,7 @@ finish_change() {
     fi
     CHANGE_BACKUP=""
     save_client_info
+    offer_test_nodes
 }
 
 rollback_install() {
@@ -6445,6 +6446,7 @@ cmd_install() {
     log "安装完成。sing-box ${CFG_VERSION}，功能: ${CFG_FEATURES}。以后运行 singbox 进菜单。"
     print_client_info
     firewall_reminder
+    offer_test_nodes
 }
 
 # ---------- 出站管理 ----------
@@ -6481,6 +6483,578 @@ cmd_status() {
     is_installed || die "尚未安装。先运行: $0 install"
     read_env_file
     status_summary
+}
+
+# ---------- 健康自检 / 节点自测 / 日志 ----------
+# doctor 与 test-nodes 只读：临时客户端配置写在 mktemp 目录（0600），
+# 测完删除；输出只报节点名、出口 IP 与耗时，不回显任何凭据。
+
+DOCTOR_PASS=0
+DOCTOR_WARN=0
+DOCTOR_FAIL=0
+
+doctor_report() {
+    # $1 pass|warn|fail, $2 项目, $3 详情
+    case "$1" in
+        pass) DOCTOR_PASS=$((DOCTOR_PASS + 1)); printf '✓ %s：%s\n' "$2" "$3" ;;
+        warn) DOCTOR_WARN=$((DOCTOR_WARN + 1)); printf '⚠ %s：%s\n' "$2" "$3" ;;
+        *)    DOCTOR_FAIL=$((DOCTOR_FAIL + 1)); printf '✗ %s：%s\n' "$2" "$3" ;;
+    esac
+}
+
+doctor_service() {
+    # $1 unit, $2 显示名, $3 是否必需（1/0）
+    local state
+    state="$(systemctl is-active "$1" 2>/dev/null || printf '未知')"
+    if [ "${state}" = "active" ]; then
+        doctor_report pass "$2" "active"
+    elif [ "$3" = "1" ]; then
+        doctor_report fail "$2" "状态 ${state}（journalctl -u $1 查看）"
+    else
+        doctor_report pass "$2" "未启用（当前功能不需要）"
+    fi
+}
+
+doctor_port() {
+    # $1 tcp|udp, $2 端口, $3 显示名
+    if [ -z "$2" ]; then
+        doctor_report fail "$3" "端口未配置"
+    elif [ "$1" = "udp" ]; then
+        if udp_port_in_use "$2"; then
+            doctor_report pass "$3" "$2/UDP 监听中"
+        else
+            doctor_report fail "$3" "$2/UDP 未监听"
+        fi
+    elif port_in_use "$2"; then
+        doctor_report pass "$3" "$2/TCP 监听中"
+    else
+        doctor_report fail "$3" "$2/TCP 未监听"
+    fi
+}
+
+doctor_cert() {
+    # $1 证书路径, $2 显示名
+    local end epoch now days
+    if [ ! -f "$1" ]; then
+        doctor_report fail "$2" "证书文件不存在: $1"
+        return 0
+    fi
+    end="$(cert_enddate "$1")"
+    epoch="$(date -d "${end}" +%s 2>/dev/null || printf '')"
+    if [ -z "${epoch}" ]; then
+        doctor_report fail "$2" "无法解析到期时间（${end:-未知}）"
+        return 0
+    fi
+    now="$(date +%s)"
+    days=$(( (epoch - now) / 86400 ))
+    if [ "${days}" -lt 0 ]; then
+        doctor_report fail "$2" "已过期（${end}）"
+    elif [ "${days}" -le 30 ]; then
+        doctor_report warn "$2" "剩余 ${days} 天（${end}），续期定时器应自动处理"
+    else
+        doctor_report pass "$2" "剩余 ${days} 天（${end}）"
+    fi
+}
+
+doctor_status_file() {
+    # $1 状态文件, $2 显示名, $3 是否必需
+    local content mtime age
+    if [ "$3" != "1" ]; then
+        doctor_report pass "$2" "未启用（当前功能不需要）"
+        return 0
+    fi
+    if [ ! -f "$1" ]; then
+        doctor_report warn "$2" "暂无记录（定时器尚未运行）"
+        return 0
+    fi
+    content="$(cat "$1" 2>/dev/null || true)"
+    mtime="$(stat -c %Y "$1" 2>/dev/null || printf '0')"
+    age=$(( $(date +%s) - mtime ))
+    case "${content}" in
+        *失败*) doctor_report fail "$2" "${content}" ;;
+        *)
+            if [ "${age}" -gt 172800 ]; then
+                doctor_report warn "$2" "上次记录超过 2 天：${content}"
+            else
+                doctor_report pass "$2" "${content}"
+            fi
+            ;;
+    esac
+}
+
+doctor_cf_zone_id() {
+    # $1 zone 名；只读查询，失败返回空（不 die，doctor 继续其它项）
+    local resp
+    resp="$(cf_api_raw GET "/zones?name=$(url_encode "$1")" 2>/dev/null)" || return 1
+    printf '%s' "${resp}" | jq -r '.result[0].id // empty' 2>/dev/null
+}
+
+doctor_yellow_cloud_one() {
+    # $1 域名, $2 zone 名, $3 期望 proxied(true/false), $4 显示名
+    local zone_id resp records total proxied_count
+    zone_id="$(doctor_cf_zone_id "$2")"
+    if [ -z "${zone_id}" ]; then
+        doctor_report warn "$4黄云" "查不到 zone $2，无法核实"
+        return 0
+    fi
+    resp="$(cf_api_raw GET "/zones/${zone_id}/dns_records?name=$(url_encode "$1")&per_page=100" 2>/dev/null)" || {
+        doctor_report warn "$4黄云" "Cloudflare API 查询失败，无法核实"
+        return 0
+    }
+    records="$(printf '%s' "${resp}" | jq -c '[.result[] | select(.type == "A" or .type == "AAAA")]' 2>/dev/null || printf '[]')"
+    total="$(printf '%s' "${records}" | jq 'length' 2>/dev/null || printf '0')"
+    proxied_count="$(printf '%s' "${records}" | jq '[.[] | select(.proxied == true)] | length' 2>/dev/null || printf '0')"
+    if [ "${total}" = "0" ]; then
+        doctor_report fail "$4黄云" "${1} 没有 A/AAAA 记录"
+    elif [ "$3" = "true" ] && [ "${proxied_count}" = "${total}" ]; then
+        doctor_report pass "$4黄云" "${1} 已橙云（${total} 条记录）"
+    elif [ "$3" = "false" ] && [ "${proxied_count}" = "0" ]; then
+        doctor_report pass "$4黄云" "${1} 灰云（主端口非 443 时为预期）"
+    else
+        doctor_report warn "$4黄云" "${1} proxied 状态与预期不一致（橙云 ${proxied_count}/${total}，期望 $3），运行 singbox ddns 同步"
+    fi
+}
+
+doctor_yellow_cloud() {
+    if ! needs_cf_cert; then
+        doctor_report pass "黄云状态" "无域名功能，不需要"
+        return 0
+    fi
+    if [ -z "${CFG_TOKEN}" ]; then
+        doctor_report warn "黄云状态" "无 Cloudflare Token，无法核实"
+        return 0
+    fi
+    if feature_enabled camo && [ -n "${CFG_CAMO_DOMAIN}" ]; then
+        local camo_zone="${CFG_CAMO_ZONE:-${CFG_ZONE}}"
+        doctor_yellow_cloud_one "${CFG_CAMO_DOMAIN}" "${camo_zone}" \
+            "$(domain_proxied)" "伪装域名"
+    fi
+    if feature_enabled cdn && [ -n "${CFG_CDN_DOMAIN}" ]; then
+        doctor_yellow_cloud_one "${CFG_CDN_DOMAIN}" "${CFG_ZONE}" "true" "CDN 域名"
+    fi
+}
+
+ip_query_via_socks() {
+    # $1 本地 socks 端口；依次试多个 IP 查询服务，输出出口 IP。
+    local port="$1" url ip
+    for url in https://api.ipify.org https://icanhazip.com https://ifconfig.me/ip; do
+        ip="$(curl -fsS --noproxy '*' --socks5-hostname "127.0.0.1:${port}" \
+            --connect-timeout 3 --max-time "${SINGBOX_LITE_TEST_TIMEOUT:-8}" \
+            "${url}" 2>/dev/null | tr -d '[:space:]' || true)"
+        if validate_ipv4 "${ip}" || validate_ipv6 "${ip}"; then
+            printf '%s' "${ip}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+run_temp_singbox_client() {
+    # $1 客户端配置路径, $2 socks 端口。启动临时 sing-box 客户端，
+    # 等 socks 监听后查出口 IP；输出 IP。无论成败都杀掉临时进程。
+    local config="$1" port="$2" pid="" i=0 ip=""
+    [ -x "${BIN_PATH}" ] || return 1
+    "${BIN_PATH}" check -c "${config}" >/dev/null 2>&1 || return 1
+    "${BIN_PATH}" run -c "${config}" >/dev/null 2>&1 &
+    pid=$!
+    while [ "${i}" -lt 25 ]; do
+        kill -0 "${pid}" 2>/dev/null || break
+        port_in_use "${port}" && break
+        i=$((i + 1)); sleep 0.2
+    done
+    if kill -0 "${pid}" 2>/dev/null && port_in_use "${port}"; then
+        ip="$(ip_query_via_socks "${port}" || true)"
+    fi
+    kill "${pid}" 2>/dev/null || true
+    wait "${pid}" 2>/dev/null || true
+    [ -n "${ip}" ] || return 1
+    printf '%s' "${ip}"
+}
+
+warp_egress_ip() {
+    # 经 WARP endpoint 查出口 IP（临时客户端，只读）。输出 IP 或失败。
+    make_tmp
+    local dir port config
+    dir="$(mktemp -d "${TMP_DIR}/warp-doctor.XXXXXX")" || return 1
+    chmod 700 "${dir}"
+    port="$(pick_free_port 20000 59999 tcp)" || { rm -rf "${dir}"; return 1; }
+    config="${dir}/client.json"
+    cat > "${config}" <<EOF
+{
+  "log": { "level": "error" },
+  "inbounds": [
+    { "type": "socks", "tag": "socks-in", "listen": "127.0.0.1", "listen_port": ${port} }
+  ],
+  "outbounds": [
+    { "type": "direct", "tag": "direct" }
+  ],
+  "endpoints": [
+    $(warp_endpoint_json)
+  ],
+  "route": { "final": "warp" }
+}
+EOF
+    chmod 600 "${config}"
+    local ip
+    ip="$(run_temp_singbox_client "${config}" "${port}" || true)"
+    rm -rf "${dir}"
+    [ -n "${ip}" ] || return 1
+    printf '%s' "${ip}"
+}
+
+doctor_warp() {
+    if [ "${CFG_WARP_ENABLED}" != "1" ]; then
+        doctor_report pass "WARP" "未启用（可选功能）"
+        return 0
+    fi
+    if ! warp_active; then
+        doctor_report fail "WARP" "已启用但未就绪（凭据缺失或注册未成功，运行 singbox warp rebuild）"
+        return 0
+    fi
+    local ip
+    ip="$(warp_egress_ip || true)"
+    if [ -n "${ip}" ]; then
+        doctor_report pass "WARP" "$(warp_mode_display) 出口连通，出口 IP ${ip}，分流域名 $(warp_domain_count) 个"
+    else
+        doctor_report fail "WARP" "$(warp_mode_display) 出口不通（握手/出口查询失败，可运行 singbox warp rebuild 重新注册）"
+    fi
+}
+
+doctor_resources() {
+    local avail_kb total_kb pct mem_kb
+    avail_kb="$(df -Pk / 2>/dev/null | awk 'NR==2 {print $4}')"
+    total_kb="$(df -Pk / 2>/dev/null | awk 'NR==2 {print $2}')"
+    case "${avail_kb}" in ''|*[!0-9]*) avail_kb=0 ;; esac
+    case "${total_kb}" in ''|*[!0-9]*|0) total_kb=1 ;; esac
+    pct=$((avail_kb * 100 / total_kb))
+    if [ "${avail_kb}" -lt 512000 ]; then
+        doctor_report fail "磁盘" "根分区剩余 $((avail_kb / 1024))MB（${pct}%），过低"
+    elif [ "${avail_kb}" -lt 2097152 ]; then
+        doctor_report warn "磁盘" "根分区剩余 $((avail_kb / 1024))MB（${pct}%）"
+    else
+        doctor_report pass "磁盘" "根分区剩余 $((avail_kb / 1024))MB（${pct}%）"
+    fi
+    mem_kb="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null || printf '0')"
+    case "${mem_kb}" in ''|*[!0-9]*) mem_kb=0 ;; esac
+    if [ "${mem_kb}" -lt 51200 ]; then
+        doctor_report fail "内存" "可用 $((mem_kb / 1024))MB，过低"
+    elif [ "${mem_kb}" -lt 153600 ]; then
+        doctor_report warn "内存" "可用 $((mem_kb / 1024))MB，偏紧"
+    else
+        doctor_report pass "内存" "可用 $((mem_kb / 1024))MB"
+    fi
+}
+
+doctor_run() {
+    DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
+    printf 'singbox-lite 健康自检（只读）\n'
+    doctor_service singbox-lite.service "sing-box 服务" 1
+    if needs_nginx; then
+        doctor_service singbox-lite-nginx.service "nginx 服务" 1
+    else
+        doctor_service singbox-lite-nginx.service "nginx 服务" 0
+    fi
+    if needs_cf_cert; then
+        doctor_service singbox-lite-ddns.timer "DDNS 定时器" 1
+        doctor_service singbox-lite-renew.timer "续期定时器" 1
+    else
+        doctor_service singbox-lite-ddns.timer "DDNS 定时器" 0
+        doctor_service singbox-lite-renew.timer "续期定时器" 0
+    fi
+    if needs_nginx; then
+        doctor_port tcp "${CFG_PORT}" "主端口（SNI 分流）"
+    fi
+    feature_enabled anytls && doctor_port tcp "${CFG_ANYTLS_PORT}" "AnyTLS 端口"
+    feature_enabled hy2 && doctor_port udp "${CFG_PORT}" "Hy2 端口"
+    if feature_enabled cdn; then
+        doctor_port tcp "${CFG_CDN_ORIGIN_PORT}" "CDN 回源端口"
+    fi
+    if feature_enabled ss2022; then
+        doctor_port tcp "${CFG_SS_PORT}" "SS2022 端口 TCP"
+        doctor_port udp "${CFG_SS_PORT}" "SS2022 端口 UDP"
+    fi
+    feature_enabled camo && doctor_port tcp "${HTTP_PORT}" "HTTP 跳转端口"
+    if needs_cf_cert; then
+        doctor_cert "${CERT_PATH}" "主证书"
+        if separate_camo_cert; then
+            doctor_cert "${CAMO_CERT_PATH}" "伪装证书"
+        fi
+    else
+        doctor_report pass "证书" "无域名功能，不需要"
+    fi
+    if needs_cf_cert; then
+        doctor_status_file "${DDNS_STATUS_PATH}" "DDNS 最近结果" 1
+        doctor_status_file "${RENEW_STATUS_PATH}" "续期最近结果" 1
+    else
+        doctor_status_file "${DDNS_STATUS_PATH}" "DDNS 最近结果" 0
+    fi
+    doctor_yellow_cloud
+    if feature_enabled camo; then
+        local code
+        code="$(curl -sS --noproxy '*' --connect-timeout 3 --max-time 8 \
+            --cacert "$(camo_cert_path)" \
+            --resolve "${CFG_CAMO_DOMAIN}:${CFG_PORT}:127.0.0.1" \
+            -o /dev/null -w '%{http_code}' \
+            "https://${CFG_CAMO_DOMAIN}:${CFG_PORT}/" 2>/dev/null || printf '000')"
+        if [ "${code}" = "200" ]; then
+            doctor_report pass "伪装站" "本地 HTTPS 200（${CFG_CAMO_DOMAIN}）"
+        else
+            doctor_report fail "伪装站" "本地 HTTPS 返回 ${code}（期望 200）"
+        fi
+    else
+        doctor_report pass "伪装站" "未启用"
+    fi
+    doctor_warp
+    doctor_resources
+    printf '汇总: ✓ %d 项，⚠ %d 项，✗ %d 项\n' \
+        "${DOCTOR_PASS}" "${DOCTOR_WARN}" "${DOCTOR_FAIL}"
+    [ "${DOCTOR_FAIL}" -eq 0 ]
+}
+
+cmd_doctor() {
+    require_root
+    is_installed || die "尚未安装。先运行: $0 install"
+    read_env_file
+    doctor_run
+}
+
+node_client_outbound_json() {
+    # $1 协议, $2 出站名, $3 服务器地址。输出 sing-box 客户端 outbound
+    # JSON（tag=proxy）。含凭据，调用方必须写入 0600 临时文件、不回显。
+    local proto="$1" name="$2" addr="$3"
+    case "${proto}" in
+        reality)
+            cat <<EOF
+{
+  "type": "vless", "tag": "proxy",
+  "server": "$(json_escape "${addr}")", "server_port": ${CFG_PORT},
+  "uuid": "$(json_escape "$(cred_field "${name}" uuid)")",
+  "flow": "xtls-rprx-vision",
+  "tls": {
+    "enabled": true,
+    "server_name": "$(json_escape "${CFG_REALITY_TARGET}")",
+    "utls": { "enabled": true, "fingerprint": "chrome" },
+    "reality": {
+      "enabled": true,
+      "public_key": "$(json_escape "${CFG_REALITY_PUBLIC_KEY}")",
+      "short_id": "$(json_escape "${CFG_REALITY_SHORT_ID}")"
+    }
+  }
+}
+EOF
+            ;;
+        anytls)
+            cat <<EOF
+{
+  "type": "anytls", "tag": "proxy",
+  "server": "$(json_escape "${addr}")", "server_port": ${CFG_ANYTLS_PORT},
+  "password": "$(json_escape "$(cred_field "${name}" anytls_password)")",
+  "tls": {
+    "enabled": true,
+    "server_name": "$(json_escape "${CFG_CAMO_DOMAIN}")",
+    "utls": { "enabled": true, "fingerprint": "chrome" }
+  }
+}
+EOF
+            ;;
+        hy2)
+            local obfs=""
+            if [ "${CFG_HY2_OBFS}" = "1" ] && [ -n "${CFG_HY2_OBFS_PASSWORD}" ]; then
+                obfs="\"obfs\": { \"type\": \"salamander\", \"password\": \"$(json_escape "${CFG_HY2_OBFS_PASSWORD}")\" },"
+            fi
+            cat <<EOF
+{
+  "type": "hysteria2", "tag": "proxy",
+  "server": "$(json_escape "${addr}")", "server_port": ${CFG_PORT},
+  "password": "$(json_escape "$(cred_field "${name}" hy2_password)")",
+  ${obfs}
+  "tls": {
+    "enabled": true,
+    "server_name": "$(json_escape "${CFG_CAMO_DOMAIN}")"
+  }
+}
+EOF
+            ;;
+        ss2022)
+            cat <<EOF
+{
+  "type": "shadowsocks", "tag": "proxy",
+  "server": "$(json_escape "${addr}")", "server_port": ${CFG_SS_PORT},
+  "method": "2022-blake3-aes-128-gcm",
+  "password": "$(json_escape "${CFG_SS_SERVER_PSK}:$(cred_field "${name}" ss_user_psk)")"
+}
+EOF
+            ;;
+        cdn)
+            cat <<EOF
+{
+  "type": "vless", "tag": "proxy",
+  "server": "$(json_escape "${CFG_CDN_PREFERRED_DOMAIN}")", "server_port": 443,
+  "uuid": "$(json_escape "$(cred_field "${name}" cdn_uuid)")",
+  "tls": {
+    "enabled": true,
+    "server_name": "$(json_escape "${CFG_CDN_DOMAIN}")",
+    "utls": { "enabled": true, "fingerprint": "chrome" }
+  },
+  "transport": {
+    "type": "ws",
+    "path": "$(json_escape "${CFG_CDN_PATH}")",
+    "headers": { "Host": "$(json_escape "${CFG_CDN_DOMAIN}")" }
+  }
+}
+EOF
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+test_one_node() {
+    # $1 协议, $2 出站名, $3 地址, $4 节点显示名。
+    # 报告一行并返回通/不通；凭据只进 0600 临时配置。
+    local proto="$1" name="$2" addr="$3" display="$4"
+    local dir port config start end elapsed ip
+    make_tmp
+    dir="$(mktemp -d "${TMP_DIR}/node-test.XXXXXX")" || return 1
+    chmod 700 "${dir}"
+    port="$(pick_free_port 20000 59999 tcp)" || { rm -rf "${dir}"; return 1; }
+    config="${dir}/client.json"
+    {
+        printf '{\n  "log": { "level": "error" },\n'
+        printf '  "inbounds": [ { "type": "socks", "tag": "socks-in", "listen": "127.0.0.1", "listen_port": %s } ],\n' "${port}"
+        printf '  "outbounds": [\n'
+        node_client_outbound_json "${proto}" "${name}" "${addr}"
+        printf '  ],\n  "route": { "final": "proxy" }\n}\n'
+    } > "${config}"
+    chmod 600 "${config}"
+    start="$(date +%s)"
+    ip="$(run_temp_singbox_client "${config}" "${port}" || true)"
+    end="$(date +%s)"; elapsed=$((end - start))
+    rm -rf "${dir}"
+    if [ -n "${ip}" ]; then
+        printf '✓ %s：通，出口 IP %s，耗时 %ss\n' "${display}" "${ip}" "${elapsed}"
+        return 0
+    fi
+    printf '✗ %s：不通（连接/握手或出口查询失败），耗时 %ss\n' "${display}" "${elapsed}"
+    return 1
+}
+
+test_nodes_run() {
+    # 逐个测节点池每个绑定组合（含 v4/v6 变体与 CDN 优选域名）。
+    [ -x "${BIN_PATH}" ] || die "找不到 sing-box 二进制 ${BIN_PATH}，无法自测。"
+    local total=0 passed=0 proto name display variants variant suffix addr nname
+    printf '节点连通性自测（本机 sing-box 客户端逐个连接，目标为公网 IP 查询服务）\n'
+    for proto in reality anytls hy2 ss2022; do
+        feature_enabled "${proto}" || continue
+        case "${proto}" in
+            reality) display="Reality" ;;
+            anytls) display="AnyTLS" ;;
+            hy2) display="Hy2" ;;
+            ss2022) display="SS2022" ;;
+        esac
+        for name in $(bound_outbounds_for "${proto}"); do
+            variants=""
+            [ -n "${CFG_PUBLIC_IPV4}" ] && variants="${variants} v4:${CFG_PUBLIC_IPV4}"
+            [ -n "${CFG_PUBLIC_IPV6}" ] && variants="${variants} v6:${CFG_PUBLIC_IPV6}"
+            [ -n "${variants}" ] || variants=" v4:127.0.0.1"
+            for variant in ${variants}; do
+                suffix="${variant%%:*}"; addr="${variant#*:}"
+                nname="$(node_name "${display}" "${name}" "${suffix}")"
+                total=$((total + 1))
+                if test_one_node "${proto}" "${name}" "${addr}" "${nname}"; then
+                    passed=$((passed + 1))
+                fi
+            done
+        done
+    done
+    if feature_enabled cdn; then
+        for name in $(bound_outbounds_for cdn); do
+            nname="$(node_name CDN "${name}" "")"
+            total=$((total + 1))
+            if test_one_node cdn "${name}" "${CFG_CDN_PREFERRED_DOMAIN}" "${nname}"; then
+                passed=$((passed + 1))
+            fi
+        done
+    fi
+    if [ "${total}" -eq 0 ]; then
+        printf '节点池为空，没有可测节点（先绑定出站与入站协议）。\n'
+        return 1
+    fi
+    printf '汇总: %d/%d 个节点通\n' "${passed}" "${total}"
+    [ "${passed}" -eq "${total}" ]
+}
+
+cmd_test_nodes() {
+    require_root
+    is_installed || die "尚未安装。先运行: $0 install"
+    read_env_file
+    test_nodes_run
+}
+
+offer_test_nodes() {
+    # 安装/修改完成后可选自测：交互询问（默认否），--yes 只提示命令，
+    # 不拖慢安装。SINGBOX_LITE_NO_TEST_NODES_PROMPT=1 可抑制。
+    [ "${SINGBOX_LITE_NO_TEST_NODES_PROMPT:-0}" = "1" ] && return 0
+    if [ "${ASSUME_YES}" -eq 1 ] || [ ! -t 0 ]; then
+        log "提示: 可运行 singbox test-nodes 自测每个节点连通性，singbox doctor 做健康自检。"
+        return 0
+    fi
+    if ask_yes_no "现在自测每个节点连通性（singbox test-nodes）？" n; then
+        test_nodes_run || true
+    fi
+    return 0
+}
+
+cmd_logs() {
+    # $1 singbox|nginx|timers（默认 singbox）, $2 行数（默认 50）
+    local target="${1:-singbox}" lines="${2:-50}"
+    case "${target}" in
+        singbox|nginx|timers) ;;
+        *) die "用法: $0 logs [singbox|nginx|timers] [行数]" ;;
+    esac
+    case "${lines}" in ''|*[!0-9]*) die "行数不合法: ${lines}（1-1000）" ;; esac
+    if [ "${lines}" -lt 1 ] || [ "${lines}" -gt 1000 ]; then
+        die "行数不合法: ${lines}（1-1000）"
+    fi
+    require_root
+    is_installed || die "尚未安装。先运行: $0 install"
+    command -v journalctl >/dev/null 2>&1 \
+        || die "找不到 journalctl，无法查看日志。"
+    case "${target}" in
+        singbox) journalctl --no-pager -n "${lines}" -u singbox-lite.service ;;
+        nginx)   journalctl --no-pager -n "${lines}" -u singbox-lite-nginx.service ;;
+        timers)  journalctl --no-pager -n "${lines}" \
+                     -u singbox-lite-ddns.service -u singbox-lite-renew.service ;;
+    esac
+}
+
+menu_logs() {
+    local choice="" lines=""
+    while :; do
+        cat <<'EOF'
+
+查看日志:
+  1) sing-box
+  2) nginx
+  3) DDNS / 证书续期
+  0) 返回
+EOF
+        printf '选择: '
+        read -r choice || true
+        case "${choice}" in
+            1|2|3)
+                printf '显示最近多少行 [50]: '
+                read -r lines || true
+                [ -n "${lines}" ] || lines=50
+                case "${choice}" in
+                    1) cmd_logs singbox "${lines}" || true ;;
+                    2) cmd_logs nginx "${lines}" || true ;;
+                    3) cmd_logs timers "${lines}" || true ;;
+                esac
+                ;;
+            0|'') return 0 ;;
+            *) printf '输入不合法，请重选。\n' ;;
+        esac
+    done
 }
 
 menu_show_nodes() {
@@ -7777,7 +8351,7 @@ cmd_repair() {
         warn "WARP 已启用但凭据缺失/损坏，已标记未就绪；修复后运行 singbox warp rebuild 重建。"
     fi
     begin_change
-    finish_change
+    SINGBOX_LITE_NO_TEST_NODES_PROMPT=1 finish_change
     log "修复完成。"
     status_summary
     print_client_info
@@ -8018,6 +8592,9 @@ menu_installed() {
   2) 更新
   3) 修改
   4) 卸载
+  5) 健康自检（doctor）
+  6) 节点连通性自测
+  7) 查看日志
   0) 退出
 EOF
         local choice=""
@@ -8029,6 +8606,9 @@ EOF
                [ "${SCRIPT_UPDATED}" -eq 1 ] && return 0 ;;
             3) menu_modify ;;
             4) cmd_uninstall; return 0 ;;
+            5) doctor_run || true ;;
+            6) test_nodes_run || true ;;
+            7) menu_logs ;;
             0|'') return 0 ;;
             *) printf '输入不合法，请重选。\n' ;;
         esac
@@ -8094,6 +8674,10 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
   ./install.sh show [links|yaml|outbound|all]
                                         查看节点（默认只链接；yaml/outbound/all 按需）
   ./install.sh status                   状态摘要（版本/协议/出站/端口/服务/证书，非交互）
+  ./install.sh doctor                   健康自检（服务/端口/证书/DDNS/黄云/伪装站/WARP/资源，只读；有 ✗ 退出码非零）
+  ./install.sh test-nodes               节点连通性自测（本机逐个连接节点池，报出口 IP/耗时）
+  ./install.sh logs [singbox|nginx|timers] [行数]
+                                        查看最近日志（默认 singbox，50 行）
   ./install.sh repair [--yes]           按保存状态修复残缺安装
   ./install.sh ddns                     立即同步 Cloudflare DNS 记录（定时器同款）
   ./install.sh renew-cert               立即检查并续期证书（未临期跳过，定时器同款）
@@ -8156,7 +8740,7 @@ main() {
     local cmd="" cmd_arg="" cmd_arg2="" cmd_arg3=""
     while [ $# -gt 0 ]; do
         case "$1" in
-            install|update|update-all|update-script|update-nginx|check-update|uninstall|list-outbounds|ddns|renew-cert|repair|status)
+            install|update|update-all|update-script|update-nginx|check-update|uninstall|list-outbounds|ddns|renew-cert|repair|status|doctor|test-nodes)
                 cmd="$1" ;;
             show)
                 cmd="$1"
@@ -8210,6 +8794,14 @@ main() {
                     case "$2" in --*) ;; *) shift; cmd_arg="$1" ;; esac
                 fi ;;
             set-token) cmd="$1" ;;
+            logs)
+                cmd="$1"
+                if [ $# -ge 2 ]; then
+                    case "$2" in --*) ;; *) shift; cmd_arg="$1" ;; esac
+                fi
+                if [ $# -ge 2 ]; then
+                    case "$2" in --*) ;; *) shift; cmd_arg2="$1" ;; esac
+                fi ;;
             warp)
                 cmd="$1"
                 if [ $# -ge 2 ]; then
@@ -8312,7 +8904,7 @@ main() {
         die "--full 只用于 uninstall 命令。"
     fi
     case "${cmd}" in
-        show|list-outbounds|status) ;;
+        show|list-outbounds|status|doctor|test-nodes|logs) ;;
         warp) [ "${cmd_arg}" = "status" ] || acquire_lock ;;
         *) acquire_lock ;;
     esac
@@ -8329,6 +8921,9 @@ main() {
         repair) cmd_repair ;;
         show) cmd_show "${cmd_arg}" ;;
         status) cmd_status ;;
+        doctor) cmd_doctor ;;
+        test-nodes) cmd_test_nodes ;;
+        logs) cmd_logs "${cmd_arg:-singbox}" "${cmd_arg2:-50}" ;;
         enable) cmd_enable "${cmd_arg}" ;;
         disable) cmd_disable "${cmd_arg}" ;;
         add-outbound) cmd_add_outbound "${cmd_arg}" "${cmd_arg2}" ;;

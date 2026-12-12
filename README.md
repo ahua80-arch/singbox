@@ -8,7 +8,7 @@ Origin Rule 与 ACME DNS-01 证书签发。一台入口机可同时跑多个协�
 
 本项目主要由 Muse AI 协助设计、编写与测试，需求与取舍由作者决定。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.4.1
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.4.2
 - 支持系统：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
 - 不使用 Docker，不带面板；装好后用快捷命令 `singbox` 管理
 - 模型是要么安装、要么卸载：没有备份/恢复、订阅链接、流量统计、
@@ -44,7 +44,8 @@ flowchart TD
     P --> P2["2 更新: 脚本/sing-box/nginx 合并检查多选"]
     P --> P3["3 修改: 增删协议 / 出站管理与绑定<br/>改端口/域名/前缀/凭据 / WARP 管理"]
     P --> P4["4 卸载: 普通保留证书 / 全量连证书删"]
-    P --> P5["0 退出"]
+    P --> P5["5 健康自检 doctor / 6 节点自测 / 7 查看日志"]
+    P --> P6["0 退出"]
     B -->|"残缺"| Q["修复 / 卸载清理"]
 ```
 
@@ -556,6 +557,18 @@ CDN 前缀或主域名、换 Cloudflare Token（验证通过才替换）、重�
   （不会出现双连字符）。状态摘要显示当前前缀。
 - `singbox status` 独立输出状态摘要（与菜单顶部一致，非交互可用）；
   `repair` / `ddns` / `renew-cert` 亦可命令行直接跑，见 `--help`。
+- 健康自检与节点自测（主菜单 `5` / `6`，也可命令行）：
+  `singbox doctor` 只读逐项检查服务、监听端口（主 / AnyTLS /
+  Hy2 UDP / CDN 回源 / SS2022）、证书剩余天数、DDNS 与续期最近
+  结果、黄云状态、伪装站本地 HTTPS、WARP 出口连通、磁盘/内存，
+  每项 ✓ / ⚠ / ✗ 并汇总，有 ✗ 时退出码非零。
+  `singbox test-nodes` 在本机用 sing-box 客户端逐个连接节点池每个
+  绑定组合（含 v4/v6 变体，CDN 经优选域名），经本地 socks 访问公网
+  IP 查询服务，报告每节点通/不通、出口 IP 与耗时，不回显凭据；
+  安装/修改完成时交互询问是否自测，`--yes` 只提示命令不自动跑。
+- 查看日志（主菜单 `7` 选项式：sing-box / nginx / DDNS·续期，
+  可输行数，默认 50）；命令行
+  `singbox logs [singbox|nginx|timers] [行数]`。
 - 换域名会建新 DNS 记录并按需重签证书，旧记录保留并提示手动清理。
 
 更新菜单（v2.2.0 起合并）：选「更新」后统一检查脚本、sing-box
