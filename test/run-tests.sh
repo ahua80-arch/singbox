@@ -3834,9 +3834,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.5.5"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.5.5' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.5.5" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.5.6"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.5.6' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.5.6" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -5471,6 +5471,111 @@ rebuild = s[s.index("cmd_warp_rebuild()"):s.index("cmd_warp() {")]
 assert 'write_env_file\n        CHANGE_BACKUP=""\n        CF_JOURNAL_FILE=""' in rebuild
 refresh = s[s.index("refresh_config_for_public_ips()"):s.index("cmd_ddns_inner()")]
 assert 'for stale in "${cfg_dir}"/.config.* "${cfg_dir}"/.config-bak.*' in refresh
+PYEOF
+
+
+
+# ---- v2.5.6 八项修复回归 ----
+# 1) ACME_HOME 运行期产物入卸载白名单（预存目录只删脚本文件）
+mkdir -p "${ACME_HOME}/example.com_ecc" "${ACME_HOME}/other_ecc"
+rm -f "${ACME_HOME}/${MANAGED_MARKER}"
+printf 'x' > "${ACME_HOME}/example.com_ecc/example.com.key"
+printf 'x' > "${ACME_HOME}/http.header"
+printf 'x' > "${ACME_HOME}/acme.sh.env"
+printf 'foreign' > "${ACME_HOME}/keep-foreign.txt"
+remove_install_dirs >/dev/null 2>&1
+if [ ! -e "${ACME_HOME}/example.com_ecc" ] \
+    && [ ! -e "${ACME_HOME}/other_ecc" ] \
+    && [ ! -e "${ACME_HOME}/http.header" ] \
+    && [ ! -e "${ACME_HOME}/acme.sh.env" ] \
+    && [ -f "${ACME_HOME}/keep-foreign.txt" ]; then
+    ok "v2.5.6 ACME运行期产物入卸载白名单"
+else bad "v2.5.6 ACME白名单"; fi
+
+# 4) 宽网段覆盖私网检出 + 等价全量写法不报
+cat > "${TMP}/v256-dangers.json" <<'EOF'
+{"type":"wireguard","private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+ "address":["172.16.0.2/32"],
+ "peers":[{"address":"203.0.113.20","port":51820,
+   "public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+   "allowed_ips":["128.0.0.0/1","8000::/1","8.0.0.0/8",
+     "0.0.0.0/0","::0/0","0000::/0"]}]}
+EOF
+V256_DANGERS="$(outbound_json_dangers "${TMP}/v256-dangers.json")"
+V256_DCOUNT="$(printf '%s\n' "${V256_DANGERS}" | grep -c 'allowed_ips=')"
+if [ "${V256_DCOUNT}" -eq 2 ] \
+    && printf '%s' "${V256_DANGERS}" | grep -q '128.0.0.0/1' \
+    && printf '%s' "${V256_DANGERS}" | grep -q '8000::/1'; then
+    ok "v2.5.6 宽网段覆盖私网检出且等价全量不报"
+else bad "v2.5.6 宽网段检出数=${V256_DCOUNT}: ${V256_DANGERS}"; fi
+
+# 5) wireguard peers address/密钥格式校验 + system 高危识别
+cat > "${TMP}/v256-wg.json" <<'EOF'
+{"type":"wireguard","private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+ "address":["172.16.0.2/32"],
+ "peers":[{"address":"bad host!","port":51820,
+   "public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+   "allowed_ips":["0.0.0.0/0"]}]}
+EOF
+ASSUME_YES=1 validate_outbound_json "${TMP}/v256-wg.json" >/dev/null 2>&1 \
+    && bad "v2.5.6 wireguard非法peer address应拒绝" \
+    || ok "v2.5.6 wireguard peer address校验"
+sed -i 's/bad host!/203.0.113.20/; s/"private_key":"A*/"private_key":"short/' \
+    "${TMP}/v256-wg.json"
+ASSUME_YES=1 validate_outbound_json "${TMP}/v256-wg.json" >/dev/null 2>&1 \
+    && bad "v2.5.6 wireguard非法private_key应拒绝" \
+    || ok "v2.5.6 wireguard private_key格式校验"
+cat > "${TMP}/v256-wg2.json" <<'EOF'
+{"type":"wireguard","private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+ "address":["172.16.0.2/32"],
+ "peers":[{"address":"203.0.113.20","port":51820,"public_key":"badkey",
+   "allowed_ips":["0.0.0.0/0"]}]}
+EOF
+ASSUME_YES=1 validate_outbound_json "${TMP}/v256-wg2.json" >/dev/null 2>&1 \
+    && bad "v2.5.6 wireguard非法public_key应拒绝" \
+    || ok "v2.5.6 wireguard public_key格式校验"
+sed -i 's/"public_key":"badkey"/"public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="/; s/^{/{"system":true,/' \
+    "${TMP}/v256-wg2.json"
+V256_SYS="$(outbound_json_dangers "${TMP}/v256-wg2.json")"
+if printf '%s' "${V256_SYS}" | grep -q 'system=true' \
+    && ! printf '%s' "${V256_SYS}" | grep -q '未知顶层字段 system'; then
+    ok "v2.5.6 wireguard system字段高危识别"
+else bad "v2.5.6 system识别: ${V256_SYS}"; fi
+
+# 7) 前缀纯分隔符统一拒绝（helper + 改前缀命令）
+if node_name_prefix_pure_separators "---" \
+    && node_name_prefix_pure_separators "_-_" \
+    && ! node_name_prefix_pure_separators "none" \
+    && ! node_name_prefix_pure_separators "" \
+    && ! node_name_prefix_pure_separators "HK-01"; then
+    ok "v2.5.6 前缀纯分隔符判定"
+else bad "v2.5.6 前缀纯分隔符判定"; fi
+( cmd_set_node_name_prefix "---" ) >/dev/null 2>&1 \
+    && bad "v2.5.6 改前缀纯分隔符应拒绝" \
+    || ok "v2.5.6 改前缀纯分隔符拒绝"
+
+# 2/3/6/8) 静态断言：交互先探IP、升级重写配置、回滚原子mv、
+# journal 逐条核对
+V256_INSTALL="${SCRIPT_DIR}/install.sh" python3 - <<'PYEOF' && ok "v2.5.6 交互探IP/升级重写/原子回滚/journal逐条" || bad "v2.5.6 静态断言"
+import os
+s = open(os.environ["V256_INSTALL"]).read()
+collect = s[s.index("collect_install_domains()"):s.index("install_probe_and_dns_check()")]
+assert collect.index("detect_public_ipv4") < collect.index("reality_target_error")
+assert 'CFG_PUBLIC_IPV4_SOURCE="auto"' in collect
+upd = s[s.index("cmd_update_singbox()"):s.index("migrate_state()")]
+assert 'BIN_PATH="${TMP_DIR}/sing-box"' in upd
+assert '( write_singbox_config "${new_cfg}" )' in upd
+assert '"${TMP_DIR}/sing-box" check -c "${new_cfg}"' in upd
+assert 'mv "${old_cfg_bak}" "${CONFIG_PATH}"' in upd
+assert "换二进制并按新版重写配置" in upd
+refresh = s[s.index("refresh_config_for_public_ips()"):s.index("cmd_ddns_inner()")]
+assert 'mv "${bak}" "${CONFIG_PATH}"' in refresh
+assert 'cp "${bak}" "${CONFIG_PATH}"' not in refresh
+journal = s[s.index("cf_journal_rollback()"):s.index("cf_api_raw()")]
+assert ".[0].id" not in journal and ".[0].content" not in journal
+assert "[.id, .content] | @tsv" in journal
+# load_input/apply_cli 两处纯分隔符拒绝
+assert s.count("node_name_prefix_pure_separators") >= 4
 PYEOF
 
 

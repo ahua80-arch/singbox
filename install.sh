@@ -33,7 +33,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.5.5"
+SCRIPT_VERSION="2.5.6"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -1532,6 +1532,98 @@ nonstandard_ipv4_private() {
     is_private_ipv4_octets "${o1}" "${o2}" "${o3}" "${o4}"
 }
 
+
+cidr_is_full_range() {
+    # $1 CIDR：全量放行（WireGuard 出站本义）的等价写法识别：
+    # 0.0.0.0/0、::/0、::0/0、0000::/0 等起始地址全零且前缀 0。
+    local cidr="$1" ip prefix groups g
+    case "${cidr}" in */*) ;; *) return 1 ;; esac
+    ip="${cidr%/*}"; prefix="${cidr##*/}"
+    [ "${prefix}" = "0" ] || return 1
+    if validate_ipv4 "${ip}"; then
+        [ "${ip}" = "0.0.0.0" ]
+        return $?
+    fi
+    groups="$(ipv6_expand_groups "${ip}")" || return 1
+    for g in ${groups}; do
+        [ "${g}" -eq 0 ] || return 1
+    done
+    return 0
+}
+
+cidr_covers_private() {
+    # $1 CIDR：网段与私网/保留段有交集返回 0。只判起始 IP
+    # 会被宽网段绕过（128.0.0.0/1 覆盖 172.16/12、192.168/16，
+    # 8000::/1 覆盖 fc00::/7、fe80::/10、ff00::/8），须按
+    # 区间/前缀重叠判。全量 /0 由调用方先行放行（WG 本义）。
+    local cidr="$1" ip prefix
+    validate_cidr "${cidr}" || return 1
+    ip="${cidr%/*}"; prefix="${cidr##*/}"
+    if validate_ipv4 "${ip}"; then
+        local o1 o2 o3 o4 start end size pstart pend prange
+        IFS=. read -r o1 o2 o3 o4 <<EOF_CIDR4
+${ip}
+EOF_CIDR4
+        start=$((o1 * 16777216 + o2 * 65536 + o3 * 256 + o4))
+        size=$((1 << (32 - prefix)))
+        start=$((start / size * size))
+        end=$((start + size - 1))
+        # 与 is_private_ipv4_octets 同口径的私网/保留段
+        for prange in "0 16777215" "167772160 184549375" \
+            "1681915904 1686110207" "2130706432 2147483647" \
+            "2851995648 2852061183" "2886729728 2887778303" \
+            "3221225472 3221291007" "3232235520 3232301055" \
+            "3758096384 4294967295"; do
+            pstart="${prange%% *}"; pend="${prange##* }"
+            if [ "${start}" -le "${pend}" ] && [ "${pstart}" -le "${end}" ]; then
+                return 0
+            fi
+        done
+        return 1
+    fi
+    # IPv6：与私网/保留前缀逐个判重叠（前 min(前缀) 位相等即重叠）
+    local groups priv pgroups pfx minbits full rem mask i
+    local -a garr parr
+    groups="$(ipv6_expand_groups "${ip}")" || return 1
+    read -ra garr <<< "${groups}"
+    for priv in "::/128" "::1/128" "fe80::/10" "fc00::/7" \
+        "ff00::/8" "100::/64" "64:ff9b::/96" "64:ff9b:1::/48" \
+        "2001::/32" "::ffff:0:0/104" "::ffff:a00:0/104" \
+        "::ffff:6440:0/106" "::ffff:7f00:0/104" \
+        "::ffff:a9fe:0/112" "::ffff:ac10:0/108" \
+        "::ffff:c000:0/112" "::ffff:c0a8:0/112" \
+        "::ffff:e000:0/100" "::ffff:f000:0/100"; do
+        pfx="${priv##*/}"
+        pgroups="$(ipv6_expand_groups "${priv%/*}")" || continue
+        read -ra parr <<< "${pgroups}"
+        minbits="${prefix}"
+        [ "${pfx}" -lt "${minbits}" ] && minbits="${pfx}"
+        full=$((minbits / 16)); rem=$((minbits % 16))
+        local overlap=1
+        for ((i = 0; i < full; i++)); do
+            [ "${garr[${i}]}" -eq "${parr[${i}]}" ] || { overlap=0; break; }
+        done
+        if [ "${overlap}" -eq 1 ] && [ "${rem}" -gt 0 ]; then
+            mask=$(((65535 << (16 - rem)) & 65535))
+            [ $((garr[full] & mask)) -eq $((parr[full] & mask)) ] \
+                || overlap=0
+        fi
+        [ "${overlap}" -eq 1 ] && return 0
+    done
+    return 1
+}
+
+validate_wireguard_key() {
+    # WireGuard 密钥：32 字节的 base64，44 字符以 = 结尾。
+    case "$1" in
+        *[!A-Za-z0-9+/=]*|'') return 1 ;;
+    esac
+    [ "${#1}" -eq 44 ] || return 1
+    case "$1" in *=) ;; *) return 1 ;; esac
+    case "${1%=}" in *=*) return 1 ;; esac
+    return 0
+}
+
 outbound_json_dangers() {
     # $1 文件。逐行输出危险字段说明（无危险输出空）：
     # detour（链到其它出站绕过绑定路由）、*_path（读本机文件）、
@@ -1549,7 +1641,7 @@ outbound_json_dangers() {
         "zero_rtt_handshake","heartbeat","version","headers","path",
         "host","private_key","public_key","preshared_key","address",
         "peers","mtu","workers","idle_timeout","keepalive_period",
-        "listen_port","system_interface","interface_name","gso",
+        "listen_port","system_interface","system","interface_name","gso",
         "handshake","handshake_for_server_name","strict_mode",
         "udp_timeout","udp_fragment","tcp_fast_open","tcp_multi_path",
         "disable_tcp_keep_alive","tcp_keep_alive","tcp_keep_alive_interval",
@@ -1570,6 +1662,8 @@ outbound_json_dangers() {
          | "\(.)（本机网络/解析字段）"),
         (if (.system_interface // false) == true
          then "system_interface=true（创建系统 TUN 接口并改本机路由）" else empty end),
+        (if (.system // false) == true
+         then "system=true（WireGuard endpoint 创建系统 TUN 接口并改本机路由）" else empty end),
         (if ((.interface_name // "") | type == "string" and length > 0)
          then "interface_name（指定本机网络接口名）" else empty end),
         (if has("listen_port")
@@ -1638,7 +1732,8 @@ outbound_json_dangers() {
          else empty end)
     ' "${file}" 2>/dev/null | sort -u
     # WireGuard peers.allowed_ips 含私网/保留段（全量 0.0.0.0/0 与
-    # ::/0 是 WG 出站本义，不报）：用 is_private_ip 判段，覆盖
+    # ::/0 及等价写法是 WG 出站本义，不报）：宽网段覆盖私网
+    # （128.0.0.0/1、8000::/1）按区间重叠判，覆盖
     # 全展开 IPv6、IPv4-mapped、0.0.0.0/8、192.0.0.0/24、
     # 224.0.0.0/4 等保留段（正则前缀匹配会漏报这些形式）。
     local aip
@@ -1647,8 +1742,9 @@ outbound_json_dangers() {
     # 0x7f000001 等）与 server 字段同强度一并检。
     while IFS= read -r aip; do
         [ -n "${aip}" ] || continue
-        case "${aip}" in 0.0.0.0/0|::/0) continue ;; esac
-        if is_private_ip "${aip%/*}" \
+        cidr_is_full_range "${aip}" && continue
+        if cidr_covers_private "${aip}" \
+            || is_private_ip "${aip%/*}" \
             || nonstandard_ipv4_private "${aip%/*}"; then
             printf 'peers.allowed_ips=%s（经 WireGuard peer 可达私网/保留段）\n' "${aip}"
         fi
@@ -1756,6 +1852,8 @@ validate_outbound_json() {
         (if has("system_interface")
             and (.system_interface | type != "boolean")
          then "system_interface 应为布尔值" else empty end),
+        (if has("system") and (.system | type != "boolean")
+         then "system 应为布尔值" else empty end),
         (if has("listen_port") and ((.listen_port | type != "number")
              or (.listen_port != (.listen_port | floor)))
          then "listen_port 应为整数数字" else empty end),
@@ -1810,6 +1908,34 @@ validate_outbound_json() {
 $(jq -r '(.address[]?), (.peers[]?.allowed_ips[]?)
     | select(type == "string")' "${file}" 2>/dev/null)
 EOF_WG_CIDR
+        local wg_key wg_addr
+        wg_key="$(jq -r '.private_key // ""' "${file}")"
+        validate_wireguard_key "${wg_key}" || {
+            printf '错误: wireguard outbound 的 private_key 不是合法 WireGuard 密钥（32 字节 base64，44 字符以 = 结尾）。\n' >&2
+            return 1
+        }
+        while IFS= read -r wg_key; do
+            [ -n "${wg_key}" ] || continue
+            validate_wireguard_key "${wg_key}" || {
+                printf '错误: wireguard outbound 的 peers[].public_key 不是合法 WireGuard 密钥（32 字节 base64，44 字符以 = 结尾）: %s\n' \
+                    "${wg_key}" >&2
+                return 1
+            }
+        done <<EOF_WG_KEY
+$(jq -r '.peers[]?.public_key | select(type == "string")' "${file}" 2>/dev/null)
+EOF_WG_KEY
+        while IFS= read -r wg_addr; do
+            [ -n "${wg_addr}" ] || continue
+            wg_addr="${wg_addr#[}"; wg_addr="${wg_addr%]}"
+            wg_addr="${wg_addr%.}"
+            validate_link_host "${wg_addr}" || {
+                printf '错误: wireguard outbound 的 peers[].address 不合法: %s（应为合法 IPv4/IPv6/主机名）。\n' \
+                    "${wg_addr}" >&2
+                return 1
+            }
+        done <<EOF_WG_ADDR
+$(jq -r '.peers[]?.address | select(type == "string")' "${file}" 2>/dev/null)
+EOF_WG_ADDR
     fi
     case "${otype}" in
         shadowsocks)
@@ -2650,6 +2776,9 @@ load_input() {
     fi
     if [ "${prefix_given}" -eq 1 ]; then
         CFG_NODE_NAME_PREFIX_SET=1
+        if node_name_prefix_pure_separators "${prefix_raw}"; then
+            die "NODE_NAME_PREFIX 不合法: ${prefix_raw}（纯分隔符不算前缀；无前缀请用 none）"
+        fi
         case "$(printf '%s' "${prefix_raw}" | tr 'A-Z' 'a-z')" in
             none|'') CFG_NODE_NAME_PREFIX="" ;;
             *) CFG_NODE_NAME_PREFIX="$(normalize_node_name_prefix "${prefix_raw}")" ;;
@@ -2822,9 +2951,11 @@ remove_install_dirs() {
     remove_managed_dir "${OPT_DIR}/bin" sing-box \
         || failures="${failures} ${OPT_DIR}/bin"
     remove_managed_dir "${ACME_HOME}" acme.sh account.conf ca \
-        dnsapi deploy notify \
+        dnsapi deploy notify '*_ecc' http.header acme.sh.env \
         || failures="${failures} ${ACME_HOME}"
-    remove_managed_dir "${OPT_DIR}" install.sh bin acme \
+    # bin/acme 子目录已在上面按各自白名单处理，父目录不再列
+    # 它们：子目录因外来文件保留时父目录不能连带整体删。
+    remove_managed_dir "${OPT_DIR}" install.sh \
         || failures="${failures} ${OPT_DIR}"
     remove_managed_dir "${OUTBOUNDS_DIR}" '*.json' \
         || failures="${failures} ${OUTBOUNDS_DIR}"
@@ -2836,7 +2967,6 @@ remove_install_dirs() {
         nodes.txt nodes.txt.tmp ddns-status renew-status \
         warp.json warp.json.tmp ssl-quiet-main ssl-quiet-camo \
         '.config.*' '.config-bak.*' \
-        outbounds credentials \
         || failures="${failures} ${ETC_DIR}"
     remove_managed_dir "${WEB_ROOT}" index.html notice.html \
         systems.html help.html 404.html login.html announcements.html \
@@ -3799,21 +3929,29 @@ cf_journal_rollback() {
                         warn "Cloudflare 回滚失败: ${rtype} ${name} 未能恢复为 ${content}，请手动处理。"
                     fi
                 else
-                    # 本次新建的记录：只删内容仍为本次写入值的，避免误删他人改动
-                    local recs cur_id cur_content
+                    # 本次新建的记录：逐条核对同名同类型全部记录，
+                    # 只删内容仍为本次写入值的（同名其它记录排在
+                    # 首位时只查首条会漏删本次新建的），避免误删
+                    # 他人改动/原有记录。
+                    local recs cur_id cur_content matched=0 seen=0
                     recs="$(cf_api_raw GET "/zones/${zone_id}/dns_records?type=${rtype}&name=$(url_encode "${name}")&per_page=100" \
                         | jq -c '.result // []' 2>/dev/null || printf '[]')"
-                    cur_id="$(printf '%s' "${recs}" | jq -r '.[0].id // ""')"
-                    cur_content="$(printf '%s' "${recs}" | jq -r '.[0].content // ""')"
-                    if [ -n "${cur_id}" ] && [ "${cur_content}" = "${new_content}" ]; then
+                    while IFS="$(printf '\t')" read -r cur_id cur_content; do
+                        [ -n "${cur_id}" ] || continue
+                        seen=1
+                        [ "${cur_content}" = "${new_content}" ] || continue
+                        matched=1
                         if cf_api_raw DELETE \
                             "/zones/${zone_id}/dns_records/${cur_id}" >/dev/null; then
                             log "Cloudflare 回滚: 已删除本次新建的 ${rtype} ${name}。"
                         else
                             warn "Cloudflare 回滚失败: 本次新建的 ${rtype} ${name} 未能删除，请手动删除。"
                         fi
-                    elif [ -n "${cur_id}" ]; then
-                        warn "Cloudflare 回滚跳过: ${rtype} ${name} 内容已被改动（现 ${cur_content}），不删除，请手动确认。"
+                    done <<EOF_RECS
+$(printf '%s' "${recs}" | jq -r '.[] | [.id, .content] | @tsv' 2>/dev/null)
+EOF_RECS
+                    if [ "${seen}" -eq 1 ] && [ "${matched}" -eq 0 ]; then
+                        warn "Cloudflare 回滚跳过: ${rtype} ${name} 无内容为本次写入值（${new_content}）的记录，内容可能已被改动，不删除，请手动确认。"
                     fi
                 fi
                 ;;
@@ -7521,6 +7659,17 @@ normalize_node_name_prefix() {
     printf '%s' "${prefix}"
 }
 
+node_name_prefix_pure_separators() {
+    # $1 原始输入：非空、非 none，但规范化后为空（纯连字符/
+    # 下划线/空格如 ---）返回 0。这类输入三处（非交互预校验/
+    # load_input/改前缀命令）统一拒绝并提示，不静默当清空
+    # （清空请明确用 none）。
+    case "$(printf '%s' "$1" | tr 'A-Z' 'a-z')" in
+        ''|none) return 1 ;;
+    esac
+    [ -z "$(normalize_node_name_prefix "$1")" ]
+}
+
 hostname_prefix() {
     # 国家/公司查不到时的回退前缀：主机名清洗为合法前缀
     local h
@@ -9595,6 +9744,9 @@ apply_cli_install_defaults() {
     [ -n "${CLI_ANYTLS_PORT}" ] && CFG_ANYTLS_PORT="$(normalize_port "${CLI_ANYTLS_PORT}")"
     if [ "${CLI_NODE_NAME_PREFIX_SET}" -eq 1 ]; then
         CFG_NODE_NAME_PREFIX_SET=1
+        if node_name_prefix_pure_separators "${CLI_NODE_NAME_PREFIX}"; then
+            die "NODE_NAME_PREFIX 不合法: ${CLI_NODE_NAME_PREFIX}（纯分隔符不算前缀；无前缀请用 none）"
+        fi
         case "$(printf '%s' "${CLI_NODE_NAME_PREFIX}" | tr 'A-Z' 'a-z')" in
             none|'') CFG_NODE_NAME_PREFIX="" ;;
             *) CFG_NODE_NAME_PREFIX="$(normalize_node_name_prefix "${CLI_NODE_NAME_PREFIX}")" ;;
@@ -9809,6 +9961,23 @@ collect_install_domains() {
         break
     done
     if feature_enabled reality; then
+        # 防回环校验（域名解析到本机 IP）需要公网 IP：交互
+        # 输入阶段先探测并存入 CFG，命中当场重输，而不是拖到
+        # 后续 validate_cfg_domains 直接 die 中断安装。存入后
+        # 主流程 detect_public_ipv* 直接复用 CFG 值、节点名
+        # 前缀自动生成也复用，不重复探测。手动给定不覆盖。
+        if [ -z "${CFG_PUBLIC_IPV4:-}" ]; then
+            CFG_PUBLIC_IPV4="$(detect_public_ipv4 2>/dev/null || true)"
+            [ -n "${CFG_PUBLIC_IPV4}" ] \
+                && [ -z "${CFG_PUBLIC_IPV4_SOURCE:-}" ] \
+                && CFG_PUBLIC_IPV4_SOURCE="auto"
+        fi
+        if [ -z "${CFG_PUBLIC_IPV6:-}" ]; then
+            CFG_PUBLIC_IPV6="$(detect_public_ipv6 2>/dev/null || true)"
+            [ -n "${CFG_PUBLIC_IPV6}" ] \
+                && [ -z "${CFG_PUBLIC_IPV6_SOURCE:-}" ] \
+                && CFG_PUBLIC_IPV6_SOURCE="auto"
+        fi
         while :; do
             printf 'Reality 域名（完整域名，你自己选；脚本不扫描、能不能用导入节点实测；0 返回）[%s]: ' \
                 "${CFG_REALITY_TARGET}"
@@ -11988,6 +12157,9 @@ cmd_set_node_name_prefix() {
     # 无参数/空参数/none = 清空前缀，必须可靠成功（菜单回车清空同理）；
     # auto = 按本机公网 IP 重新探测生成国家-公司名首词前缀。
     local prefix
+    if node_name_prefix_pure_separators "${1:-}"; then
+        die "节点名前缀不合法: ${1:-}（纯分隔符不算前缀；无前缀请用 none，自动生成用 auto）"
+    fi
     case "$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')" in
         auto) prefix="$(auto_node_name_prefix)" ;;
         none|'') prefix="" ;;
@@ -12609,21 +12781,68 @@ cmd_update_singbox() {
         log "sing-box 已是最新版 ${current}，无需更新。"
         return 0
     fi
-    log "sing-box ${current:-${CFG_VERSION}} -> ${DOWNLOADED_VERSION}（官方源下载已校验，只换二进制）"
+    log "sing-box ${current:-${CFG_VERSION}} -> ${DOWNLOADED_VERSION}（官方源下载已校验，换二进制并按新版重写配置）"
     confirm "确认更新 sing-box？" || return 1
-    "${TMP_DIR}/sing-box" check -c "${CONFIG_PATH}" \
-        || die "新版 sing-box 校验现有配置失败，已保留旧二进制，未做改动。"
+    # 跨版本升级须按新版重写 config.json：1.11.x 的旧配置没有
+    # dns/default_domain_resolver，只换二进制不会自动补齐。
+    # 先以新二进制版本口径生成新配置并用新二进制 check，
+    # 全过才换二进制+配置；任一步失败恢复旧二进制+旧配置。
+    local cfg_dir new_cfg="" old_cfg_bak=""
+    cfg_dir="$(dirname "${CONFIG_PATH}")"
+    if [ -f "${CONFIG_PATH}" ]; then
+        new_cfg="$(mktemp "${cfg_dir}/.config.XXXXXX")" \
+            || die "创建新配置临时文件失败，已保留旧二进制，未做改动。"
+        old_cfg_bak="$(mktemp "${cfg_dir}/.config-bak.XXXXXX")" \
+            || { rm -f "${new_cfg}";
+                 die "创建旧配置备份失败，已保留旧二进制，未做改动。"; }
+        cp "${CONFIG_PATH}" "${old_cfg_bak}" \
+            || { rm -f "${new_cfg}" "${old_cfg_bak}";
+                 die "备份旧配置失败，已保留旧二进制，未做改动。"; }
+        local saved_bin_path="${BIN_PATH}" saved_cfg_version="${CFG_VERSION}"
+        BIN_PATH="${TMP_DIR}/sing-box"
+        CFG_VERSION="${DOWNLOADED_VERSION}"
+        local gen_rc=0
+        ( write_singbox_config "${new_cfg}" ) || gen_rc=$?
+        BIN_PATH="${saved_bin_path}"
+        CFG_VERSION="${saved_cfg_version}"
+        if [ "${gen_rc}" -ne 0 ]; then
+            rm -f "${new_cfg}" "${old_cfg_bak}"
+            die "按新版 sing-box 重写配置失败，已保留旧二进制与旧配置，未做改动。"
+        fi
+        chmod 600 "${new_cfg}" 2>/dev/null || true
+        if ! "${TMP_DIR}/sing-box" check -c "${new_cfg}"; then
+            rm -f "${new_cfg}" "${old_cfg_bak}"
+            die "新版 sing-box 校验新配置失败，已保留旧二进制与旧配置，未做改动。"
+        fi
+    else
+        "${TMP_DIR}/sing-box" check -c "${CONFIG_PATH}" \
+            || die "新版 sing-box 校验现有配置失败，已保留旧二进制，未做改动。"
+    fi
     cp -a "${BIN_PATH}" "${TMP_DIR}/sing-box.old"
     install -m 0755 "${TMP_DIR}/sing-box" "${BIN_PATH}"
+    if [ -n "${new_cfg}" ]; then
+        chown "${SERVICE_USER}:${SERVICE_USER}" "${new_cfg}" 2>/dev/null || true
+        mv "${new_cfg}" "${CONFIG_PATH}"
+        chmod 600 "${CONFIG_PATH}" 2>/dev/null || true
+        chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" \
+            2>/dev/null || true
+    fi
     if restart_service singbox-lite.service; then
+        [ -n "${old_cfg_bak}" ] && rm -f "${old_cfg_bak}"
         CFG_VERSION="${DOWNLOADED_VERSION}"
         write_env_file || die "sing-box 已更新到 ${CFG_VERSION} 并运行，但状态文件写入被拒绝（见上），请用新版脚本确认状态。"
-        log "更新完成: sing-box ${CFG_VERSION}，服务运行正常。"
+        log "更新完成: sing-box ${CFG_VERSION}，配置已按新版重写，服务运行正常。"
     else
-        warn "新版启动失败（服务状态: $(service_state singbox-lite.service)），正在恢复旧二进制..."
+        warn "新版启动失败（服务状态: $(service_state singbox-lite.service)），正在恢复旧二进制与旧配置..."
         install -m 0755 "${TMP_DIR}/sing-box.old" "${BIN_PATH}"
+        if [ -n "${old_cfg_bak}" ] && [ -f "${old_cfg_bak}" ]; then
+            mv "${old_cfg_bak}" "${CONFIG_PATH}"
+            chmod 600 "${CONFIG_PATH}" 2>/dev/null || true
+            chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" \
+                2>/dev/null || true
+        fi
         restart_service singbox-lite.service || true
-        die "更新失败，已恢复旧版 sing-box ${CFG_VERSION}。用 journalctl -u singbox-lite 查看原因。"
+        die "更新失败，已恢复旧版 sing-box ${CFG_VERSION} 与旧配置。用 journalctl -u singbox-lite 查看原因。"
     fi
 }
 
@@ -13103,12 +13322,12 @@ refresh_config_for_public_ips() {
     if [ "$(unit_state is-active singbox-lite.service inactive)" = "active" ]; then
         if ! restart_service singbox-lite.service; then
             warn "DDNS: 新配置重启 sing-box 失败，恢复旧配置并重启。"
-            cp "${bak}" "${CONFIG_PATH}" 2>/dev/null || true
+            # bak 与目标同目录，mv 原子恢复（cp 中断会损坏配置）
+            mv "${bak}" "${CONFIG_PATH}" 2>/dev/null || true
             chmod 600 "${CONFIG_PATH}" 2>/dev/null || true
             chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" \
                 2>/dev/null || true
             restart_service singbox-lite.service >/dev/null 2>&1 || true
-            rm -f "${bak}"
             return 1
         fi
     fi

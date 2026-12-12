@@ -8,7 +8,7 @@ Origin Rule 与 ACME DNS-01 证书签发。一台入口机可同时跑多个协�
 
 本项目主要由 Muse AI 协助设计、编写与测试，需求与取舍由作者决定。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.5.5
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.5.6
   （RC，Release Candidate）：在 v2.4.3 双机实测基础上完成全脚本
   审查修复（P0–P3：事务回滚、输入校验、证书精确 SAN、权限探针、
   规则 ref 唯一化、unit 沙箱等）与剩余收尾（编号八进制、状态
@@ -907,9 +907,20 @@ address/allowed_ips CIDR 合法校验、危险扫描补非标准私网且
 分词安全、add/edit/list 展示 peers 地址、UDP 原生识别；
 wg-quick 与 WARP 凭据拦截 CIDR 前导零；vmess 与普通链接
 主机名校验统一；WARP 重新注册失败清 CF 补偿日志标记），
-本地单元/mock 测试 652 项全过。
+v2.5.6 八项修复（卸载/回滚白名单补 acme 运行期产物
+*_ecc/http.header/acme.sh.env；交互安装 Reality 防回环校验
+前先探测公网 IP 并复用、命中当场重输；sing-box 跨版本升级
+后按新版重写 config 补 dns/default_domain_resolver，check
+通过才换二进制+配置、失败恢复旧二进制+旧配置；outbound
+危险扫描检出宽网段覆盖私网如 128.0.0.0/1、8000::/1 且
+等价全量写法 ::0/0、0000::/0 不误报；WireGuard peers
+address 与 private_key/public_key 密钥格式校验、system
+字段识别为创建系统 TUN 高危；DDNS 配置刷新回滚恢复改同
+目录原子 mv；节点名前缀纯分隔符三处统一拒绝并提示无前缀
+用 none；CF 补偿回滚逐条核对删除本次新建 DNS 记录），
+本地单元/mock 测试 661 项全过。
 
-v2.4.3（RC）双机实测通过（v2.5.5 的修复尚未上
+v2.4.3（RC）双机实测通过（v2.5.6 的修复尚未上
 测试机复验，部署后建议跑 doctor/test-nodes 确认）：真双机中转（AnyTLS/Hy2 经中转机出口
 IP 正确、跨机 UDP 通、两台互绑）、全出站类型流量（脚本建
 Reality/SS2022 节点 + 模拟入站 AnyTLS/Hy2/Trojan/VMess/VLESS-WS/
