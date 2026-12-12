@@ -1609,5 +1609,88 @@ if printf '%s' "${UN_OUT}" | grep -q '证书已保留在备份目录' \
 else bad "普通卸载完成提示: ${UN_OUT}"; fi
 ASSUME_YES=0
 
+
+# ---- v2.3.6 节点名前缀自动生成国家-ASN ----
+CFG_PUBLIC_IPV4="203.0.113.10"; CFG_PUBLIC_IPV6=""
+AUTO_OUT="$(
+    curl() {
+        case "$*" in
+            *ipapi.co*) printf '{"country_code":"hk","asn":"AS12345"}' ;;
+            *) return 1 ;;
+        esac
+    }
+    auto_node_name_prefix 2>/dev/null
+)"
+[ "${AUTO_OUT}" = "HK-AS12345" ] \
+    && ok "auto 前缀 ipapi 国家-ASN" || bad "auto 前缀 ipapi: ${AUTO_OUT}"
+AUTO_OUT="$(
+    curl() {
+        case "$*" in
+            *ipapi.co*) return 1 ;;
+            *ipinfo.io*) printf '{"country":"JP","org":"AS6789 Example ISP"}' ;;
+            *) return 1 ;;
+        esac
+    }
+    auto_node_name_prefix 2>/dev/null
+)"
+[ "${AUTO_OUT}" = "JP-AS6789" ] \
+    && ok "auto 前缀 ipapi 失败回退 ipinfo" || bad "auto 前缀 ipinfo: ${AUTO_OUT}"
+AUTO_OUT="$(
+    curl() { return 1; }
+    hostname() { printf 'my-vps-01\n'; }
+    auto_node_name_prefix 2>/dev/null
+)"
+[ "${AUTO_OUT}" = "my-vps-01" ] \
+    && ok "auto 前缀查询失败回退主机名" || bad "auto 前缀回退主机名: ${AUTO_OUT}"
+CFG_NODE_NAME_PREFIX="${AUTO_OUT}"
+[ "$(node_name AnyTLS direct v4)" = "my-vps-01-AnyTLS-direct-v4" ] \
+    && ok "node_name 带自动前缀" || bad "node_name 自动前缀"
+# load_input：CLI 自定义覆盖 / none 无前缀 / 未给标记待自动生成
+printf 'FEATURES=ss2022\n' > "${TMP}/prefix.env"
+( CLI_NODE_NAME_PREFIX="HK-01"; CLI_NODE_NAME_PREFIX_SET=1
+  unset NODE_NAME_PREFIX
+  SINGBOX_ENV_FILE="${TMP}/prefix.env" load_input
+  [ "${CFG_NODE_NAME_PREFIX}" = "HK-01" ] && [ "${CFG_NODE_NAME_PREFIX_SET}" = "1" ] ) \
+    && ok "load_input --node-name-prefix 自定义覆盖" || bad "load_input 自定义前缀"
+( CLI_NODE_NAME_PREFIX="none"; CLI_NODE_NAME_PREFIX_SET=1
+  unset NODE_NAME_PREFIX
+  SINGBOX_ENV_FILE="${TMP}/prefix.env" load_input
+  [ -z "${CFG_NODE_NAME_PREFIX}" ] && [ "${CFG_NODE_NAME_PREFIX_SET}" = "1" ] ) \
+    && ok "load_input --node-name-prefix none 无前缀" || bad "load_input none 前缀"
+( CLI_NODE_NAME_PREFIX=""; CLI_NODE_NAME_PREFIX_SET=0
+  unset NODE_NAME_PREFIX
+  SINGBOX_ENV_FILE="${TMP}/prefix.env" load_input
+  [ -z "${CFG_NODE_NAME_PREFIX}" ] && [ "${CFG_NODE_NAME_PREFIX_SET}" = "0" ] ) \
+    && ok "load_input 未给前缀待自动生成" || bad "load_input 未给前缀"
+( unset NODE_NAME_PREFIX
+  printf 'FEATURES=ss2022\nNODE_NAME_PREFIX=none\n' > "${TMP}/prefix2.env"
+  CLI_NODE_NAME_PREFIX_SET=0
+  SINGBOX_ENV_FILE="${TMP}/prefix2.env" load_input
+  [ -z "${CFG_NODE_NAME_PREFIX}" ] && [ "${CFG_NODE_NAME_PREFIX_SET}" = "1" ] ) \
+    && ok "load_input .env NODE_NAME_PREFIX=none" || bad "load_input env none"
+# set-node-name-prefix auto / none（修改菜单同入口）
+ASSUME_YES=1
+CFG_PUBLIC_IPV4="203.0.113.10"; CFG_PUBLIC_IPV6=""; write_env_file
+curl() {
+    case "$*" in
+        *ipapi.co*) printf '{"country_code":"SG","asn":"AS9999"}' ;;
+        *) return 1 ;;
+    esac
+}
+cmd_set_node_name_prefix auto >/dev/null 2>&1
+[ "${CFG_NODE_NAME_PREFIX}" = "SG-AS9999" ] \
+    && ok "set-node-name-prefix auto 重新探测" || bad "set auto: ${CFG_NODE_NAME_PREFIX}"
+unset -f curl
+cmd_set_node_name_prefix none >/dev/null 2>&1
+[ -z "${CFG_NODE_NAME_PREFIX}" ] \
+    && ok "set-node-name-prefix none 清空" || bad "set none 清空"
+# status 显示当前前缀
+CFG_NODE_NAME_PREFIX="HK-AS12345"
+STATUS_OUT="$(status_summary 2>/dev/null)"
+printf '%s' "${STATUS_OUT}" | grep -q '节点名前缀: HK-AS12345' \
+    && ok "status 显示节点名前缀" || bad "status 前缀行"
+CFG_NODE_NAME_PREFIX="hk1"; write_env_file
+
+
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]
