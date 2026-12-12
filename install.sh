@@ -33,7 +33,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.6.0"
+SCRIPT_VERSION="2.6.1"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -5382,7 +5382,7 @@ WARP 域名分流（可选，direct 用户访问指定域名改走 Cloudflare WA
 
   2) 启用（免费临时账号自动注册，共享出口 IP，解锁不保证；失效可重新注册）
 EOF
-        printf '\n  0) 返回（取消安装）\n' >&2
+        printf '\n  0) 返回（取消安装）\n\n' >&2
         printf '选择 [1]: ' >&2
         prompt_read choice || return 1
         choice="$(normalize_number "${choice}")"
@@ -5585,6 +5585,7 @@ menu_warp() {
 '
         warp_status_text
         cat <<'EOF'
+
   1) 启用
 
   2) 改分流域名
@@ -5594,6 +5595,7 @@ menu_warp() {
   4) 关闭
 
   0) 返回
+
 EOF
         local choice=""
         printf '选择: '
@@ -7047,11 +7049,11 @@ prompt_node_name_prefix_install() {
     local suggested choice=""
     suggested="$(auto_node_name_prefix)"
     while :; do
-        printf '节点名前缀:\n'
-        printf '  1) 自动生成（%s）\n' "${suggested:-无}"
-        printf '  2) 自定义\n'
-        printf '  3) 无前缀\n'
-        printf '  0) 返回\n'
+        printf '\n节点名前缀:\n\n'
+        printf '  1) 自动生成（%s）\n\n' "${suggested:-无}"
+        printf '  2) 自定义\n\n'
+        printf '  3) 无前缀\n\n'
+        printf '  0) 返回\n\n'
         printf '选择 [1]: '
         prompt_read choice || return 1
         choice="$(normalize_number "${choice}")"
@@ -7071,11 +7073,11 @@ menu_set_node_name_prefix() {
     # 0 返回。选号后走 cmd_set_node_name_prefix（确认与落盘同命令行）。
     local choice="" custom=""
     while :; do
-        printf '改节点名前缀（当前 %s）:\n' "${CFG_NODE_NAME_PREFIX:-无}"
-        printf '  1) 自动生成（国家-公司名首词）\n'
-        printf '  2) 自定义\n'
-        printf '  3) 无前缀\n'
-        printf '  0) 返回\n'
+        printf '\n改节点名前缀（当前 %s）:\n\n' "${CFG_NODE_NAME_PREFIX:-无}"
+        printf '  1) 自动生成（国家-公司名首词）\n\n'
+        printf '  2) 自定义\n\n'
+        printf '  3) 无前缀\n\n'
+        printf '  0) 返回\n\n'
         printf '选择: '
         prompt_read choice || return 0
         choice="$(normalize_number "${choice}")"
@@ -8634,15 +8636,15 @@ choose_zone() {
         printf '%s' "${name}"
         return 0
     fi
-    printf '选择%s主域名:\n' "$1" >&2
+    printf '\n选择%s主域名:\n\n' "$1" >&2
     i=0
     while IFS= read -r name; do
         i=$((i + 1))
-        printf '  %d) %s\n' "${i}" "${name}" >&2
+        printf '  %d) %s\n\n' "${i}" "${name}" >&2
     done <<EOF
 $(printf '%s' "${CF_ZONES_JSON}" | jq -r '.[].name')
 EOF
-    printf '  0) 返回\n' >&2
+    printf '  0) 返回\n\n' >&2
     local choice=""
     while :; do
         if [ -n "${2:-}" ]; then
@@ -8693,8 +8695,8 @@ prompt_zones() {
             CFG_ZONE_ID=""; CFG_CAMO_ZONE_ID=""
             return 0
         fi
-        printf '伪装站与 CDN 选了同一个主域名 %s，分开签证书无意义。\n' "${CFG_ZONE}"
-        printf '  1) 重选伪装主域名\n\n  2) 改为同一主域名\n\n  0) 返回\n选择: '
+        printf '伪装站与 CDN 选了同一个主域名 %s，分开签证书无意义。\n\n' "${CFG_ZONE}"
+        printf '  1) 重选伪装主域名\n\n  2) 改为同一主域名\n\n  0) 返回\n\n选择: '
         local choice=""
         prompt_read choice || return 1
         choice="$(normalize_number "${choice}")"
@@ -8725,7 +8727,7 @@ probe_selected_zones_or_retry() {
             ask_yes_no "继续？（y=改好权限后重新判断或换 Token；n=返回不留文件）" n || yn=$?
             [ "${yn}" -eq 0 ] || return 1
             local choice=""
-            printf '  1) 已改好权限，重新判断\n\n  2) 重新输入 Token\n\n  0) 返回\n选择: '
+            printf '  1) 已改好权限，重新判断\n\n  2) 重新输入 Token\n\n  0) 返回\n\n选择: '
             prompt_read choice || return 1
             choice="$(normalize_number "${choice}")"
             case "${choice}" in
@@ -8780,6 +8782,7 @@ prompt_features_interactive() {
   6) camo     伪装站（公司内部门户页）
 
   0) 返回
+
 EOF
         local answer="" picked="" token
         if [ -n "${CFG_FEATURES}" ]; then
@@ -8877,14 +8880,14 @@ prompt_bindings() {
     # $1: 出站名。问绑定已建的哪些入站协议（编号或协议名，单选/多选；
     # all=全部；直接回车 / none = 不绑定，仅存储出站，之后再绑才生成节点）。
     local answer="" picked="" token
-    printf '出站 %s 绑定哪条入站？（单选或多选，编号或协议名，逗号或空格分隔；all=全部已启用协议；直接回车=不绑定，仅存储这条出站）\n' "$1" >&2
+    printf '出站 %s 绑定哪条入站？（单选或多选，编号或协议名，逗号或空格分隔；all=全部已启用协议；直接回车=不绑定，仅存储这条出站）\n\n' "$1" >&2
     local protos=() proto
     for proto in $(enabled_protocols); do
         protos+=("${proto}")
     done
     local i
     for i in "${!protos[@]}"; do
-        printf '  %d) %s\n' "$((i + 1))" "${protos[${i}]}" >&2
+        printf '  %d) %s\n\n' "$((i + 1))" "${protos[${i}]}" >&2
     done
     while :; do
         printf '输入编号或协议名（如 1 2 或 reality,anytls；回车不绑定，0 取消这条出站）: ' >&2
@@ -9467,6 +9470,7 @@ install_summary_modify() {
   5) WARP
 
   0) 返回汇总
+
 EOF
         local choice=""
         printf '选择: '
@@ -9512,7 +9516,7 @@ install_summary_and_confirm() {
             if [ "${INSTALL_INTERACTIVE}" -ne 1 ]; then
                 die "${perr}"
             fi
-            printf '  1) 修改端口\n\n  0) 取消安装\n选择: '
+            printf '  1) 修改端口\n\n  0) 取消安装\n\n选择: '
             local pchoice=""
             prompt_read pchoice || return 1
             pchoice="$(normalize_number "${pchoice}")"
@@ -9526,7 +9530,7 @@ install_summary_and_confirm() {
             confirm "确认安装？" || return 1
             return 0
         fi
-        printf '  1) 确认安装\n\n  2) 返回修改\n\n  0) 取消安装\n选择 [1]: '
+        printf '  1) 确认安装\n\n  2) 返回修改\n\n  0) 取消安装\n\n选择 [1]: '
         local choice=""
         prompt_read choice || return 1
         choice="$(normalize_number "${choice}")"
@@ -10752,6 +10756,7 @@ menu_logs() {
   3) DDNS / 证书续期
 
   0) 返回
+
 EOF
         printf '选择: '
         prompt_read choice || return 0
@@ -10784,9 +10789,9 @@ menu_show_nodes() {
   2) Clash YAML
 EOF
         if [ "${CFG_FEATURES}" = "ss2022" ]; then
-            printf '  3) 中转 outbound JSON\n'
+            printf '  3) 中转 outbound JSON\n\n'
         fi
-        printf '  0) 返回\n'
+        printf '  0) 返回\n\n'
         local choice=""
         printf '选择: '
         prompt_read choice || return 0
@@ -12614,10 +12619,10 @@ cmd_uninstall() {
     if [ "${full_uninstall}" -ne 1 ] && [ "${KEEP_CERT}" -ne 1 ] \
         && [ "${ASSUME_YES}" -ne 1 ] && [ -t 0 ]; then
         while :; do
-            printf '卸载方式:\n'
-            printf '  1) 普通卸载（保留证书备份到 /root/singbox-lite-cert-backup，重装同域名复用，免重签撞 Let'\''s Encrypt 上限）\n'
-            printf '  2) 全量卸载（连证书、证书备份、acme 账户/证书数据一起删；apt 软件包/系统日志等系统残留不删，见下方说明）\n'
-            printf '  0) 返回\n'
+            printf '\n卸载方式:\n\n'
+            printf '  1) 普通卸载（保留证书备份到 /root/singbox-lite-cert-backup，重装同域名复用，免重签撞 Let'\''s Encrypt 上限）\n\n'
+            printf '  2) 全量卸载（连证书、证书备份、acme 账户/证书数据一起删；apt 软件包/系统日志等系统残留不删，见下方说明）\n\n'
+            printf '  0) 返回\n\n'
             printf '请选择 [1]: '
             local uninstall_choice=""
             prompt_read uninstall_choice || uninstall_choice="0"
@@ -13175,6 +13180,80 @@ menu_update() {
     read_env_file soft 2>/dev/null || true
 }
 
+
+menu_protocol_label() {
+    case "$1" in
+        reality) printf 'reality（主端口 %s/TCP）' "${CFG_PORT}" ;;
+        anytls) printf 'anytls（独立端口 %s/TCP）' "${CFG_ANYTLS_PORT}" ;;
+        hy2) printf 'hy2（主端口 %s/UDP）' "${CFG_PORT}" ;;
+        cdn) printf 'cdn（回源端口 %s/TCP，客户端 %s:443）' \
+            "${CFG_CDN_ORIGIN_PORT:-随机}" "${CFG_CDN_PREFERRED_DOMAIN}" ;;
+        ss2022) printf 'ss2022（端口 %s/TCP+UDP）' "${CFG_SS_PORT:-随机}" ;;
+        camo) printf 'camo（伪装站 https://%s/）' "${CFG_CAMO_DOMAIN:-未定}" ;;
+    esac
+}
+
+menu_add_remove_protocol() {
+    # 增删拆开：先选增加/删除；增加只列未安装（并提示已安装），
+    # 删除只列已安装。编号为当前列表序号。
+    local mode="" answer="" feat="" i
+    local all_feats=(reality anytls hy2 cdn ss2022 camo)
+    local listed=()
+    printf '\n当前功能: %s\n\n' "${CFG_FEATURES}"
+    printf '  1) 增加协议\n\n'
+    printf '  2) 删除协议\n\n'
+    printf '  0) 返回\n\n'
+    printf '选择: '
+    prompt_read mode || return 0
+    mode="$(normalize_number "${mode}")"
+    case "${mode}" in
+        1)
+            printf '\n已安装: %s\n\n' "${CFG_FEATURES}"
+            for feat in "${all_feats[@]}"; do
+                feature_enabled "${feat}" || listed+=("${feat}")
+            done
+            if [ "${#listed[@]}" -eq 0 ]; then
+                printf '全部协议都已安装，没有可增加的。\n\n'
+                return 0
+            fi
+            printf '可增加:\n\n'
+            ;;
+        2)
+            for feat in "${all_feats[@]}"; do
+                feature_enabled "${feat}" && listed+=("${feat}")
+            done
+            if [ "${#listed[@]}" -eq 0 ]; then
+                printf '\n没有已安装的协议可删除。\n\n'
+                return 0
+            fi
+            printf '\n可删除（彻底删除、无反悔）:\n\n'
+            ;;
+        0|'') return 0 ;;
+        *) printf '\n输入不合法，请选 1/2/0。\n\n'; return 0 ;;
+    esac
+    for i in "${!listed[@]}"; do
+        printf '  %d) %s\n\n' "$((i + 1))" "$(menu_protocol_label "${listed[${i}]}")"
+    done
+    printf '  0) 返回\n\n'
+    printf '输入编号: '
+    prompt_read answer || return 0
+    answer="$(printf '%s' "${answer}" | tr -d '[:space:]')"
+    case "${answer}" in
+        0|'') return 0 ;;
+        *[!0-9]*) printf '\n请输入列表编号。\n\n'; return 0 ;;
+    esac
+    if [ "$((10#${answer}))" -lt 1 ] || [ "$((10#${answer}))" -gt "${#listed[@]}" ]; then
+        printf '\n编号超出范围（1-%d）。\n\n' "${#listed[@]}"
+        return 0
+    fi
+    feat="${listed[$((10#${answer} - 1))]}"
+    if [ "${mode}" = "1" ]; then
+        menu_run cmd_enable "${feat}"
+    else
+        menu_run cmd_disable "${feat}"
+    fi
+}
+
 menu_modify() {
     while :; do
         if [ -f "${ENV_PATH}" ]; then
@@ -13206,42 +13285,14 @@ menu_modify() {
  10) WARP 域名分流（开关/改域名/换模式/重建）
 
   0) 返回
+
 EOF
         local choice="" answer=""
         printf '选择: '
         prompt_read choice || return 0
         choice="$(normalize_number "${choice}")"
         case "${choice}" in
-            1)
-                printf '当前功能: %s\n' "${CFG_FEATURES}"
-                printf '  1) reality（主端口 %s/TCP）%s\n' "${CFG_PORT}" \
-                    "$(feature_enabled reality && printf ' [已启用]')"
-                printf '  2) anytls（独立端口 %s/TCP）%s\n' "${CFG_ANYTLS_PORT}" \
-                    "$(feature_enabled anytls && printf ' [已启用]')"
-                printf '  3) hy2（主端口 %s/UDP）%s\n' "${CFG_PORT}" \
-                    "$(feature_enabled hy2 && printf ' [已启用]')"
-                printf '  4) cdn（回源端口 %s/TCP，客户端 %s:443）%s\n' \
-                    "${CFG_CDN_ORIGIN_PORT:-随机}" "${CFG_CDN_PREFERRED_DOMAIN}" \
-                    "$(feature_enabled cdn && printf ' [已启用]')"
-                printf '  5) ss2022（端口 %s/TCP+UDP）%s\n' "${CFG_SS_PORT:-随机}" \
-                    "$(feature_enabled ss2022 && printf ' [已启用]')"
-                printf '  6) camo（伪装站 https://%s/）%s\n' "${CFG_CAMO_DOMAIN:-未定}" \
-                    "$(feature_enabled camo && printf ' [已启用]')"
-                printf '输入协议编号增删（未启用选=添加，已启用选=彻底删除、无反悔；0 返回）: '
-                prompt_read answer || continue
-                local feat=""
-                case "$(printf '%s' "${answer}" | tr -d '[:space:]')" in
-                    0|'') continue ;;
-                    1) feat="reality" ;; 2) feat="anytls" ;; 3) feat="hy2" ;;
-                    4) feat="cdn" ;; 5) feat="ss2022" ;; 6) feat="camo" ;;
-                    *) printf '请输入 1-6 的协议编号。\n'; continue ;;
-                esac
-                if feature_enabled "${feat}"; then
-                    menu_run cmd_disable "${feat}"
-                else
-                    menu_run cmd_enable "${feat}"
-                fi
-                ;;
+            1) menu_add_remove_protocol ;;
             2)
                 cmd_list_outbounds
                 local ob_names=() ob_name
@@ -13257,6 +13308,7 @@ EOF
                     printf '\n'
                 fi
                 cat <<'EOF'
+
   1) 添加出站
 
   2) 编辑出站
@@ -13272,6 +13324,7 @@ EOF
   或 outbound JSON 文件路径 / 直接粘贴 JSON。
 
   direct 始终绑全部协议；中转出站添加时可回车不绑定（仅存储），改绑定回车/none 清空。
+
 EOF
                 printf '选择: '
                 prompt_read answer || continue
@@ -13290,7 +13343,7 @@ EOF
                             printf '还没有中转出站，先选 1 添加。\n'
                             continue
                         fi
-                        printf '输入出站编号（1-%d，0 返回）: ' "${#ob_names[@]}"
+                        printf '\n输入出站编号（1-%d，0 返回）: ' "${#ob_names[@]}"
                         prompt_read name || continue
                         case "${name}" in
                             ''|0) continue ;;
@@ -13317,45 +13370,45 @@ EOF
                 esac
                 ;;
             3)
-                printf '  1) 改主端口（当前 %s）\n\n  2) 改 AnyTLS 端口（当前 %s）\n\n  0) 返回\n选择: ' \
+                printf '  1) 改主端口（当前 %s）\n\n  2) 改 AnyTLS 端口（当前 %s）\n\n  0) 返回\n\n选择: ' \
                     "${CFG_PORT}" "${CFG_ANYTLS_PORT}"
                 prompt_read answer || continue
                 if [ "${answer}" = "1" ]; then
-                    printf '新主端口（0 返回）: '
+                    printf '\n新主端口（0 返回）: '
                     prompt_read answer || continue
                     [ -n "${answer}" ] && [ "${answer}" != "0" ] \
                         && menu_run cmd_set_port "${answer}"
                 elif [ "${answer}" = "2" ]; then
-                    printf '新 AnyTLS 端口（0 返回）: '
+                    printf '\n新 AnyTLS 端口（0 返回）: '
                     prompt_read answer || continue
                     [ -n "${answer}" ] && [ "${answer}" != "0" ] \
                         && menu_run cmd_set_anytls_port "${answer}"
                 fi
                 ;;
             4)
-                printf '  1) 改回源端口（当前 %s）\n\n  2) 改优选域名（当前 %s）\n\n  0) 返回\n选择: ' \
+                printf '  1) 改回源端口（当前 %s）\n\n  2) 改优选域名（当前 %s）\n\n  0) 返回\n\n选择: ' \
                     "${CFG_CDN_ORIGIN_PORT:-未启用}" "${CFG_CDN_PREFERRED_DOMAIN}"
                 prompt_read answer || continue
                 if [ "${answer}" = "1" ]; then
-                    printf '新回源端口（任意未占用，random 随机，0 返回）: '
+                    printf '\n新回源端口（任意未占用，random 随机，0 返回）: '
                     prompt_read answer || continue
                     [ -n "${answer}" ] && [ "${answer}" != "0" ] \
                         && menu_run cmd_set_cdn_origin_port "${answer}"
                 elif [ "${answer}" = "2" ]; then
-                    printf '新优选域名（当前 %s，0 返回）: ' "${CFG_CDN_PREFERRED_DOMAIN}"
+                    printf '\n新优选域名（当前 %s，0 返回）: ' "${CFG_CDN_PREFERRED_DOMAIN}"
                     prompt_read answer || continue
                     [ -n "${answer}" ] && [ "${answer}" != "0" ] \
                         && menu_run cmd_set_cdn_preferred_domain "${answer}"
                 fi
                 ;;
             5)
-                printf '新 Reality 域名（当前 %s，完整域名，0 返回）: ' "${CFG_REALITY_TARGET:-未启用}"
+                printf '\n新 Reality 域名（当前 %s，完整域名，0 返回）: ' "${CFG_REALITY_TARGET:-未启用}"
                 prompt_read answer || continue
                 [ -n "${answer}" ] && [ "${answer}" != "0" ] \
                     && menu_run cmd_set_reality_domain "${answer}"
                 ;;
             6)
-                printf '改哪个？\n\n  1) camo（当前 %s）\n\n  2) cdn（当前 %s）\n\n  0) 返回\n选择: ' \
+                printf '改哪个？\n\n  1) camo（当前 %s）\n\n  2) cdn（当前 %s）\n\n  0) 返回\n\n选择: ' \
                     "${CFG_CAMO_DOMAIN:-无}" "${CFG_CDN_DOMAIN:-无}"
                 prompt_read answer || continue
                 case "${answer}" in
@@ -13366,16 +13419,16 @@ EOF
                 esac
                 local prefix="" zone=""
                 [ "${answer}" = "camo" ] && camo_prefix_sync_hint
-                printf '新前缀（只输前缀，0 返回）: '
+                printf '\n新前缀（只输前缀，0 返回）: '
                 prompt_read prefix || continue
                 [ -n "${prefix}" ] && [ "${prefix}" != "0" ] || continue
-                printf '新主域名（回车不换）: '
+                printf '\n新主域名（回车不换）: '
                 prompt_read zone || continue
                 menu_run cmd_set_domain "${answer}" "${prefix}" "${zone}"
                 ;;
             7) menu_run cmd_set_token ;;
             8)
-                printf '重置范围:\n\n  1) reality\n\n  2) anytls\n\n  3) hy2\n\n  4) cdn\n\n  5) ss2022\n\n  6) cdn-path\n\n  7) all（默认）\n\n  0) 返回\n选择 [7]: '
+                printf '重置范围:\n\n  1) reality\n\n  2) anytls\n\n  3) hy2\n\n  4) cdn\n\n  5) ss2022\n\n  6) cdn-path\n\n  7) all（默认）\n\n  0) 返回\n\n选择 [7]: '
                 prompt_read answer || continue
                 case "${answer}" in
                     1) answer="reality" ;; 2) answer="anytls" ;;
@@ -13386,7 +13439,7 @@ EOF
                 if [ "${answer}" != "0" ]; then
                     local reset_ob=""
                     if [ "${answer:-all}" != "cdn-path" ]; then
-                        printf '出站名（回车 = 全部出站 + 共享密钥轮换；填名 = 只重置该出站）: '
+                        printf '\n出站名（回车 = 全部出站 + 共享密钥轮换；填名 = 只重置该出站）: '
                         prompt_read reset_ob || continue
                     fi
                     if [ -n "${reset_ob}" ]; then
@@ -13416,7 +13469,7 @@ menu_installed() {
         fi
         # 首页只留简短一行（版本+协议），完整状态汇总点
         # 「查看脚本设置/状态」再显示，不进菜单就刷一大段。
-        printf '\nsingbox-lite %s，协议: %s\n' \
+        printf '\nsingbox-lite %s，协议: %s\n\n' \
             "${SCRIPT_VERSION}" "${CFG_FEATURES}"
         cat <<'EOF'
   1) 查看现有节点
@@ -13436,6 +13489,7 @@ menu_installed() {
   8) 查看脚本设置/状态
 
   0) 退出
+
 EOF
         local choice=""
         printf '选择: '
@@ -13465,11 +13519,13 @@ menu_partial() {
     warn "检测到残缺安装（状态文件/二进制/服务缺一部分）。"
     while :; do
         cat <<'EOF'
+
   1) 修复（按保存状态补完）
 
   2) 卸载清理（清干净后重新安装）
 
   0) 退出
+
 EOF
         local choice=""
         printf '选择: '

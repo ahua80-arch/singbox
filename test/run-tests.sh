@@ -909,6 +909,41 @@ printf '%s' "${V260_MENU_STATUS}" | grep -q '已装协议:' \
     && printf '%s' "${V260_MENU_STATUS}" | grep -q '节点名前缀:' \
     && ok "v2.6.0 菜单8显示完整状态汇总" || bad "v2.6.0 菜单8状态"
 
+# v2.6.1 子菜单提示行间空行 + 增删协议拆开（增加只列未安装并
+# 提示已安装，删除只列已安装）
+V261_PROTO="$(printf '3\n1\n1\n0\n0\n0\n' | menu_installed 2>&1)"
+V261_ADD="$(printf '1\n0\n' | menu_add_remove_protocol 2>&1)"
+V261_DEL="$(printf '2\n0\n' | menu_add_remove_protocol 2>&1)"
+V261_PREFIX="$(printf '0\n' | menu_set_node_name_prefix 2>&1)"
+V261_PROTO="${V261_PROTO}" V261_ADD="${V261_ADD}" V261_DEL="${V261_DEL}" \
+V261_PREFIX="${V261_PREFIX}" python3 - <<'PYEOF' && ok "v2.6.1 子菜单空行且增删协议拆开" || bad "v2.6.1 子菜单空行/增删拆分"
+import os
+proto, add, dele, prefix = (os.environ[k] for k in
+    ("V261_PROTO", "V261_ADD", "V261_DEL", "V261_PREFIX"))
+assert "协议: reality,anytls,hy2,cdn,camo\n\n  1) 查看现有节点" in proto
+assert "当前功能: reality,anytls,hy2,cdn,camo\n\n  1) 增加协议" in proto
+assert "1) 增加协议\n\n  2) 删除协议" in proto
+assert "0) 退出\n\n选择:" in proto
+assert "已安装:" in add and "可增加:" in add
+assert "可删除（彻底删除、无反悔）:" in dele
+assert "改节点名前缀" in prefix and ":\n\n  1)" in prefix
+assert "0) 返回\n\n选择:" in prefix
+PYEOF
+# 增加列表不含已安装、删除列表只含已安装（按当前 CFG_FEATURES 核对）
+V261_LIST_OK=1
+for f in reality anytls hy2 cdn ss2022 camo; do
+    if feature_enabled "${f}"; then
+        printf '%s' "${V261_ADD}" | grep -qE "^  [0-9]+\) ${f}（" && V261_LIST_OK=0
+        printf '%s' "${V261_DEL}" | grep -qE "^  [0-9]+\) ${f}（" || V261_LIST_OK=0
+    else
+        printf '%s' "${V261_ADD}" | grep -qE "^  [0-9]+\) ${f}（" || V261_LIST_OK=0
+        printf '%s' "${V261_DEL}" | grep -qE "^  [0-9]+\) ${f}（" && V261_LIST_OK=0
+    fi
+done
+[ "${V261_LIST_OK}" -eq 1 ] \
+    && ok "v2.6.1 增加只列未安装/删除只列已安装" \
+    || bad "v2.6.1 增删列表: add=${V261_ADD} del=${V261_DEL}"
+
 # ---- 脚本自更新下载校验（file:// 测试通道）----
 cat > "${TMP}/new-install.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -2776,7 +2811,7 @@ else
     bad "卸载取消回主菜单: ${MENU_CANCEL_OUT}"
 fi
 # 修改菜单启用展示端口
-MENU_MOD_OUT="$(printf '1\n0\n0\n' | menu_modify 2>&1)"
+MENU_MOD_OUT="$(printf '1\n2\n0\n0\n' | menu_modify 2>&1)"
 printf '%s' "${MENU_MOD_OUT}" | grep -q 'anytls（独立端口 8443/TCP）' \
     && ok "菜单增删协议展示各协议端口" || bad "菜单启用展示端口"
 
@@ -3730,7 +3765,7 @@ for pat in '5) 健康自检（doctor）' '6) 节点连通性自测' '7) 查看�
 done
 grep -q 'ss/socks/http/vless/vmess/trojan/hy2/tuic/anytls' "${SCRIPT_DIR}/install.sh" \
     && ok "P3 出站提示列全类型" || bad "P3 出站提示类型"
-grep -q '输入协议编号增删' "${SCRIPT_DIR}/install.sh" \
+grep -q '1) 增加协议' "${SCRIPT_DIR}/install.sh" \
     && grep -q '  1) 添加出站' "${SCRIPT_DIR}/install.sh" \
     && grep -q '  4) 改绑定（仅中转出站）' "${SCRIPT_DIR}/install.sh" \
     && ok "P3 修改菜单增删协议/出站编号化" || bad "P3 菜单编号化"
@@ -3855,9 +3890,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.6.0"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.6.0' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.6.0" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.6.1"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.6.1' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.6.1" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
