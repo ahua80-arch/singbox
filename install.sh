@@ -33,7 +33,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.5.6"
+SCRIPT_VERSION="2.5.7"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -120,6 +120,13 @@ CREATED_USER=0
 DOWNLOADED_VERSION=""
 CHANGE_BACKUP=""
 INSTALL_BACKUP=""
+# sing-box 更新事务（cmd_update_singbox）：临时新配置/旧配置备份
+# 在 ETC_DIR 下（含凭据），中断时 trap 须清理；已开始换二进制/
+# 配置后中断须恢复旧二进制+旧配置并重启，不能只清临时文件。
+UPDATE_SINGBOX_NEW_CFG=""
+UPDATE_SINGBOX_OLD_CFG_BAK=""
+UPDATE_SINGBOX_OLD_BIN=""
+UPDATE_SINGBOX_SWAP_ARMED=0
 READ_ENV_WARNED_KEYS=" "
 CF_HTTP_CODE=""
 CF_ZONES_JSON="[]"
@@ -680,9 +687,21 @@ camo_key_path() {
     if separate_camo_cert; then printf '%s' "${CAMO_KEY_PATH}"; else printf '%s' "${KEY_PATH}"; fi
 }
 
-separate_camo_zone() {
+separate_camo_zone_retained() {
+    # 原始分主域名关系（不看功能启用状态）：卸载清理保留域名
+    # 时要用——camo 已禁用但域名/DNS 仍保留在旧伪装 zone，
+    # 清理仍须去那个 zone，不能按主 zone 查。
     [ -n "${CFG_CAMO_ZONE:-}" ] && [ -n "${CFG_ZONE:-}" ] \
         && [ "${CFG_CAMO_ZONE}" != "${CFG_ZONE}" ]
+}
+
+separate_camo_zone() {
+    # 只看已启用功能：camo 未启用时 CFG_CAMO_ZONE 只是保留的
+    # 旧值（如仅启用 cdn 时换 CDN 主域名），不能因此误判分
+    # 主域名、去探针/校验未启用 camo 的旧 zone（新 Token 无
+    # 旧域名权限时会直接失败）。与 separate_camo_cert 同口径。
+    feature_enabled camo || return 1
+    separate_camo_zone_retained
 }
 
 separate_camo_cert() {
@@ -1382,7 +1401,9 @@ EOF_V4
 is_private_ipv4_octets() {
     # $1..$4 十进制八位组。私网/环回/链路本地/CGNAT/保留
     # （不含 TEST-NET 文档段，示例与测试夹具常用，不误报）。
-    local o1="$1" o2="$2"
+    # 192.0.0.0/24 是 IETF 协议分配段；192.0.1.0/24 等其余
+    # 192.0.x.x 是公网，不能按 192.0.0.0/16 误判。
+    local o1="$1" o2="$2" o3="$3"
     case "${o1}" in
         0|10|127) return 0 ;;
         100) [ "${o2}" -ge 64 ] && [ "${o2}" -le 127 ] && return 0 ;;
@@ -1390,7 +1411,7 @@ is_private_ipv4_octets() {
         172) [ "${o2}" -ge 16 ] && [ "${o2}" -le 31 ] && return 0 ;;
         192)
             [ "${o2}" -eq 168 ] && return 0
-            [ "${o2}" -eq 0 ] && return 0
+            [ "${o2}" -eq 0 ] && [ "${o3}" -eq 0 ] && return 0
             ;;
         # 198.18/15 是基准段兼常见 fake-ip 池，域名解析常落
         # 这里，不算私网误报（直连目的地仍被路由拦截）
@@ -1572,7 +1593,7 @@ EOF_CIDR4
         for prange in "0 16777215" "167772160 184549375" \
             "1681915904 1686110207" "2130706432 2147483647" \
             "2851995648 2852061183" "2886729728 2887778303" \
-            "3221225472 3221291007" "3232235520 3232301055" \
+            "3221225472 3221225727" "3232235520 3232301055" \
             "3758096384 4294967295"; do
             pstart="${prange%% *}"; pend="${prange##* }"
             if [ "${start}" -le "${pend}" ] && [ "${pstart}" -le "${end}" ]; then
@@ -1586,13 +1607,29 @@ EOF_CIDR4
     local -a garr parr
     groups="$(ipv6_expand_groups "${ip}")" || return 1
     read -ra garr <<< "${groups}"
+    # IPv4-mapped（::ffff:a.b.c.d）/ SIIT（::ffff:0:a.b.c.d）/
+    # 6to4（2002:xxxx:xxxx::）三种内嵌 IPv4 形式都逐段列出与
+    # is_private_ipv4_octets 同口径的私网子段：宽网段只要覆盖
+    # 任一内嵌私网子段即算覆盖私网（只列内嵌私网子段而非整个
+    # 转换前缀，内嵌公网的等价全覆盖形式不误报）。
+    # mapped 的 192.0.0.0/24 对应 /120（此前误写 /112，把
+    # 192.0.1.0/24 等公网也算私网，与 is_private_ipv4 不一致）。
     for priv in "::/128" "::1/128" "fe80::/10" "fc00::/7" \
         "ff00::/8" "100::/64" "64:ff9b::/96" "64:ff9b:1::/48" \
         "2001::/32" "::ffff:0:0/104" "::ffff:a00:0/104" \
         "::ffff:6440:0/106" "::ffff:7f00:0/104" \
         "::ffff:a9fe:0/112" "::ffff:ac10:0/108" \
-        "::ffff:c000:0/112" "::ffff:c0a8:0/112" \
-        "::ffff:e000:0/100" "::ffff:f000:0/100"; do
+        "::ffff:c000:0/120" "::ffff:c0a8:0/112" \
+        "::ffff:e000:0/100" "::ffff:f000:0/100" \
+        "::ffff:0:0:0/104" "::ffff:0:a00:0/104" \
+        "::ffff:0:6440:0/106" "::ffff:0:7f00:0/104" \
+        "::ffff:0:a9fe:0/112" "::ffff:0:ac10:0/108" \
+        "::ffff:0:c000:0/120" "::ffff:0:c0a8:0/112" \
+        "::ffff:0:e000:0/100" "::ffff:0:f000:0/100" \
+        "2002:0::/24" "2002:a00::/24" "2002:6440::/26" \
+        "2002:7f00::/24" "2002:a9fe::/32" "2002:ac10::/28" \
+        "2002:c000::/40" "2002:c0a8::/32" \
+        "2002:e000::/20" "2002:f000::/20"; do
         pfx="${priv##*/}"
         pgroups="$(ipv6_expand_groups "${priv%/*}")" || continue
         read -ra parr <<< "${pgroups}"
@@ -2681,8 +2718,9 @@ derive_domains() {
     fi
     [ -n "${CFG_ZONE}" ] || CFG_ZONE="${CFG_CAMO_ZONE}"
     [ -n "${CFG_CAMO_ZONE}" ] || CFG_CAMO_ZONE="${CFG_ZONE}"
-    if [ -n "${CFG_CAMO_ZONE}" ] && [ -n "${CFG_ZONE}" ] \
-        && [ "${CFG_CAMO_ZONE}" != "${CFG_ZONE}" ]; then
+    # 分主域名标志与 separate_camo_zone 同口径：camo 未启用时
+    # 保留的旧伪装 zone 不算分主域名（状态文件不误记）。
+    if separate_camo_zone; then
         CFG_SEPARATE_CAMO_ZONE=1
     else
         CFG_SEPARATE_CAMO_ZONE=0
@@ -3229,8 +3267,19 @@ read_env_file() {
     # $1=soft 时版本不兼容只返回 1 不 die（菜单父进程重读状态用，
     # 脚本刚更新完不能把菜单打死；动作子 shell 里仍 die 保证
     # set -e 被抑制时也不会带着半份状态继续）。
+    # $1=uninstall 时容错读（soft 读）：卸载是最后出路，状态
+    # 版本损坏/比脚本新/文件不可读都不能拦住本地清理——能解析
+    # 的字段照常解析规范化（供 Cloudflare/防火墙/用户清理尽力
+    # 而为），解析不了的按未知处理并告警，绝不 die。
     local soft="${1:-}"
-    [ -r "${ENV_PATH}" ] || die "读不到 ${ENV_PATH}，可能尚未安装。先运行: $0 install"
+    if [ ! -r "${ENV_PATH}" ]; then
+        if [ "${soft}" = "uninstall" ]; then
+            reset_cfg
+            warn "读不到状态文件 ${ENV_PATH}，卸载将按未知状态继续本地清理（Cloudflare/防火墙规则可能需手动清理）。"
+            return 1
+        fi
+        die "读不到 ${ENV_PATH}，可能尚未安装。先运行: $0 install"
+    fi
     reset_cfg
     local line key value
     while IFS= read -r line || [ -n "${line}" ]; do
@@ -3330,7 +3379,11 @@ read_env_file() {
                     printf '错误: 状态文件 STATE_VERSION 不合法: %s\n' "${CFG_STATE_VERSION}" >&2
                     return 1
                 fi
-                die "状态文件 STATE_VERSION 不合法: ${CFG_STATE_VERSION}，已停止以免误写。"
+                if [ "${soft}" = "uninstall" ]; then
+                    warn "状态文件 STATE_VERSION 不合法（${CFG_STATE_VERSION}），卸载容错继续：能解析的字段照常用于清理，Cloudflare/防火墙/服务用户清理可能不完整，请按卸载输出手动核对。"
+                else
+                    die "状态文件 STATE_VERSION 不合法: ${CFG_STATE_VERSION}，已停止以免误写。"
+                fi
             fi
             ;;
         *)
@@ -3340,7 +3393,11 @@ read_env_file() {
                         "${CFG_STATE_VERSION}" "${STATE_VERSION}" >&2
                     return 1
                 fi
-                die "状态文件版本 ${CFG_STATE_VERSION} 比当前脚本支持的 ${STATE_VERSION} 新，已停止读写以免丢字段。请用新版脚本操作。"
+                if [ "${soft}" = "uninstall" ]; then
+                    warn "状态文件版本 ${CFG_STATE_VERSION} 比当前脚本支持的 ${STATE_VERSION} 新，卸载容错继续：未知新字段会被忽略，Cloudflare/防火墙/服务用户清理可能不完整，请按卸载输出手动核对。"
+                else
+                    die "状态文件版本 ${CFG_STATE_VERSION} 比当前脚本支持的 ${STATE_VERSION} 新，已停止读写以免丢字段。请用新版脚本操作。"
+                fi
             fi
             ;;
     esac
@@ -4147,7 +4204,7 @@ cf_probe_ruleset_edit() {
         resp="$(cf_api_raw GET "/zones/${zone_id}/rulesets/${rs_id}")" \
             || return 2
         fresh="$(printf '%s' "${resp}" | jq -c '.result.rules // []')"
-        if [ "${fresh}" != "${rules}" ]; then
+        if ! cf_rules_equal "${fresh}" "${rules}"; then
             attempt=$((attempt + 1))
             continue
         fi
@@ -4577,6 +4634,26 @@ cf_ruleset_get_rules() {
     printf '%s' "${resp}" | jq -c '.result.rules // []'
 }
 
+cf_rules_normalized() {
+    # stdin: rules JSON。输出剥掉服务端元数据后的紧凑 JSON。
+    # Cloudflare 每次 PUT 都会给规则重新分配 id、递增 version、
+    # 更新 last_updated/created_on/modified_on（action_parameters
+    # 等嵌套对象里也可能带）；拿 PUT 前快照与 PUT 后重读做
+    # 字节级/深比较时不排除这些字段，会把自己的写入误判成
+    # 并发修改、重试 3 次后误报冲突。语义字段（ref/expression/
+    # action/action_parameters/description/enabled 等）全保留。
+    jq -c 'walk(if type == "object"
+        then del(.id, .version, .last_updated,
+                 .created_on, .modified_on)
+        else . end)' 2>/dev/null || printf 'null'
+}
+
+cf_rules_equal() {
+    # $1 $2: rules JSON 数组。排除服务端元数据后相等返回 0。
+    [ "$(printf '%s' "$1" | cf_rules_normalized)" \
+        = "$(printf '%s' "$2" | cf_rules_normalized)" ]
+}
+
 cf_ruleset_upsert_rule() {
     # $1 zone_id, $2 phase, $3 rule JSON（含 ref）
     local zone_id="$1" phase="$2" rule="$3"
@@ -4603,22 +4680,34 @@ cf_ruleset_upsert_rule() {
         new_rules="$(printf '%s' "${rules}" | jq -c --argjson rule "${rule}" \
             '[$rule] + [.[] | select(.ref != $rule.ref)]')"
         # PUT 前重读：快照已变则重试，不覆盖并发改动
+        # （比较排除 id/version/last_updated 等服务端元数据）
         fresh="$(cf_ruleset_get_rules "${zone_id}" "${ruleset_id}")"
-        if [ "${fresh}" != "${rules}" ]; then
+        if ! cf_rules_equal "${fresh}" "${rules}"; then
             attempt=$((attempt + 1))
             continue
         fi
         body="$(jq -cn --argjson rules "${new_rules}" '{rules:$rules}')"
         cf_api PUT "/zones/${zone_id}/rulesets/${ruleset_id}" "${body}" >/dev/null
-        # PUT 后核对：自有规则在首位且他人规则一条不少；
+        # PUT 后核对：自有规则在首位、语义字段与提交一致，
+        # 且他人规则一条不少、原序保留；比较一律排除服务端
+        # 元数据（PUT 后 id/version/last_updated 必变，不排除
+        # 会把自己的写入误判并发、3 次后误报冲突）。
         # 不符（并发写入交错）基于最新状态重试修复
         fresh="$(cf_ruleset_get_rules "${zone_id}" "${ruleset_id}")"
         if printf '%s' "${fresh}" | jq -e --argjson rule "${rule}" \
-                --argjson old "${rules}" \
                 '.[0].ref == $rule.ref
-                 and ([.[] | select(.ref != $rule.ref)]
-                      == [$old[] | select(.ref != $rule.ref)])' \
-                >/dev/null 2>&1; then
+                 and .[0].expression == $rule.expression
+                 and .[0].action == $rule.action
+                 and ((.[0].action_parameters // null)
+                      == ($rule.action_parameters // null))
+                 and ((.[0].description // "")
+                      == ($rule.description // ""))' \
+                >/dev/null 2>&1 \
+            && cf_rules_equal \
+                "$(printf '%s' "${fresh}" | jq -c --argjson rule "${rule}" \
+                    '[.[] | select(.ref != $rule.ref)]')" \
+                "$(printf '%s' "${rules}" | jq -c --argjson rule "${rule}" \
+                    '[.[] | select(.ref != $rule.ref)]')"; then
             return 0
         fi
         attempt=$((attempt + 1))
@@ -4646,16 +4735,16 @@ cf_ruleset_remove_rule() {
                 --arg id "${ruleset_id}" --argjson old "${rules}" \
                 '{kind:"ruleset",zone_id:$z,phase:$ph,ruleset_id:$id,old_rules:$old}')"
         fresh="$(cf_ruleset_get_rules "${zone_id}" "${ruleset_id}")"
-        if [ "${fresh}" != "${rules}" ]; then
+        if ! cf_rules_equal "${fresh}" "${rules}"; then
             attempt=$((attempt + 1))
             continue
         fi
         body="$(jq -cn --argjson rules "${new_rules}" '{rules:$rules}')"
         cf_api PUT "/zones/${zone_id}/rulesets/${ruleset_id}" "${body}" >/dev/null
         fresh="$(cf_ruleset_get_rules "${zone_id}" "${ruleset_id}")"
-        if printf '%s' "${fresh}" | jq -e --arg ref "${ref}" \
-                --argjson want "${new_rules}" \
-                '. == $want' >/dev/null 2>&1; then
+        # PUT 后剩余规则的 id/version/last_updated 会被服务端
+        # 更新，比较须排除元数据，否则误判并发重试后误报
+        if cf_rules_equal "${fresh}" "${new_rules}"; then
             log "Cloudflare: 已删除 singbox-lite 的 ${phase} 规则 (${ref})，其他规则保留。"
             return 0
         fi
@@ -6401,6 +6490,21 @@ cert_reissue_needed() {
 $(backup_cert_pairs)
 EOF_B
         [ "${backup_ok}" -eq 1 ] || return 0
+    done <<EOF_G
+$(cert_groups)
+EOF_G
+    return 1
+}
+
+cert_acme_registration_stale() {
+    # 任一当前证书组的 acme 注册与组不匹配（无注册/alt 残留旧
+    # 域名/目标路径不对）返回 0：续期校验会持续失败，须重新
+    # 注册（issue_certs 复用证书时只注册不重签）。
+    local group domains cert key
+    while IFS='|' read -r group domains cert key; do
+        [ -n "${group}" ] || continue
+        acme_registration_matches "${domains}" "${cert}" "${key}" \
+            || return 0
     done <<EOF_G
 $(cert_groups)
 EOF_G
@@ -8158,13 +8262,21 @@ status_summary() {
                singbox-lite-ddns.timer singbox-lite-renew.timer; do
         printf '%s: %s\n' "${svc}" "$(service_state "${svc}")"
     done
-    local cert
-    for cert in "${CERT_PATH}" "${CAMO_CERT_PATH}"; do
+    # 只显示当前证书组的证书：分主域名合并回同主域名后残留的
+    # 旧 camo-cert.pem（或禁用功能后保留的旧证书）不在当前组
+    # 里，显示出来会误以为仍在用/仍续期。
+    local cert cert_seen=" " _cert_group _cert_domains _cert_key
+    while IFS='|' read -r _cert_group _cert_domains cert _cert_key; do
+        [ -n "${cert}" ] || continue
+        case "${cert_seen}" in *" ${cert} "*) continue ;; esac
+        cert_seen="${cert_seen}${cert} "
         if [ -f "${cert}" ]; then
             printf '证书 %s 到期: %s\n' "$(basename "${cert}")" \
                 "$(openssl x509 -in "${cert}" -noout -enddate 2>/dev/null | cut -d= -f2)"
         fi
-    done
+    done <<EOF_CERTS
+$(cert_groups)
+EOF_CERTS
     [ -f "${DDNS_STATUS_PATH}" ] \
         && printf 'DDNS 上次结果: %s\n' "$(cat "${DDNS_STATUS_PATH}")"
     [ -f "${RENEW_STATUS_PATH}" ] \
@@ -8512,6 +8624,43 @@ install_traps() {
     trap 'on_exit_trap TERM' TERM
 }
 
+rollback_update_singbox() {
+    # cmd_update_singbox 中断/失败收尾（trap 调用，幂等）：
+    # 临时新配置/旧配置备份在 ETC_DIR 下含凭据，任何退出路径
+    # 都不能残留；已开始换二进制/配置（SWAP_ARMED）后中断，
+    # 须恢复旧二进制+旧配置并重启服务，不能留下新旧混搭或
+    # 服务停摆。先清全局再动手，防 trap 重入二次回滚。
+    local armed="${UPDATE_SINGBOX_SWAP_ARMED}"
+    local new_cfg="${UPDATE_SINGBOX_NEW_CFG}"
+    local old_cfg_bak="${UPDATE_SINGBOX_OLD_CFG_BAK}"
+    local old_bin="${UPDATE_SINGBOX_OLD_BIN}"
+    UPDATE_SINGBOX_SWAP_ARMED=0
+    UPDATE_SINGBOX_NEW_CFG=""
+    UPDATE_SINGBOX_OLD_CFG_BAK=""
+    UPDATE_SINGBOX_OLD_BIN=""
+    if [ "${armed}" -eq 1 ]; then
+        warn "sing-box 更新中断/失败，正在恢复旧二进制与旧配置..."
+        if [ -n "${old_bin}" ] && [ -f "${old_bin}" ]; then
+            install -m 0755 "${old_bin}" "${BIN_PATH}" \
+                || warn "恢复旧 sing-box 二进制失败，请手动处理 ${BIN_PATH}。"
+        fi
+        if [ -n "${old_cfg_bak}" ] && [ -f "${old_cfg_bak}" ]; then
+            mv "${old_cfg_bak}" "${CONFIG_PATH}" \
+                || warn "恢复旧配置失败，请手动处理 ${CONFIG_PATH}。"
+            chmod 600 "${CONFIG_PATH}" 2>/dev/null || true
+            chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" \
+                2>/dev/null || true
+        fi
+        [ -n "${new_cfg}" ] && rm -f "${new_cfg}"
+        restart_service singbox-lite.service \
+            || warn "旧版 sing-box 服务重启失败，请手动 systemctl restart singbox-lite 并查看 journalctl -u singbox-lite。"
+    else
+        [ -n "${new_cfg}" ] && rm -f "${new_cfg}"
+        [ -n "${old_cfg_bak}" ] && rm -f "${old_cfg_bak}"
+    fi
+    return 0
+}
+
 on_exit_trap() {
     local rc=$? sig="${1:-}"
     # 防重入：先摘掉全部 trap，信号 handler 里的 exit 不再触发
@@ -8525,6 +8674,13 @@ on_exit_trap() {
         esac
     fi
     TRAP_RUNNING=1
+    # sing-box 更新事务优先收尾（旧二进制备份在 TMP_DIR，
+    # 必须在 cleanup_tmp 之前恢复/清理临时配置）
+    if [ "${UPDATE_SINGBOX_SWAP_ARMED}" -eq 1 ] \
+        || [ -n "${UPDATE_SINGBOX_NEW_CFG}" ] \
+        || [ -n "${UPDATE_SINGBOX_OLD_CFG_BAK}" ]; then
+        rollback_update_singbox
+    fi
     if [ "${INSTALL_ARMED}" -eq 1 ] && [ "${INSTALL_OK}" -ne 1 ]; then
         rollback_install
     elif [ -n "${CHANGE_BACKUP}" ] && { [ "${rc}" -ne 0 ] || [ -n "${sig}" ]; }; then
@@ -12003,15 +12159,41 @@ cmd_disable() {
     done
     [ "${has_proto}" -eq 1 ] \
         || die "不能禁用最后一个协议（只剩伪装站不算）。要全部移除请用 uninstall。"
-    confirm "确认禁用功能 ${feature}？（凭据/绑定/DNS/证书保留，重新 enable 恢复原节点）" || return 1
+    # 证书组是否随禁用变化、剩余组是否需要重签/重新注册：
+    # 同主域名 camo+cdn 合并证书禁用其一后，现有证书 SAN 是
+    # 超集（doctor 判不精确）、旧合并注册 alt 残留被禁用域名，
+    # 只 cleanup 删注册会让续期/doctor 持续失败。须为剩余
+    # 域名重签（或复用备份的精确证书）并重新注册 acme。
+    # 分主域名禁用其一时剩余组证书/注册仍精确，只 cleanup。
+    local old_groups new_groups saved_features need_cert_fix=0
+    old_groups="$(cert_groups)"
+    saved_features="${CFG_FEATURES}"
+    CFG_FEATURES="$(normalize_features "${remaining}")"
+    new_groups="$(cert_groups)"
+    if [ "${old_groups}" != "${new_groups}" ] && needs_cf_cert \
+        && { cert_reissue_needed || cert_acme_registration_stale; }; then
+        need_cert_fix=1
+    fi
+    CFG_FEATURES="${saved_features}"
+    local cert_note="证书保留"
+    [ "${need_cert_fix}" -eq 1 ] \
+        && cert_note="剩余域名证书将重签或复用备份精确证书并重新注册续期（可能计入 Let's Encrypt 限流）"
+    confirm "确认禁用功能 ${feature}？（凭据/绑定/DNS 保留，重新 enable 恢复原节点；${cert_note}）" || return 1
     begin_change
     install_traps
     CFG_FEATURES="$(normalize_features "${remaining}")"
-    # 证书组随禁用缩小：清理不再属于当前组的旧 acme 注册
-    # （事务内，finish 失败回滚会恢复 acme 快照）。
-    cleanup_stale_acme_registrations
+    if [ "${need_cert_fix}" -eq 1 ]; then
+        # 为剩余域名重签/复用精确证书 + 重新注册 acme；
+        # issue_certs 末尾会清理旧合并注册（事务内，失败回滚）。
+        ensure_acme
+        issue_certs
+    else
+        # 证书组随禁用缩小：清理不再属于当前组的旧 acme 注册
+        # （事务内，finish 失败回滚会恢复 acme 快照）。
+        cleanup_stale_acme_registrations
+    fi
     finish_change
-    log "功能 ${feature} 已禁用。当前功能: ${CFG_FEATURES}（凭据/绑定/DNS/证书保留）"
+    log "功能 ${feature} 已禁用。当前功能: ${CFG_FEATURES}（凭据/绑定/DNS 保留）"
     print_client_info
 }
 
@@ -12338,7 +12520,9 @@ cmd_set_domain() {
     local old_domain="" old_zone="" old_camo_zone="${CFG_CAMO_ZONE}" \
         old_main_zone="${CFG_ZONE}" old_sep="${CFG_SEPARATE_CAMO_ZONE}" \
         old_camo_prefix="${CFG_CAMO_PREFIX}" old_cdn_prefix="${CFG_CDN_PREFIX}" \
-        old_camo_domain="${CFG_CAMO_DOMAIN}" old_cdn_domain="${CFG_CDN_DOMAIN}"
+        old_camo_domain="${CFG_CAMO_DOMAIN}" old_cdn_domain="${CFG_CDN_DOMAIN}" \
+        was_separate_retained=0
+    separate_camo_zone_retained && was_separate_retained=1
     case "${kind}" in
         camo) old_domain="${CFG_CAMO_DOMAIN}"; old_zone="${CFG_CAMO_ZONE}" ;;
         cdn) old_domain="${CFG_CDN_DOMAIN}"; old_zone="${CFG_ZONE}" ;;
@@ -12434,6 +12618,15 @@ cmd_set_domain() {
     cf_ensure_ssl_strict_for_proxied
     ensure_acme
     issue_certs
+    if ! separate_camo_zone_retained \
+        && { feature_enabled camo || [ "${was_separate_retained}" -eq 1 ]; }; then
+        # 分主域名合并回同主域名（或同主域名下残留）：当前证书
+        # 已是合并证书（cert.pem），旧 camo-cert.pem/camo-key.pem
+        # 不再是当前证书，删掉以免 status 显示、卸载误备份。
+        # 在事务内删除，finish_change 失败回滚会恢复。
+        rm -f "${CAMO_CERT_PATH}" "${CAMO_KEY_PATH}" \
+            "${CAMO_CERT_PATH}.tmp" "${CAMO_KEY_PATH}.tmp"
+    fi
     finish_change
     log "${kind} 域名已更新为 ${new_domain}。旧域名 ${old_domain} 的 DNS 记录保留，如不需要请到 Cloudflare 手动删除。"
     print_client_info
@@ -12792,11 +12985,15 @@ cmd_update_singbox() {
     if [ -f "${CONFIG_PATH}" ]; then
         new_cfg="$(mktemp "${cfg_dir}/.config.XXXXXX")" \
             || die "创建新配置临时文件失败，已保留旧二进制，未做改动。"
+        # 临时文件含凭据：登记到更新事务全局，中断 trap 清理
+        UPDATE_SINGBOX_NEW_CFG="${new_cfg}"
         old_cfg_bak="$(mktemp "${cfg_dir}/.config-bak.XXXXXX")" \
-            || { rm -f "${new_cfg}";
+            || { rm -f "${new_cfg}"; UPDATE_SINGBOX_NEW_CFG="";
                  die "创建旧配置备份失败，已保留旧二进制，未做改动。"; }
+        UPDATE_SINGBOX_OLD_CFG_BAK="${old_cfg_bak}"
         cp "${CONFIG_PATH}" "${old_cfg_bak}" \
             || { rm -f "${new_cfg}" "${old_cfg_bak}";
+                 UPDATE_SINGBOX_NEW_CFG=""; UPDATE_SINGBOX_OLD_CFG_BAK="";
                  die "备份旧配置失败，已保留旧二进制，未做改动。"; }
         local saved_bin_path="${BIN_PATH}" saved_cfg_version="${CFG_VERSION}"
         BIN_PATH="${TMP_DIR}/sing-box"
@@ -12807,11 +13004,13 @@ cmd_update_singbox() {
         CFG_VERSION="${saved_cfg_version}"
         if [ "${gen_rc}" -ne 0 ]; then
             rm -f "${new_cfg}" "${old_cfg_bak}"
+            UPDATE_SINGBOX_NEW_CFG=""; UPDATE_SINGBOX_OLD_CFG_BAK=""
             die "按新版 sing-box 重写配置失败，已保留旧二进制与旧配置，未做改动。"
         fi
         chmod 600 "${new_cfg}" 2>/dev/null || true
         if ! "${TMP_DIR}/sing-box" check -c "${new_cfg}"; then
             rm -f "${new_cfg}" "${old_cfg_bak}"
+            UPDATE_SINGBOX_NEW_CFG=""; UPDATE_SINGBOX_OLD_CFG_BAK=""
             die "新版 sing-box 校验新配置失败，已保留旧二进制与旧配置，未做改动。"
         fi
     else
@@ -12819,6 +13018,10 @@ cmd_update_singbox() {
             || die "新版 sing-box 校验现有配置失败，已保留旧二进制，未做改动。"
     fi
     cp -a "${BIN_PATH}" "${TMP_DIR}/sing-box.old"
+    # 旧二进制备份完成才武装中断回滚：此后任何中断/失败由
+    # trap 恢复旧二进制+旧配置并重启、清理 .config.* 临时文件
+    UPDATE_SINGBOX_OLD_BIN="${TMP_DIR}/sing-box.old"
+    UPDATE_SINGBOX_SWAP_ARMED=1
     install -m 0755 "${TMP_DIR}/sing-box" "${BIN_PATH}"
     if [ -n "${new_cfg}" ]; then
         chown "${SERVICE_USER}:${SERVICE_USER}" "${new_cfg}" 2>/dev/null || true
@@ -12829,6 +13032,11 @@ cmd_update_singbox() {
     fi
     if restart_service singbox-lite.service; then
         [ -n "${old_cfg_bak}" ] && rm -f "${old_cfg_bak}"
+        # 更新已成功运行：解除中断回滚（状态写入失败也不回滚）
+        UPDATE_SINGBOX_SWAP_ARMED=0
+        UPDATE_SINGBOX_NEW_CFG=""
+        UPDATE_SINGBOX_OLD_CFG_BAK=""
+        UPDATE_SINGBOX_OLD_BIN=""
         CFG_VERSION="${DOWNLOADED_VERSION}"
         write_env_file || die "sing-box 已更新到 ${CFG_VERSION} 并运行，但状态文件写入被拒绝（见上），请用新版脚本确认状态。"
         log "更新完成: sing-box ${CFG_VERSION}，配置已按新版重写，服务运行正常。"
@@ -12842,6 +13050,11 @@ cmd_update_singbox() {
                 2>/dev/null || true
         fi
         restart_service singbox-lite.service || true
+        # 已手动恢复：解除 trap 回滚，避免退出时二次恢复/重启
+        UPDATE_SINGBOX_SWAP_ARMED=0
+        UPDATE_SINGBOX_NEW_CFG=""
+        UPDATE_SINGBOX_OLD_CFG_BAK=""
+        UPDATE_SINGBOX_OLD_BIN=""
         die "更新失败，已恢复旧版 sing-box ${CFG_VERSION} 与旧配置。用 journalctl -u singbox-lite 查看原因。"
     fi
 }
@@ -12980,7 +13193,8 @@ cf_cleanup_best_effort() {
         [ -n "${main_zone_id}" ] \
             || failures="${failures} 主域名${CFG_ZONE}的zone查询"
     fi
-    if separate_camo_zone; then
+    # 保留域名清理按原始分主域名关系（camo 已禁用也去旧 zone）
+    if separate_camo_zone_retained; then
         camo_zone_id="$( (cf_zone_id_for "${CFG_CAMO_ZONE}") 2>/dev/null )" \
             || camo_zone_id=""
         [ -n "${camo_zone_id}" ] \
@@ -13050,7 +13264,9 @@ cmd_uninstall() {
     fi
     local have_env=0
     if [ -f "${ENV_PATH}" ]; then
-        read_env_file
+        # 容错读：状态版本损坏/过高/不可读也不能拦卸载
+        # （soft 读，失败不中断，本地清理照常进行）
+        read_env_file uninstall || true
         have_env=1
     fi
     # 卸载模式：普通（默认，保留证书备份免重签撞 LE 上限）/ 全量（连证书
@@ -13123,13 +13339,16 @@ cmd_uninstall() {
     fi
     local cert_backup_dir="${CERT_BACKUP_DIR}"
     if [ "${full_uninstall}" -ne 1 ]; then
-        if [ -f "${CERT_PATH}" ] || [ -f "${CAMO_CERT_PATH}" ]; then
-            # 逐对校验后备份：坏证书不覆盖已有好备份
-            [ -f "${CERT_PATH}" ] \
-                && backup_cert_pair "${CERT_PATH}" "${KEY_PATH}" cert.pem key.pem || true
-            [ -f "${CAMO_CERT_PATH}" ] \
-                && backup_cert_pair "${CAMO_CERT_PATH}" "${CAMO_KEY_PATH}" \
-                    camo-cert.pem camo-key.pem || true
+        # 逐对校验后备份：坏证书不覆盖已有好备份。camo 证书对
+        # 只在伪装域名仍在独立主域名时备份（含 camo 已禁用但
+        # 域名保留的情形，重装重启用可复用）——合并回同主域名
+        # 后残留的旧 camo-cert.pem 不是当前证书，误备份会污染
+        # 备份池（重装同域名时可能被当作候选）。
+        [ -f "${CERT_PATH}" ] \
+            && backup_cert_pair "${CERT_PATH}" "${KEY_PATH}" cert.pem key.pem || true
+        if separate_camo_zone_retained && [ -f "${CAMO_CERT_PATH}" ]; then
+            backup_cert_pair "${CAMO_CERT_PATH}" "${CAMO_KEY_PATH}" \
+                camo-cert.pem camo-key.pem || true
         fi
     fi
     systemctl disable --now singbox-lite.service singbox-lite-nginx.service \

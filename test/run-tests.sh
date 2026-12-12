@@ -3834,9 +3834,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.5.6"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.5.6' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.5.6" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.5.7"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.5.7' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.5.7" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -5576,6 +5576,351 @@ assert ".[0].id" not in journal and ".[0].content" not in journal
 assert "[.id, .content] | @tsv" in journal
 # load_input/apply_cli 两处纯分隔符拒绝
 assert s.count("node_name_prefix_pure_separators") >= 4
+PYEOF
+
+# ---- v2.5.7 七项修复回归 ----
+systemctl() { return 0; }
+SERVICE_USER="$(id -un)"
+mkdir -p "${ETC_DIR}" "${ACME_HOME}" "${CERT_BACKUP_DIR}" "$(dirname "${BIN_PATH}")"
+printf '#!/bin/sh\nexit 0\n' > "${BIN_PATH}"; chmod +x "${BIN_PATH}"
+# 记录型 mock acme（--issue 失败，复用备份分支必须注册续期）
+cat > "${ACME_HOME}/acme.sh" <<MOCKACME257
+#!/bin/sh
+printf '%s\n' "\$*" >> "${TMP}/acme-mock.log"
+case " \$* " in
+    *" --issue "*) exit 1 ;;
+    *" --renew "*) exit 0 ;;
+    *" --install-cert "*)
+        _d=""; _fc=""; _kf=""; _home=""
+        while [ \$# -gt 0 ]; do
+            case "\$1" in
+                -d) _d="\$2"; shift 2 ;;
+                --fullchain-file) _fc="\$2"; shift 2 ;;
+                --key-file) _kf="\$2"; shift 2 ;;
+                --home) _home="\$2"; shift 2 ;;
+                *) shift ;;
+            esac
+        done
+        if [ -n "\$_d" ] && [ -n "\$_home" ]; then
+            mkdir -p "\$_home/\${_d}_ecc"
+            printf "Le_RealFullChainPath='%s'\nLe_RealKeyPath='%s'\n" \
+                "\$_fc" "\$_kf" >> "\$_home/\${_d}_ecc/\${_d}.conf"
+        fi
+        exit 0 ;;
+esac
+exit 0
+MOCKACME257
+chmod +x "${ACME_HOME}/acme.sh"
+
+# 1a) 同主域名合并证书禁用 cdn：剩余 camo 域名复用精确备份
+# 证书并重新注册 acme，续期不再持续失败
+CFG_FEATURES="anytls,cdn,camo"
+CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.com"; CFG_SEPARATE_CAMO_ZONE=0
+CFG_CAMO_PREFIX="www257"; CFG_CDN_PREFIX="cdn257"
+CFG_CAMO_DOMAIN="www257.example.com"; CFG_CDN_DOMAIN="cdn257.example.com"
+CFG_TOKEN="test-token-dummy"; CFG_PORT=443; CFG_ANYTLS_PORT=8443
+CFG_CDN_ORIGIN_PORT=23456; CFG_PUBLIC_IPV4="203.0.113.10"; CFG_PUBLIC_IPV6=""
+CFG_PUBLIC_IPV4_SOURCE="manual"; CFG_PUBLIC_IPV6_SOURCE="manual"
+CFG_NODE_NAME_PREFIX=""; CFG_WARP_ENABLED=0
+gen_credentials direct all
+make_test_cert "${CERT_PATH}" "${KEY_PATH}" 365 www257.example.com \
+    www257.example.com,cdn257.example.com
+make_test_cert "${CERT_BACKUP_DIR}/v257-cert.pem" \
+    "${CERT_BACKUP_DIR}/v257-key.pem" 365 www257.example.com
+rm -rf "${ACME_HOME}/www257.example.com_ecc"
+mkdir -p "${ACME_HOME}/www257.example.com_ecc"
+printf "Le_Domain='www257.example.com'\nLe_Alt='cdn257.example.com'\nLe_RealFullChainPath='%s'\nLe_RealKeyPath='%s'\n" \
+    "${CERT_PATH}" "${KEY_PATH}" \
+    > "${ACME_HOME}/www257.example.com_ecc/www257.example.com.conf"
+write_env_file
+if (ASSUME_YES=1 cmd_disable cdn) >"${TMP}/v257-disable-cdn.log" 2>&1; then
+    read_env_file
+    if [ "${CFG_FEATURES}" = "anytls,camo" ] \
+        && [ "$(cert_sans "${CERT_PATH}" | tr '\n' ',')" = "www257.example.com," ] \
+        && acme_registration_matches "www257.example.com" "${CERT_PATH}" "${KEY_PATH}" \
+        && (cmd_renew_cert) >>"${TMP}/v257-disable-cdn.log" 2>&1; then
+        ok "v2.5.7 合并证书禁用cdn后剩余域名精确证书+注册+续期"
+    else bad "v2.5.7 禁用cdn证书: feat=${CFG_FEATURES} sans=$(cert_sans "${CERT_PATH}" | tr '\n' ',') log=$(cat "${TMP}/v257-disable-cdn.log")"; fi
+else bad "v2.5.7 禁用cdn应成功: $(cat "${TMP}/v257-disable-cdn.log")"; fi
+
+# 1b) 同主域名合并证书禁用 camo：剩余 cdn 域名同理，
+# 旧合并注册（首域名 www257）被清理
+CFG_FEATURES="reality,cdn,camo"
+CFG_REALITY_TARGET="www.debian.org"
+CFG_REALITY_PRIVATE_KEY="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+CFG_REALITY_PUBLIC_KEY="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+CFG_REALITY_SHORT_ID="0123abcd"
+gen_credentials direct all
+make_test_cert "${CERT_PATH}" "${KEY_PATH}" 365 www257.example.com \
+    www257.example.com,cdn257.example.com
+make_test_cert "${CERT_BACKUP_DIR}/v257cdn-cert.pem" \
+    "${CERT_BACKUP_DIR}/v257cdn-key.pem" 365 cdn257.example.com
+rm -rf "${ACME_HOME}/www257.example.com_ecc" "${ACME_HOME}/cdn257.example.com_ecc"
+mkdir -p "${ACME_HOME}/www257.example.com_ecc"
+printf "Le_Domain='www257.example.com'\nLe_Alt='cdn257.example.com'\nLe_RealFullChainPath='%s'\nLe_RealKeyPath='%s'\n" \
+    "${CERT_PATH}" "${KEY_PATH}" \
+    > "${ACME_HOME}/www257.example.com_ecc/www257.example.com.conf"
+write_env_file
+if (ASSUME_YES=1 cmd_disable camo) >"${TMP}/v257-disable-camo.log" 2>&1; then
+    read_env_file
+    if [ "${CFG_FEATURES}" = "reality,cdn" ] \
+        && [ "$(cert_sans "${CERT_PATH}" | tr '\n' ',')" = "cdn257.example.com," ] \
+        && acme_registration_matches "cdn257.example.com" "${CERT_PATH}" "${KEY_PATH}" \
+        && [ ! -d "${ACME_HOME}/www257.example.com_ecc" ] \
+        && (cmd_renew_cert) >>"${TMP}/v257-disable-camo.log" 2>&1; then
+        ok "v2.5.7 合并证书禁用camo后剩余域名精确证书+注册+续期"
+    else bad "v2.5.7 禁用camo证书: feat=${CFG_FEATURES} sans=$(cert_sans "${CERT_PATH}" | tr '\n' ',') log=$(cat "${TMP}/v257-disable-camo.log")"; fi
+else bad "v2.5.7 禁用camo应成功: $(cat "${TMP}/v257-disable-camo.log")"; fi
+
+# 2) 仅 cdn 启用时分主域名判断不看保留的旧 camo zone：
+# ensure_cf_for_feature 不探针未启用 camo 的旧 zone
+CFG_FEATURES="cdn"; CFG_ZONE="example.org"; CFG_CAMO_ZONE="example.com"
+CFG_CAMO_DOMAIN="www.example.com"; CFG_CDN_PREFIX="cdn"; CFG_CDN_DOMAIN=""
+derive_domains
+if ! separate_camo_zone && separate_camo_zone_retained \
+    && [ "${CFG_SEPARATE_CAMO_ZONE}" = "0" ] \
+    && [ "${CFG_CDN_DOMAIN}" = "cdn.example.org" ]; then
+    ok "v2.5.7 仅cdn时separate只看已启用功能"
+else bad "v2.5.7 separate判断: flag=${CFG_SEPARATE_CAMO_ZONE} cdn=${CFG_CDN_DOMAIN}"; fi
+CFG_FEATURES="cdn,camo"
+if separate_camo_zone; then
+    ok "v2.5.7 camo启用时分主域名判断恢复"
+else bad "v2.5.7 camo启用separate应为真"; fi
+CFG_FEATURES="cdn"; CFG_TOKEN="test-token-dummy"
+: > "${TMP}/v257-probed.log"
+( cf_verify_token() { return 0; }
+  cf_list_zones() { printf '[]'; }
+  cf_zone_id_for() { printf 'id-%s' "$1"; }
+  cf_probe_zone() { printf '%s\n' "$1" >> "${TMP}/v257-probed.log"; return 0; }
+  CF_OPTIONAL_MISSING=""
+  ensure_cf_for_feature cdn ) >/dev/null 2>&1
+if [ "$(cat "${TMP}/v257-probed.log")" = "id-example.org" ]; then
+    ok "v2.5.7 仅cdn改域名不探针未启用camo旧zone"
+else bad "v2.5.7 探针zone: $(cat "${TMP}/v257-probed.log")"; fi
+
+# 3a) status 只显示当前证书组，残留旧 camo-cert 不显示
+CFG_FEATURES="anytls,cdn,camo"
+CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.com"; CFG_SEPARATE_CAMO_ZONE=0
+CFG_CAMO_DOMAIN="www257.example.com"; CFG_CDN_DOMAIN="cdn257.example.com"
+CFG_PUBLIC_IPV4_SOURCE="manual"; CFG_PUBLIC_IPV6_SOURCE="manual"
+make_test_cert "${CERT_PATH}" "${KEY_PATH}" 365 www257.example.com \
+    www257.example.com,cdn257.example.com
+make_test_cert "${CAMO_CERT_PATH}" "${CAMO_KEY_PATH}" 365 www257.example.com
+V257_STATUS="$(status_summary 2>/dev/null)"
+if printf '%s' "${V257_STATUS}" | grep -q '证书 cert.pem 到期' \
+    && ! printf '%s' "${V257_STATUS}" | grep -q 'camo-cert.pem'; then
+    ok "v2.5.7 status不显示残留旧camo证书"
+else bad "v2.5.7 status证书行: $(printf '%s' "${V257_STATUS}" | grep '证书')"; fi
+
+# 3b/6) 卸载驱动：合并回同主域名残留 camo 证书对不误备份；
+# 状态版本过高/损坏容错卸载（本地清理照常、输出明示）
+cat > "${TMP}/v257-uninstall-driver.sh" <<'DRIVER'
+#!/usr/bin/env bash
+export SINGBOX_LITE_PREFIX="$1"
+source "$2/install.sh"
+set +e
+require_root() { :; }
+require_systemd() { :; }
+systemctl() { :; }
+ASSUME_YES=1
+UNINSTALL_FULL=0
+cmd_uninstall
+DRIVER
+v257_uninstall_case() {
+    # $1 目录 $2 STATE_VERSION 值
+    rm -rf "$1"
+    mkdir -p "$1/etc/singbox-lite" "$1/etc/systemd/system" "$1/run" \
+             "$1/opt/singbox-lite" "$1/usr/local/bin"
+    make_test_cert "$1/etc/singbox-lite/cert.pem" \
+        "$1/etc/singbox-lite/key.pem" 365 www257.example.com \
+        www257.example.com,cdn257.example.com
+    make_test_cert "$1/etc/singbox-lite/camo-cert.pem" \
+        "$1/etc/singbox-lite/camo-key.pem" 365 www257.example.com
+    printf '{}' > "$1/etc/singbox-lite/config.json"
+    cat > "$1/etc/singbox-lite/env" <<EOF
+STATE_VERSION=$2
+ZONE_NAME=example.com
+CAMO_ZONE_NAME=example.com
+CAMO_PREFIX=www257
+CDN_PREFIX=cdn257
+CAMO_DOMAIN=www257.example.com
+CDN_DOMAIN=cdn257.example.com
+FEATURES=anytls,cdn,camo
+SINGBOX_PORT=443
+EOF
+}
+v257_uninstall_case "${TMP}/v257-un-merge" "${STATE_VERSION}"
+bash "${TMP}/v257-uninstall-driver.sh" "${TMP}/v257-un-merge" \
+    "${SCRIPT_DIR}" >"${TMP}/v257-un-merge.log" 2>&1
+if [ -f "${TMP}/v257-un-merge/root/singbox-lite-cert-backup/cert.pem" ] \
+    && [ ! -e "${TMP}/v257-un-merge/root/singbox-lite-cert-backup/camo-cert.pem" ] \
+    && [ ! -e "${TMP}/v257-un-merge/etc/singbox-lite/env" ]; then
+    ok "v2.5.7 合并后卸载不误备份残留camo证书对"
+else bad "v2.5.7 卸载误备份: $(ls -R "${TMP}/v257-un-merge/root" 2>/dev/null) log=$(cat "${TMP}/v257-un-merge.log")"; fi
+v257_uninstall_case "${TMP}/v257-un-newer" 999
+bash "${TMP}/v257-uninstall-driver.sh" "${TMP}/v257-un-newer" \
+    "${SCRIPT_DIR}" >"${TMP}/v257-un-newer.log" 2>&1
+if [ ! -e "${TMP}/v257-un-newer/etc/singbox-lite/env" ] \
+    && [ -f "${TMP}/v257-un-newer/root/singbox-lite-cert-backup/cert.pem" ] \
+    && grep -q '卸载容错继续' "${TMP}/v257-un-newer.log" \
+    && grep -q '卸载完成' "${TMP}/v257-un-newer.log"; then
+    ok "v2.5.7 状态版本过高容错卸载"
+else bad "v2.5.7 版本过高卸载: $(cat "${TMP}/v257-un-newer.log")"; fi
+v257_uninstall_case "${TMP}/v257-un-corrupt" corrupt
+bash "${TMP}/v257-uninstall-driver.sh" "${TMP}/v257-un-corrupt" \
+    "${SCRIPT_DIR}" >"${TMP}/v257-un-corrupt.log" 2>&1
+if [ ! -e "${TMP}/v257-un-corrupt/etc/singbox-lite/env" ] \
+    && grep -q 'STATE_VERSION 不合法' "${TMP}/v257-un-corrupt.log" \
+    && grep -q '卸载完成' "${TMP}/v257-un-corrupt.log"; then
+    ok "v2.5.7 状态版本损坏容错卸载"
+else bad "v2.5.7 版本损坏卸载: $(cat "${TMP}/v257-un-corrupt.log")"; fi
+# 普通读仍拒绝过高版本（容错只限卸载）
+cat > "${ENV_PATH}" <<'EOF'
+STATE_VERSION=999
+FEATURES=reality
+EOF
+if (read_env_file) >/dev/null 2>&1; then
+    bad "v2.5.7 普通读过高版本应拒绝"
+else ok "v2.5.7 普通读过高版本仍拒绝"; fi
+if read_env_file uninstall >/dev/null 2>&1 \
+    && [ "${CFG_FEATURES}" = "reality" ]; then
+    ok "v2.5.7 卸载容错读解析已知字段"
+else bad "v2.5.7 卸载容错读: feat=${CFG_FEATURES}"; fi
+
+# 4) ruleset PUT 后比较排除服务端元数据：upsert/remove 一次成功
+if cf_rules_equal \
+        '[{"ref":"a","id":"1","version":1,"last_updated":"t1","action_parameters":{"origin":{"port":8443},"id":"n1"}}]' \
+        '[{"ref":"a","id":"2","version":2,"last_updated":"t2","created_on":"c","modified_on":"m","action_parameters":{"origin":{"port":8443},"id":"n2","version":3}}]' \
+    && ! cf_rules_equal '[{"ref":"a","expression":"x"}]' \
+        '[{"ref":"a","expression":"y","id":"2"}]'; then
+    ok "v2.5.7 ruleset比较排除元数据保留语义"
+else bad "v2.5.7 cf_rules_equal"; fi
+cat > "${TMP}/v257-rules-state.json" <<'EOF'
+[{"ref":"user-rule","expression":"(http.host eq \"other.example.com\")","action":"rewrite","id":"old-id","version":1,"last_updated":"2026-01-01T00:00:00Z"}]
+EOF
+: > "${TMP}/v257-rules-put.log"
+( CF_JOURNAL_FILE=""
+  cf_list_rulesets() { printf '[{"id":"rs1","phase":"http_request_origin","kind":"zone"}]'; }
+  cf_ruleset_get_rules() { cat "${TMP}/v257-rules-state.json"; }
+  cf_api() {
+      printf 'PUT\n' >> "${TMP}/v257-rules-put.log"
+      printf '%s' "$3" | jq -c '.rules | map(. + {id:"srv-new",version:99,last_updated:"2030-01-01T00:00:00Z",created_on:"c",modified_on:"m"})' \
+          > "${TMP}/v257-rules-state.json.tmp"
+      mv "${TMP}/v257-rules-state.json.tmp" "${TMP}/v257-rules-state.json"
+      printf '{"success":true}'
+  }
+  cf_ruleset_upsert_rule zone123 http_request_origin \
+      '{"ref":"singbox-lite-test","expression":"(http.host eq \"cdn257.example.com\")","action":"rewrite","action_parameters":{"origin":{"port":23456}},"description":"singbox-lite"}' \
+      && cf_ruleset_remove_rule zone123 http_request_origin singbox-lite-test
+) >"${TMP}/v257-rules.log" 2>&1
+V257_PUTS="$(grep -c PUT "${TMP}/v257-rules-put.log")"
+if [ "${V257_PUTS}" = "2" ] \
+    && [ "$(jq -r '.[0].ref' "${TMP}/v257-rules-state.json")" = "user-rule" ] \
+    && [ "$(jq 'length' "${TMP}/v257-rules-state.json")" = "1" ]; then
+    ok "v2.5.7 ruleset元数据变化upsert/remove一次成功不误判并发"
+else bad "v2.5.7 ruleset元数据: puts=${V257_PUTS} state=$(cat "${TMP}/v257-rules-state.json") log=$(cat "${TMP}/v257-rules.log")"; fi
+
+# 5) sing-box 更新中断 trap 回滚旧二进制/配置+清理临时文件
+mkdir -p "${TMP}/v257-upd-etc"
+printf 'new-bin' > "${TMP}/v257-upd-bin"
+printf 'old-bin' > "${TMP}/v257-upd-bin.old"
+printf 'new-config' > "${TMP}/v257-upd-etc/config.json"
+printf 'new-config-tmp' > "${TMP}/v257-upd-etc/.config.abc123"
+printf 'old-config' > "${TMP}/v257-upd-etc/.config-bak.abc123"
+: > "${TMP}/v257-upd-restart.log"
+( BIN_PATH="${TMP}/v257-upd-bin"
+  CONFIG_PATH="${TMP}/v257-upd-etc/config.json"
+  SERVICE_USER="$(id -un)"
+  systemctl() {
+      case "$1" in
+          restart) printf 'restart %s\n' "$2" >> "${TMP}/v257-upd-restart.log" ;;
+      esac
+      return 0
+  }
+  UPDATE_SINGBOX_NEW_CFG="${TMP}/v257-upd-etc/.config.abc123"
+  UPDATE_SINGBOX_OLD_CFG_BAK="${TMP}/v257-upd-etc/.config-bak.abc123"
+  UPDATE_SINGBOX_OLD_BIN="${TMP}/v257-upd-bin.old"
+  UPDATE_SINGBOX_SWAP_ARMED=1
+  install_traps
+  kill -TERM "${BASHPID}"
+) >"${TMP}/v257-upd.log" 2>&1
+V257_UPD_RC=$?
+if [ "${V257_UPD_RC}" -eq 143 ] \
+    && [ "$(cat "${TMP}/v257-upd-bin")" = "old-bin" ] \
+    && [ "$(cat "${TMP}/v257-upd-etc/config.json")" = "old-config" ] \
+    && [ ! -e "${TMP}/v257-upd-etc/.config.abc123" ] \
+    && [ ! -e "${TMP}/v257-upd-etc/.config-bak.abc123" ] \
+    && grep -q 'restart singbox-lite.service' "${TMP}/v257-upd-restart.log"; then
+    ok "v2.5.7 更新中断trap回滚旧二进制配置清临时文件重启"
+else bad "v2.5.7 更新中断回滚: rc=${V257_UPD_RC} bin=$(cat "${TMP}/v257-upd-bin") cfg=$(cat "${TMP}/v257-upd-etc/config.json") log=$(cat "${TMP}/v257-upd.log")"; fi
+# 未武装（换二进制前中断）只清临时文件、不动二进制/配置/不重启
+printf 'cur-bin' > "${TMP}/v257-upd-bin"
+printf 'cur-config' > "${TMP}/v257-upd-etc/config.json"
+printf 'tmp1' > "${TMP}/v257-upd-etc/.config.def456"
+printf 'tmp2' > "${TMP}/v257-upd-etc/.config-bak.def456"
+: > "${TMP}/v257-upd-restart.log"
+( BIN_PATH="${TMP}/v257-upd-bin"
+  CONFIG_PATH="${TMP}/v257-upd-etc/config.json"
+  systemctl() {
+      case "$1" in
+          restart) printf 'restart\n' >> "${TMP}/v257-upd-restart.log" ;;
+      esac
+      return 0
+  }
+  UPDATE_SINGBOX_NEW_CFG="${TMP}/v257-upd-etc/.config.def456"
+  UPDATE_SINGBOX_OLD_CFG_BAK="${TMP}/v257-upd-etc/.config-bak.def456"
+  UPDATE_SINGBOX_OLD_BIN=""
+  UPDATE_SINGBOX_SWAP_ARMED=0
+  rollback_update_singbox
+) >/dev/null 2>&1
+if [ "$(cat "${TMP}/v257-upd-bin")" = "cur-bin" ] \
+    && [ "$(cat "${TMP}/v257-upd-etc/config.json")" = "cur-config" ] \
+    && [ ! -e "${TMP}/v257-upd-etc/.config.def456" ] \
+    && [ ! -e "${TMP}/v257-upd-etc/.config-bak.def456" ] \
+    && [ ! -s "${TMP}/v257-upd-restart.log" ]; then
+    ok "v2.5.7 更新未武装中断只清临时文件"
+else bad "v2.5.7 更新未武装清理"; fi
+
+# 7) 私网 CIDR 口径：192.0.0.0/24 收窄 + SIIT/6to4 内嵌私网
+V257_CIDR_OK=1
+for c in "::ffff:c000:0/120" "192.0.0.0/24" "::ffff:0:0:0/96" \
+         "::ffff:0:7f00:0/104" "::ffff:0:c0a8:0/112" \
+         "::ffff:0:c000:0/120" "2002::/16" "2002:7f00::/24" \
+         "2002:c0a8::/32" "2002:6440::/26" "2002:c000::/40"; do
+    cidr_covers_private "${c}" || V257_CIDR_OK=0
+done
+for c in "::ffff:c000:100/120" "192.0.1.0/24" "::ffff:0:c000:100/120" \
+         "::ffff:0:808:808/128" "2002:808:808::/48" \
+         "2002:c000:100::/40"; do
+    cidr_covers_private "${c}" && V257_CIDR_OK=0
+done
+if [ "${V257_CIDR_OK}" -eq 1 ] \
+    && is_private_ip "192.0.0.1" && ! is_private_ip "192.0.1.1" \
+    && ! is_private_ip "::ffff:c000:101" \
+    && is_private_ip "::ffff:0:7f00:1" \
+    && is_private_ip "2002:c0a8:101::1"; then
+    ok "v2.5.7 私网CIDR收窄192.0.0.0/24补SIIT与6to4"
+else bad "v2.5.7 私网CIDR口径"; fi
+
+# 静态断言：set-domain 合并清理、update 武装/解除、卸载容错读
+V257_INSTALL="${SCRIPT_DIR}/install.sh" python3 - <<'PYEOF' && ok "v2.5.7 静态断言合并清理/更新武装/卸载容错" || bad "v2.5.7 静态断言"
+import os
+s = open(os.environ["V257_INSTALL"]).read()
+sd = s[s.index("cmd_set_domain()"):s.index("version_newer()")]
+assert 'rm -f "${CAMO_CERT_PATH}" "${CAMO_KEY_PATH}"' in sd
+assert sd.index("issue_certs") < sd.index('rm -f "${CAMO_CERT_PATH}"')
+assert sd.index('rm -f "${CAMO_CERT_PATH}"') < sd.index("\n    finish_change\n")
+upd = s[s.index("cmd_update_singbox()"):s.index("migrate_state()")]
+assert 'UPDATE_SINGBOX_NEW_CFG="${new_cfg}"' in upd
+assert upd.index('cp -a "${BIN_PATH}"') < upd.index("UPDATE_SINGBOX_SWAP_ARMED=1")
+assert upd.index("UPDATE_SINGBOX_SWAP_ARMED=1") < upd.index('install -m 0755 "${TMP_DIR}/sing-box"')
+assert upd.count("UPDATE_SINGBOX_SWAP_ARMED=0") >= 2
+trap = s[s.index("on_exit_trap()"):s.index("cert_key_matches()")]
+assert trap.index("\n        rollback_update_singbox\n") < trap.index("\n    cleanup_tmp\n")
+un = s[s.index("cmd_uninstall()"):]
+assert "read_env_file uninstall || true" in un
+dis = s[s.index("cmd_disable()"):s.index("cmd_set_port()")]
+assert "cert_acme_registration_stale" in dis and "issue_certs" in dis
 PYEOF
 
 
