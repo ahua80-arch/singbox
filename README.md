@@ -4,7 +4,7 @@
 Origin Rule 与 ACME DNS-01 证书签发。一台入口机可同时跑多个协议，
 节点按「协议 × 出站」组合生成，用哪个节点就是哪个出站（直连或经中转 VPS）。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.3.3
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.3.4
 - 支持系统：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
 - 不使用 Docker，不带面板；装好后用快捷命令 `singbox` 管理
 - 模型是要么安装、要么卸载：没有备份/恢复、订阅链接、流量统计、
@@ -32,8 +32,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
 5. 伪装 / CDN 名称只输前缀（如 `www`），脚本自动拼接所选域名；
    Reality 域名由用户完整输入；AnyTLS 独立端口默认 8443。
 6. 问「是否有自定义出站（中转）？」：没有（回车）则全部 `direct`
-   出站跳过；有则逐条输入节点链接（`ss://`、`socks5://`、`http://` /
-   `https://` 代理）或 outbound JSON（文件路径 / 直接粘贴），出站名默认
+   出站跳过；有则逐条输入节点链接（见下「出站与节点池」链接类型表）
+   或 outbound JSON（文件路径 / 直接粘贴），出站名默认
    取链接 `#名称`（可改、重名提示改名），回车后问绑定哪条入站
    （编号或协议名，单选 / 多选；回车不选 = 只存储这条出站，之后绑定
    才生成节点），可循环添加多条。只生成绑定的组合，不做全展开。
@@ -139,11 +139,23 @@ Full (Strict)，脚本会自动设置并记录原值（伪装分主域名时两�
   出站（如 `relay-hk`），每个中转出站是一份 sing-box outbound JSON。
   安装时先问是否有自定义出站，没有全部 direct；修改菜单「出站管理」
   可随时添加 / 编辑 / 删除中转出站并改绑定（绑定修改就在这里，命令行
-  `set-binding` 同效）。添加 / 编辑可输入节点链接（`ss://` SIP002
-  base64 与明文两种、`socks5://` / `socks://`、`http://` / `https://`
-  代理；`ss://` 带 plugin 参数不支持会报错）或 outbound JSON
+  `set-binding` 同效）。添加 / 编辑可输入节点链接或 outbound JSON
   （文件路径 / 直接粘贴）；链接解析失败可重输或跳过，不中断。
-  非交互 `--outbound` 仍为 JSON 文件格式不变。
+  非交互 `--outbound` 仍为 JSON 文件格式不变。支持的链接类型：
+
+  | 链接 | 解析内容 |
+  |---|---|
+  | `ss://` | SIP002 base64 与明文 method:password 两种；带 plugin 参数报错 |
+  | `vless://` | uuid、type=tcp/ws/grpc/httpupgrade、security=tls/reality/none、sni、fp、pbk、sid、flow、path、host、serviceName、alpn、insecure |
+  | `vmess://` | base64 JSON（ps/add/port/id/aid/net/host/path/tls/sni/fp/alpn） |
+  | `trojan://` | password、sni、type=ws/grpc 等、path/host、fp、alpn、insecure |
+  | `hysteria2://` / `hy2://` | password、sni、insecure、obfs/obfs-password、alpn；pinSHA256 与 sing-box 的 SPKI 指纹不是同一物，带此参数报错（改用 insecure=1 或 JSON） |
+  | `tuic://` | uuid:password、sni、congestion_control、udp_relay_mode、alpn、insecure |
+  | `anytls://` | password、sni、fp、alpn、insecure |
+  | `socks5://` / `socks://`、`http://` / `https://` | 代理链接，可带账号密码 |
+
+  wireguard / shadowtls / naive / ssh 等 sing-box 出站没有通用链接
+  格式，输入这类链接会明确报错，改用 outbound JSON 即可。
 - `direct` 不参与绑定调整：始终绑全部已启用协议，每个协议一个
   `-direct` 节点是常驻基础，修改菜单 / `set-binding` 对它不提供
   （拒绝并说明）。
@@ -246,16 +258,30 @@ nginx 版本。各单项行为：
 `update`（sing-box）/ `update-nginx` / `update-script`。acme.sh
 不自动更新。
 
-卸载：确认后列明删除内容，可选删除 DNS 记录、脚本的 Origin/Cache
-规则、恢复 Zone SSL 原值（含伪装 Zone）、删除脚本加的防火墙规则；
-停服务并删除二进制、配置、证书、凭据、定时器、快捷命令、伪装站
-文件与日志，回到未安装状态。不删系统 nginx 包，不动无关服务。
-卸载时可保留证书备份（交互默认保留，命令行 `--keep-cert`）到
-`/root/singbox-lite-cert-backup/`，重装时把证书放回原路径即可复用。
+卸载分两种，交互时先选（二次确认写清区别）：
+
+- **普通卸载（默认）**：停服务并删除二进制、配置、凭据、定时器、
+  快捷命令、伪装站文件与日志，回到未安装状态；证书备份保留到
+  `/root/singbox-lite-cert-backup/`，重装同域名把证书放回原路径即可
+  复用，避免反复用同一域名测试重签撞 Let's Encrypt 上限。
+  命令行 `singbox uninstall`（`--keep-cert` 等价，兼容旧写法）。
+- **全量卸载**：在普通卸载基础上连证书、证书备份目录、acme
+  账户/证书数据一起删，不留脚本痕迹。命令行
+  `singbox uninstall --full`；`--full` 与 `--keep-cert` 冲突报错。
+
+两种都可选删除 DNS 记录、脚本的 Origin/Cache 规则、恢复 Zone SSL
+原值（含伪装 Zone）、删除脚本加的防火墙规则；不删系统 nginx 包，
+不动无关服务。
 
 证书复用：安装 / 修改时若已有证书 SAN 覆盖全部所需域名且 30 天内
-不过期，脚本直接复用不重签；安装回滚也会先备份证书。DDNS 与证书
-续期各有 systemd 定时器，状态在状态摘要里可见。
+不过期，脚本直接复用不重签；安装回滚也会先备份证书。安装时还会
+扫描普通卸载保留的证书备份 `/root/singbox-lite-cert-backup/`，解析
+每张备份证书的 SAN 与到期时间：备份 SAN 全覆盖所需域名（分主域名
+双证书分别匹配）且 30 天内不过期时，交互询问「已有 xxx 域名的
+有效证书（到期 …），复用不重新申请？[Y/n]」，选 Y 恢复到证书
+路径跳过 ACME，选 n 正常签发；非交互模式（`--yes`）默认自动
+复用并在日志明示。备份过期或 SAN 不覆盖时只提示、不阻断，正常
+签发。DDNS 与证书续期各有 systemd 定时器，状态在状态摘要里可见。
 
 ## 防火墙与安全说明
 

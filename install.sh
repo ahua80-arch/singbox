@@ -24,7 +24,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="2.3.3"
+SCRIPT_VERSION="2.3.4"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -52,6 +52,7 @@ CACHE_DIR="${PREFIX}/var/cache/singbox-lite"
 UNIT_DIR="${PREFIX}/etc/systemd/system"
 SHORTCUT_PATH="${PREFIX}/usr/local/bin/singbox"
 LOGROTATE_PATH="${PREFIX}/etc/logrotate.d/singbox-lite"
+CERT_BACKUP_DIR="${PREFIX}/root/singbox-lite-cert-backup"
 LOCK_PATH="${PREFIX}/run/singbox-lite.lock"
 SERVICE_USER="singboxlite"
 OS_RELEASE_FILE="${SINGBOX_LITE_OS_RELEASE:-/etc/os-release}"
@@ -76,6 +77,7 @@ UPDATE_ALL=0
 SCRIPT_UPDATED=0
 DELETE_DNS=0
 KEEP_CERT=0
+UNINSTALL_FULL=0
 WITH_FEATURES=""
 CLI_PORT=""
 CLI_CDN_ORIGIN_PORT=""
@@ -775,8 +777,10 @@ outbound_udp_note() {
 }
 
 # ---------- 节点链接解析（自定义出站输入） ----------
-# 支持 ss://（SIP002 base64 userinfo 与明文 method:password）、
-# socks5:// / socks://、http:// / https:// 代理链接，转 sing-box outbound JSON。
+# 支持 ss://、vless://、vmess://、trojan://、hysteria2://（hy2://）、
+# tuic://、anytls://、socks5:// / socks://、http:// / https:// 代理链接，
+# 转 sing-box outbound JSON。wireguard/shadowtls/naive/ssh 等无通用链接
+# 格式的类型明确报错，提示改用 outbound JSON。
 # 解析失败只报错返回 1（不 die），交互调用方提示重输/跳过，不中断安装。
 
 url_decode() {
@@ -824,6 +828,136 @@ sanitize_outbound_name() {
     printf '%s' "${name}"
 }
 
+
+query_param() {
+    # $1 query 串；其余参数为候选键名（大小写敏感，逐个试）。
+    # 输出第一个命中的值（URL 解码）；无命中输出空。
+    local query="$1"; shift
+    local pair key value want
+    local IFS='&'
+    # shellcheck disable=SC2206
+    local pairs=(${query})
+    unset IFS
+    for want in "$@"; do
+        for pair in "${pairs[@]}"; do
+            key="$(url_decode "${pair%%=*}")"
+            if [ "${key}" = "${want}" ]; then
+                case "${pair}" in
+                    *=*) value="$(url_decode "${pair#*=}")" ;;
+                    *) value="" ;;
+                esac
+                printf '%s' "${value}"
+                return 0
+            fi
+        done
+    done
+    printf ''
+}
+
+link_truthy() {
+    case "$(printf '%s' "$1" | tr 'A-Z' 'a-z')" in
+        1|true|yes) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+build_tls_json() {
+    # $1 sni $2 fp $3 alpn(逗号分隔) $4 insecure(0/1) $5 reality pbk $6 reality sid
+    # 输出 sing-box tls 对象 JSON。
+    jq -n --arg sni "$1" --arg fp "$2" --arg alpn "$3" \
+        --argjson insecure "$4" --arg pbk "$5" --arg sid "$6" \
+        '{enabled: true}
+         + (if $sni != "" then {server_name: $sni} else {} end)
+         + (if $insecure == 1 then {insecure: true} else {} end)
+         + (if $alpn != "" then {alpn: ($alpn | split(",") | map(select(. != "")))} else {} end)
+         + (if $fp != "" then {utls: {enabled: true, fingerprint: $fp}} else {} end)
+         + (if $pbk != "" then {reality: ({enabled: true, public_key: $pbk}
+             + (if $sid != "" then {short_id: $sid} else {} end))} else {} end)'
+}
+
+build_transport_json() {
+    # $1 type(tcp/ws/grpc/httpupgrade/http) $2 path $3 host $4 serviceName
+    # tcp 输出空（无 transport）；不支持的类型返回 1。
+    case "$1" in
+        ''|tcp|none) printf '' ;;
+        ws|websocket)
+            jq -n --arg path "${2:-/}" --arg host "$3" \
+                '{type: "ws", path: $path}
+                 + (if $host != "" then {headers: {Host: $host}} else {} end)' ;;
+        grpc)
+            jq -n --arg svc "$4" \
+                '{type: "grpc"} + (if $svc != "" then {service_name: $svc} else {} end)' ;;
+        httpupgrade)
+            jq -n --arg path "${2:-/}" --arg host "$3" \
+                '{type: "httpupgrade", path: $path}
+                 + (if $host != "" then {host: $host} else {} end)' ;;
+        http|h2)
+            jq -n --arg path "${2:-/}" --arg host "$3" \
+                '{type: "http", path: $path}
+                 + (if $host != "" then {host: [$host]} else {} end)' ;;
+        *) return 1 ;;
+    esac
+}
+
+parse_vmess_link() {
+    # $1 vmess:// 之后的 base64 JSON 串；$2 输出文件；$3 fragment 名称
+    local payload="$1" outfile="$2" fragment="$3"
+    local json
+    json="$(b64url_decode "${payload%%[/?]*}")" || json=""
+    if [ -z "${json}" ] || ! printf '%s' "${json}" | jq -e 'type == "object"' >/dev/null 2>&1; then
+        printf 'vmess:// 链接不是合法的 base64 JSON。\n' >&2; return 1
+    fi
+    local add port id aid net host path tls sni fp alpn scy ps
+    add="$(printf '%s' "${json}" | jq -r '.add // ""')"
+    port="$(printf '%s' "${json}" | jq -r '.port // ""')"
+    id="$(printf '%s' "${json}" | jq -r '.id // ""')"
+    aid="$(printf '%s' "${json}" | jq -r '.aid // 0')"
+    net="$(printf '%s' "${json}" | jq -r '.net // "tcp"' | tr 'A-Z' 'a-z')"
+    host="$(printf '%s' "${json}" | jq -r '.host // ""')"
+    path="$(printf '%s' "${json}" | jq -r '.path // ""')"
+    tls="$(printf '%s' "${json}" | jq -r '.tls // ""' | tr 'A-Z' 'a-z')"
+    sni="$(printf '%s' "${json}" | jq -r '.sni // ""')"
+    fp="$(printf '%s' "${json}" | jq -r '.fp // ""')"
+    alpn="$(printf '%s' "${json}" | jq -r '.alpn // ""')"
+    scy="$(printf '%s' "${json}" | jq -r '.scy // "auto"')"
+    ps="$(printf '%s' "${json}" | jq -r '.ps // ""')"
+    if [ -z "${add}" ] || [ -z "${id}" ]; then
+        printf 'vmess:// 链接缺少 add 或 id。\n' >&2; return 1
+    fi
+    [ -n "${port}" ] || port=443
+    if ! validate_port "${port}"; then
+        printf 'vmess:// 链接端口不合法: %s。\n' "${port}" >&2; return 1
+    fi
+    case "${aid}" in ''|*[!0-9]*) aid=0 ;; esac
+    local transport=""
+    case "${net}" in
+        tcp|ws|grpc|httpupgrade|http|h2)
+            transport="$(build_transport_json "${net}" "${path}" "${host}" "${path}")" \
+                || { printf 'vmess:// 不支持的传输类型: %s。\n' "${net}" >&2; return 1; } ;;
+        *)
+            printf 'vmess:// 不支持的传输类型: %s（kcp/quic 等请改用 outbound JSON）。\n' "${net}" >&2
+            return 1 ;;
+    esac
+    [ -n "${sni}" ] || sni="${host}"
+    local tls_json="null"
+    if [ "${tls}" = "tls" ]; then
+        tls_json="$(build_tls_json "${sni}" "${fp}" "${alpn}" 0 "" "")"
+    fi
+    LINK_OUTBOUND_NAME="$(sanitize_outbound_name "${ps:-${fragment}}")"
+    LINK_OUTBOUND_TYPE="vmess"
+    jq -n --arg tag "${LINK_OUTBOUND_NAME:-relay}" --arg server "${add}" \
+        --argjson port "${port}" --arg uuid "${id}" --argjson aid "${aid}" \
+        --arg scy "${scy}" --argjson tls "${tls_json}" \
+        --argjson transport "${transport:-null}" \
+        '{type: "vmess", tag: $tag, server: $server, server_port: $port,
+          uuid: $uuid, security: $scy, alter_id: $aid}
+         + (if $tls != null then {tls: $tls} else {} end)
+         + (if $transport != null then {transport: $transport} else {} end)' \
+        > "${outfile}" || return 1
+    chmod 600 "${outfile}" 2>/dev/null || true
+    return 0
+}
+
 LINK_OUTBOUND_NAME=""
 LINK_OUTBOUND_TYPE=""
 parse_outbound_link() {
@@ -846,12 +980,20 @@ parse_outbound_link() {
         *#*) fragment="${rest#*#}"; rest="${rest%%#*}" ;;
     esac
     case "${scheme}" in
-        ss|socks|socks5|http|https) ;;
+        ss|socks|socks5|http|https|vless|vmess|trojan|hysteria2|hy2|tuic|anytls) ;;
+        wireguard|wg|shadowtls|naive|ssh|hysteria|shadow-tls)
+            printf '%s:// 没有通用链接格式（sing-box 虽支持该出站类型），请改用 outbound JSON 输入。\n' \
+                "${scheme}" >&2
+            return 1 ;;
         *)
-            printf '不支持的链接类型 %s://（支持 ss://、socks5://、socks://、http://、https:// 代理链接；其它协议请提供 outbound JSON）。\n' \
+            printf '不支持的链接类型 %s://（支持 ss/vless/vmess/trojan/hysteria2/hy2/tuic/anytls/socks5/http/https；其它协议请提供 outbound JSON）。\n' \
                 "${scheme}" >&2
             return 1 ;;
     esac
+    if [ "${scheme}" = "vmess" ]; then
+        parse_vmess_link "${rest}" "${outfile}" "${fragment}"
+        return $?
+    fi
     # ss 旧式整串 base64：ss://base64(method:password@host:port)#名称
     if [ "${scheme}" = "ss" ]; then
         case "${rest}" in
@@ -910,7 +1052,7 @@ parse_outbound_link() {
         case "${scheme}" in
             socks|socks5) port=1080 ;;
             http) port=80 ;;
-            https) port=443 ;;
+            https|vless|trojan|hysteria2|hy2|tuic|anytls) port=443 ;;
             *)
                 printf '链接缺少端口（%s:// 需要 host:port）。\n' "${scheme}" >&2
                 return 1 ;;
@@ -999,6 +1141,152 @@ parse_outbound_link() {
                  + (if $password != "" then {password: $password} else {} end)
                  + (if $tls then {tls: {enabled: true}} else {} end)' \
                 > "${outfile}" || return 1
+            ;;
+        vless|trojan|hysteria2|hy2|tuic|anytls)
+            local q_security q_sni q_fp q_alpn q_insecure q_type q_path q_host \
+                q_svc q_flow q_pbk q_sid q_enc
+            q_security="$(query_param "${query}" security | tr 'A-Z' 'a-z')"
+            q_sni="$(query_param "${query}" sni peer serverName server_name)"
+            q_fp="$(query_param "${query}" fp fingerprint)"
+            q_alpn="$(query_param "${query}" alpn)"
+            q_type="$(query_param "${query}" type network | tr 'A-Z' 'a-z')"
+            q_path="$(query_param "${query}" path)"
+            q_host="$(query_param "${query}" host)"
+            q_svc="$(query_param "${query}" serviceName service_name)"
+            q_flow="$(query_param "${query}" flow)"
+            q_pbk="$(query_param "${query}" pbk publicKey)"
+            q_sid="$(query_param "${query}" sid shortId)"
+            q_enc="$(query_param "${query}" encryption | tr 'A-Z' 'a-z')"
+            q_insecure=0
+            if link_truthy "$(query_param "${query}" insecure allowInsecure allow_insecure)"; then
+                q_insecure=1
+            fi
+            [ -n "${q_sni}" ] || q_sni="${q_host}"
+            local transport="" tls_json="null"
+            case "${scheme}" in
+                vless|trojan)
+                    transport="$(build_transport_json "${q_type:-tcp}" "${q_path}" "${q_host}" "${q_svc}")" \
+                        || { printf '%s:// 不支持的传输类型: %s（请改用 outbound JSON）。\n' \
+                                "${scheme}" "${q_type}" >&2; return 1; } ;;
+            esac
+            case "${scheme}" in
+                vless)
+                    if [ -n "${q_enc}" ] && [ "${q_enc}" != "none" ]; then
+                        printf 'vless:// encryption=%s 不支持（仅 none）。\n' "${q_enc}" >&2
+                        return 1
+                    fi
+                    case "${q_security}" in
+                        ''|none) ;;
+                        tls)
+                            tls_json="$(build_tls_json "${q_sni}" "${q_fp}" "${q_alpn}" "${q_insecure}" "" "")" ;;
+                        reality)
+                            if [ -z "${q_pbk}" ]; then
+                                printf 'vless:// Reality 链接缺少 pbk（公钥）。\n' >&2
+                                return 1
+                            fi
+                            [ -n "${q_sni}" ] || q_sni="${host}"
+                            tls_json="$(build_tls_json "${q_sni}" "${q_fp:-chrome}" "${q_alpn}" 0 "${q_pbk}" "${q_sid}")" ;;
+                        *)
+                            printf 'vless:// 不支持的 security: %s。\n' "${q_security}" >&2
+                            return 1 ;;
+                    esac
+                    local uuid
+                    uuid="$(url_decode "${userinfo}")"
+                    [ -n "${uuid}" ] || { printf 'vless:// 链接缺少 uuid。\n' >&2; return 1; }
+                    LINK_OUTBOUND_TYPE="vless"
+                    jq -n --arg tag "${tag}" --arg server "${host}" \
+                        --argjson port "${port}" --arg uuid "${uuid}" \
+                        --arg flow "${q_flow}" --argjson tls "${tls_json}" \
+                        --argjson transport "${transport:-null}" \
+                        '{type: "vless", tag: $tag, server: $server,
+                          server_port: $port, uuid: $uuid}
+                         + (if $flow != "" then {flow: $flow} else {} end)
+                         + (if $tls != null then {tls: $tls} else {} end)
+                         + (if $transport != null then {transport: $transport} else {} end)' \
+                        > "${outfile}" || return 1
+                    ;;
+                trojan)
+                    local password
+                    password="$(url_decode "${userinfo}")"
+                    [ -n "${password}" ] || { printf 'trojan:// 链接缺少密码。\n' >&2; return 1; }
+                    tls_json="$(build_tls_json "${q_sni}" "${q_fp}" "${q_alpn}" "${q_insecure}" "" "")"
+                    LINK_OUTBOUND_TYPE="trojan"
+                    jq -n --arg tag "${tag}" --arg server "${host}" \
+                        --argjson port "${port}" --arg password "${password}" \
+                        --argjson tls "${tls_json}" \
+                        --argjson transport "${transport:-null}" \
+                        '{type: "trojan", tag: $tag, server: $server,
+                          server_port: $port, password: $password, tls: $tls}
+                         + (if $transport != null then {transport: $transport} else {} end)' \
+                        > "${outfile}" || return 1
+                    ;;
+                hysteria2|hy2)
+                    local password obfs obfs_pw pin
+                    password="$(url_decode "${userinfo}")"
+                    [ -n "${password}" ] || { printf 'hysteria2:// 链接缺少密码。\n' >&2; return 1; }
+                    pin="$(query_param "${query}" pinSHA256 pinsha256 pin_sha256)"
+                    if [ -n "${pin}" ]; then
+                        printf 'hysteria2:// 链接带 pinSHA256（证书 DER 指纹），与 sing-box 的 certificate_public_key_sha256（SPKI 指纹）不是同一物，无法直接映射，已拒绝。请改用 insecure=1，或提供 outbound JSON 并填 base64 的 SPKI 指纹。\n' >&2
+                        return 1
+                    fi
+                    obfs="$(query_param "${query}" obfs | tr 'A-Z' 'a-z')"
+                    obfs_pw="$(query_param "${query}" obfs-password obfs_password obfsPassword)"
+                    if [ -n "${obfs}" ] && [ "${obfs}" != "salamander" ]; then
+                        printf 'hysteria2:// 不支持的 obfs: %s（仅 salamander）。\n' "${obfs}" >&2
+                        return 1
+                    fi
+                    tls_json="$(build_tls_json "${q_sni}" "" "${q_alpn}" "${q_insecure}" "" "")"
+                    LINK_OUTBOUND_TYPE="hysteria2"
+                    jq -n --arg tag "${tag}" --arg server "${host}" \
+                        --argjson port "${port}" --arg password "${password}" \
+                        --arg obfs "${obfs}" --arg obfs_pw "${obfs_pw}" \
+                        --argjson tls "${tls_json}" \
+                        '{type: "hysteria2", tag: $tag, server: $server,
+                          server_port: $port, password: $password, tls: $tls}
+                         + (if $obfs != "" then {obfs: {type: $obfs, password: $obfs_pw}} else {} end)' \
+                        > "${outfile}" || return 1
+                    ;;
+                tuic)
+                    local uuid password cc urm
+                    case "${userinfo}" in
+                        *:*)
+                            uuid="$(url_decode "${userinfo%%:*}")"
+                            password="$(url_decode "${userinfo#*:}")" ;;
+                        *)
+                            printf 'tuic:// 链接应为 uuid:password@host:port。\n' >&2
+                            return 1 ;;
+                    esac
+                    [ -n "${uuid}" ] && [ -n "${password}" ] \
+                        || { printf 'tuic:// 链接缺少 uuid 或密码。\n' >&2; return 1; }
+                    cc="$(query_param "${query}" congestion_control congestion-control congestionControl)"
+                    urm="$(query_param "${query}" udp_relay_mode udp-relay-mode udpRelayMode)"
+                    tls_json="$(build_tls_json "${q_sni}" "" "${q_alpn:-h3}" "${q_insecure}" "" "")"
+                    LINK_OUTBOUND_TYPE="tuic"
+                    jq -n --arg tag "${tag}" --arg server "${host}" \
+                        --argjson port "${port}" --arg uuid "${uuid}" \
+                        --arg password "${password}" --arg cc "${cc}" \
+                        --arg urm "${urm}" --argjson tls "${tls_json}" \
+                        '{type: "tuic", tag: $tag, server: $server,
+                          server_port: $port, uuid: $uuid, password: $password,
+                          tls: $tls}
+                         + (if $cc != "" then {congestion_control: $cc} else {} end)
+                         + (if $urm != "" then {udp_relay_mode: $urm} else {} end)' \
+                        > "${outfile}" || return 1
+                    ;;
+                anytls)
+                    local password
+                    password="$(url_decode "${userinfo}")"
+                    [ -n "${password}" ] || { printf 'anytls:// 链接缺少密码。\n' >&2; return 1; }
+                    tls_json="$(build_tls_json "${q_sni}" "${q_fp}" "${q_alpn}" "${q_insecure}" "" "")"
+                    LINK_OUTBOUND_TYPE="anytls"
+                    jq -n --arg tag "${tag}" --arg server "${host}" \
+                        --argjson port "${port}" --arg password "${password}" \
+                        --argjson tls "${tls_json}" \
+                        '{type: "anytls", tag: $tag, server: $server,
+                          server_port: $port, password: $password, tls: $tls}' \
+                        > "${outfile}" || return 1
+                    ;;
+            esac
             ;;
     esac
     chmod 600 "${outfile}" 2>/dev/null || true
@@ -3446,7 +3734,7 @@ rollback_install() {
     remove_firewall_rules
     # 证书不随回滚删除：备份到 /root 供重装复用，免重签撞限流。
     if [ -f "${CERT_PATH}" ] || [ -f "${CAMO_CERT_PATH}" ]; then
-        local cert_backup="${PREFIX}/root/singbox-lite-cert-backup"
+        local cert_backup="${CERT_BACKUP_DIR}"
         mkdir -p "${cert_backup}"; chmod 700 "${cert_backup}"
         [ -f "${CERT_PATH}" ] && install -m 644 "${CERT_PATH}" "${cert_backup}/cert.pem"
         [ -f "${KEY_PATH}" ] && install -m 600 "${KEY_PATH}" "${cert_backup}/key.pem"
@@ -3494,17 +3782,99 @@ cert_reusable() {
     return 0
 }
 
+
+cert_sans() {
+    # 输出证书 SAN 域名（小写，每行一个）；解析失败输出空。
+    openssl x509 -in "$1" -noout -ext subjectAltName 2>/dev/null \
+        | tr ',' '\n' | sed -n 's/.*DNS:\([^[:space:]]*\).*/\1/p' | tr 'A-Z' 'a-z'
+}
+
+cert_enddate() {
+    openssl x509 -in "$1" -noout -enddate 2>/dev/null | sed -n 's/^notAfter=//p'
+}
+
+backup_cert_pairs() {
+    # 扫描证书备份目录，输出每行: 证书路径|私钥路径
+    # 认 cert.pem/key.pem、camo-cert.pem/camo-key.pem 及任意 *-cert.pem/*-key.pem 配对。
+    [ -d "${CERT_BACKUP_DIR}" ] || return 0
+    local cert key base
+    for cert in "${CERT_BACKUP_DIR}"/*cert*.pem; do
+        [ -f "${cert}" ] || continue
+        base="$(basename "${cert}")"
+        case "${base}" in
+            cert.pem) key="${CERT_BACKUP_DIR}/key.pem" ;;
+            *-cert.pem) key="${CERT_BACKUP_DIR}/${base%-cert.pem}-key.pem" ;;
+            *) continue ;;
+        esac
+        [ -f "${key}" ] && printf '%s|%s\n' "${cert}" "${key}"
+    done
+}
+
+find_reusable_backup_cert() {
+    # $1 域名逗号列表。找到 SAN 全覆盖且 30 天内不过期的备份证书时
+    # 输出 证书路径|私钥路径|到期时间 并返回 0；备份存在但过期/不覆盖
+    # 时 stderr 提示（不阻断）并返回 1。
+    local domains="$1" cert key sans enddate found_any=0
+    while IFS='|' read -r cert key; do
+        [ -n "${cert}" ] || continue
+        found_any=1
+        if cert_reusable "${cert}" "${key}" "${domains}"; then
+            printf '%s|%s|%s\n' "${cert}" "${key}" "$(cert_enddate "${cert}")"
+            return 0
+        fi
+        sans="$(cert_sans "${cert}" | tr '\n' ',' | sed 's/,$//')"
+        enddate="$(cert_enddate "${cert}")"
+        warn "检测到证书备份 ${cert}（SAN: ${sans:-解析失败}，到期: ${enddate:-未知}），未全覆盖所需域名 ${domains} 或 30 天内到期，不复用，正常签发。"
+    done <<EOF
+$(backup_cert_pairs)
+EOF
+    return 1
+}
+
+restore_backup_cert() {
+    # $1 备份证书 $2 备份私钥 $3 目标证书 $4 目标私钥 $5 域名 $6 到期
+    install -m 644 "$1" "$3"
+    install -m 600 "$2" "$4"
+    chown "${SERVICE_USER}:${SERVICE_USER}" "$4" 2>/dev/null || true
+    log "已复用证书备份（SAN: $5，到期: $6），跳过 ACME 签发，避免撞 Let's Encrypt 上限。"
+}
+
 issue_certs() {
     # 按 cert_groups 签发（分主域名时两张）。acme.sh 须已装到 ACME_HOME。
     local group domains cert key first d
     while IFS='|' read -r group domains cert key; do
         [ -n "${group}" ] || continue
         if cert_reusable "${cert}" "${key}" "${domains}"; then
-            log "复用现有证书（${group}，SAN: ${domains}），不重新签发。"
+            log "复用现有证书（${group}，SAN: ${domains}，到期: $(cert_enddate "${cert}")），不重新签发。"
             chmod 644 "${cert}"; chmod 600 "${key}"
             # sing-box 以服务用户读 AnyTLS/Hy2 的伪装证书私钥，nginx 以 root 读。
             chown "${SERVICE_USER}:${SERVICE_USER}" "${key}" 2>/dev/null || true
             continue
+        fi
+        # 证书备份检测：普通卸载保留的备份若 SAN 全覆盖且 30 天内不过期，
+        # 交互询问复用，非交互（--yes）默认自动复用并日志明示。
+        local backup_hit backup_cert backup_key backup_end
+        if backup_hit="$(find_reusable_backup_cert "${domains}")"; then
+            backup_cert="${backup_hit%%|*}"
+            backup_key="$(printf '%s' "${backup_hit}" | cut -d'|' -f2)"
+            backup_end="${backup_hit##*|}"
+            # 本循环 stdin 被 heredoc 占用，交互询问须读 /dev/tty。
+            if [ "${ASSUME_YES}" -eq 1 ] \
+                || { [ ! -t 0 ] && [ ! -t 1 ]; } || [ ! -r /dev/tty ]; then
+                log "检测到 ${domains} 的有效证书备份（到期: ${backup_end}），非交互模式自动复用，不重新申请。"
+                restore_backup_cert "${backup_cert}" "${backup_key}" \
+                    "${cert}" "${key}" "${domains}" "${backup_end}"
+                continue
+            elif { printf '已有 %s 的有效证书备份（到期: %s），复用不重新申请？ [Y/n] ' \
+                    "${domains}" "${backup_end}"
+                   local reuse_answer=""; read -r reuse_answer < /dev/tty || reuse_answer=""
+                   case "${reuse_answer}" in ''|y|Y|yes|YES|Yes) true ;; *) false ;; esac; }; then
+                restore_backup_cert "${backup_cert}" "${backup_key}" \
+                    "${cert}" "${key}" "${domains}" "${backup_end}"
+                continue
+            else
+                log "不复用证书备份，正常签发（${group}: ${domains}）。"
+            fi
         fi
         local args=()
         first=""
@@ -5500,9 +5870,34 @@ cmd_uninstall() {
         read_env_file
         have_env=1
     fi
-    log "将卸载 singbox-lite: 停服务、删 unit/二进制/配置/证书/凭据/出站/伪装站/日志/快捷命令 singbox。"
+    # 卸载模式：普通（默认，保留证书备份免重签撞 LE 上限）/ 全量（连证书
+    # 与证书备份、acme 数据一起删）。--full 全量；--keep-cert 等价普通。
+    local full_uninstall="${UNINSTALL_FULL}"
+    if [ "${full_uninstall}" -ne 1 ] && [ "${KEEP_CERT}" -ne 1 ] \
+        && [ "${ASSUME_YES}" -ne 1 ] && [ -t 0 ]; then
+        while :; do
+            printf '卸载方式:\n'
+            printf '  1) 普通卸载（保留证书备份到 /root/singbox-lite-cert-backup，重装同域名复用，免重签撞 Let'\''s Encrypt 上限）\n'
+            printf '  2) 全量卸载（连证书、证书备份、acme 账户/证书数据一起删，不留痕迹）\n'
+            printf '  0) 返回\n'
+            printf '请选择 [1]: '
+            local uninstall_choice=""
+            read -r uninstall_choice || uninstall_choice="0"
+            case "${uninstall_choice}" in
+                ''|1) full_uninstall=0; break ;;
+                2) full_uninstall=1; break ;;
+                0) log "已取消卸载。"; return 0 ;;
+                *) printf '输入不合法，请输入 1、2 或 0。\n' ;;
+            esac
+        done
+    fi
+    if [ "${full_uninstall}" -eq 1 ]; then
+        log "全量卸载 singbox-lite: 停服务、删 unit/二进制/配置/证书/证书备份/acme 数据/凭据/出站/伪装站/日志/快捷命令 singbox，不留痕迹。"
+    else
+        log "普通卸载 singbox-lite: 停服务、删 unit/二进制/配置/凭据/出站/伪装站/日志/快捷命令 singbox；证书备份保留到 /root/singbox-lite-cert-backup，重装同域名可复用。"
+    fi
     log "apt 软件包（nginx 等）保留；不碰系统 DNS 与其他服务。"
-    confirm "确认卸载？"
+    confirm "确认$([ "${full_uninstall}" -eq 1 ] && printf '全量' || printf '普通')卸载？"
     if [ "${have_env}" -eq 1 ] && needs_cf_cert; then
         local delete_dns="${DELETE_DNS}" remove_rules=0 restore_ssl=0
         if [ "${ASSUME_YES}" -ne 1 ] && [ -t 0 ]; then
@@ -5557,20 +5952,16 @@ cmd_uninstall() {
             remove_firewall_rules
         fi
     fi
-    local keep_cert="${KEEP_CERT}"
-    if [ "${keep_cert}" -ne 1 ] && [ "${ASSUME_YES}" -ne 1 ] && [ -t 0 ] \
-        && { [ -f "${CERT_PATH}" ] || [ -f "${CAMO_CERT_PATH}" ]; } \
-        && ask_yes_no "保留证书备份（重装复用，免重签撞限流）？" y; then
-        keep_cert=1
-    fi
-    if [ "${keep_cert}" -eq 1 ]; then
-        local cert_backup="${PREFIX}/root/singbox-lite-cert-backup"
-        mkdir -p "${cert_backup}"; chmod 700 "${cert_backup}"
-        [ -f "${CERT_PATH}" ] && install -m 644 "${CERT_PATH}" "${cert_backup}/cert.pem"
-        [ -f "${KEY_PATH}" ] && install -m 600 "${KEY_PATH}" "${cert_backup}/key.pem"
-        [ -f "${CAMO_CERT_PATH}" ] && install -m 644 "${CAMO_CERT_PATH}" "${cert_backup}/camo-cert.pem"
-        [ -f "${CAMO_KEY_PATH}" ] && install -m 600 "${CAMO_KEY_PATH}" "${cert_backup}/camo-key.pem"
-        log "证书已备份到 ${cert_backup}（重装时放回 ${ETC_DIR}/ 即可复用）。"
+    local cert_backup_dir="${CERT_BACKUP_DIR}"
+    if [ "${full_uninstall}" -ne 1 ]; then
+        if [ -f "${CERT_PATH}" ] || [ -f "${CAMO_CERT_PATH}" ]; then
+            mkdir -p "${cert_backup_dir}"; chmod 700 "${cert_backup_dir}"
+            [ -f "${CERT_PATH}" ] && install -m 644 "${CERT_PATH}" "${cert_backup_dir}/cert.pem"
+            [ -f "${KEY_PATH}" ] && install -m 600 "${KEY_PATH}" "${cert_backup_dir}/key.pem"
+            [ -f "${CAMO_CERT_PATH}" ] && install -m 644 "${CAMO_CERT_PATH}" "${cert_backup_dir}/camo-cert.pem"
+            [ -f "${CAMO_KEY_PATH}" ] && install -m 600 "${CAMO_KEY_PATH}" "${cert_backup_dir}/camo-key.pem"
+            log "证书已备份到 ${cert_backup_dir}（重装时放回 ${ETC_DIR}/ 即可复用）。"
+        fi
     fi
     systemctl disable --now singbox-lite.service singbox-lite-nginx.service \
         singbox-lite-ddns.timer singbox-lite-renew.timer >/dev/null 2>&1 || true
@@ -5586,11 +5977,20 @@ cmd_uninstall() {
             *) die "路径异常，拒绝删除: ${d}" ;;
         esac
     done
+    if [ "${full_uninstall}" -eq 1 ]; then
+        # acme 账户/证书数据在 ${OPT_DIR}/acme，已随 OPT_DIR 删除；
+        # 再删证书备份目录与运行锁，不留脚本痕迹。
+        case "${cert_backup_dir}" in
+            */singbox-lite-cert-backup) rm -rf "${cert_backup_dir}" ;;
+            *) die "路径异常，拒绝删除: ${cert_backup_dir}" ;;
+        esac
+        rm -f "${LOCK_PATH}"
+    fi
     if [ "${CFG_USER_CREATED}" = "1" ] && id "${SERVICE_USER}" >/dev/null 2>&1; then
         userdel "${SERVICE_USER}" >/dev/null 2>&1 \
             || warn "删除系统用户 ${SERVICE_USER} 失败，可手动 userdel ${SERVICE_USER}。"
     fi
-    log "卸载完成，本机已清理干净，回到未安装状态。"
+    log "$([ "${full_uninstall}" -eq 1 ] && printf '全量' || printf '普通')卸载完成，本机已清理干净，回到未安装状态。"
     if [ "${CFG_NGINX_BY_US}" = "1" ]; then
         log "提示: nginx 是本脚本 apt 装的，软件包保留，系统 nginx.service 保持禁用；需要时 systemctl enable --now nginx。"
     fi
@@ -5957,7 +6357,8 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
   ./install.sh update --all [--yes]     更新全部可更新项（脚本/sing-box/nginx）
   ./install.sh update-nginx [--yes]     更新 nginx（apt 只升级 nginx 与 stream 模块）
   ./install.sh update-script [--yes]    更新脚本本身（${DEFAULT_UPDATE_URL}）
-  ./install.sh uninstall [--yes] [--delete-dns] [--keep-cert]
+  ./install.sh uninstall [--yes] [--delete-dns] [--keep-cert|--full]
+                                        默认普通卸载（保留证书备份）；--full 全量卸载连证书备份/acme 数据一起删
   ./install.sh enable <功能> [--bind 出站名列表|none] [--yes]
   ./install.sh disable <功能> [--yes]   凭据/绑定/DNS/证书保留
   ./install.sh add-outbound <name> <文件|节点链接> [--bind reality,anytls|all|none] [--yes]
@@ -6064,6 +6465,7 @@ main() {
             --all) UPDATE_ALL=1 ;;
             --delete-dns) DELETE_DNS=1 ;;
             --keep-cert) KEEP_CERT=1 ;;
+            --full) UNINSTALL_FULL=1 ;;
             -h|--help|help) usage; return 0 ;;
             *) die "未知参数: $1。运行 $0 --help 查看用法。" ;;
         esac
@@ -6086,6 +6488,12 @@ main() {
         return 0
     fi
 
+    if [ "${UNINSTALL_FULL}" -eq 1 ] && [ "${KEEP_CERT}" -eq 1 ]; then
+        die "--full（全量卸载删证书）与 --keep-cert（保留证书）冲突，只能选一个。"
+    fi
+    if [ "${UNINSTALL_FULL}" -eq 1 ] && [ "${cmd}" != "uninstall" ]; then
+        die "--full 只用于 uninstall 命令。"
+    fi
     case "${cmd}" in
         show|list-outbounds) ;;
         *) acquire_lock ;;

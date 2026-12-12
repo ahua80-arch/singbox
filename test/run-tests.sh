@@ -1193,7 +1193,7 @@ parse_outbound_link "https://proxy.example.com:8443#tlsproxy" "${TMP}/link-https
     && [ "$(jq -r '.tls.enabled' "${TMP}/link-https.json")" = "true" ] \
     && ok "https 代理链接带 tls" || bad "https 链接解析"
 # 坏链接报错返回非零（不中断）
-if parse_outbound_link "vless://uuid@h.example.com:443" "${TMP}/link-x.json" 2>/dev/null; then
+if parse_outbound_link "bogus://uuid@h.example.com:443" "${TMP}/link-x.json" 2>/dev/null; then
     bad "不支持 scheme 应报错"
 else
     ok "不支持 scheme 报错"
@@ -1256,6 +1256,249 @@ cmd_add_outbound relay-link "ss://aes-256-gcm:pw@203.0.113.9:8388#link" none >/d
     && [ -z "$(outbound_bindings relay-link)" ] \
     && ok "add-outbound 链接输入零绑定" || bad "add-outbound 链接输入"
 cmd_remove_outbound relay-link >/dev/null
+
+
+# ---- v2.3.4 出站链接补全 + 卸载普通/全量 ----
+U="123e4567-e89b-12d3-a456-426614174000"
+parse_outbound_link "vless://${U}@203.0.113.5:443?security=reality&sni=www.microsoft.com&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=abcd&flow=xtls-rprx-vision&type=tcp#VL" "${TMP}/link-vless.json" \
+    && [ "$(jq -r '.tls.reality.public_key + " " + .tls.reality.short_id + " " + .flow + " " + .tls.utls.fingerprint' "${TMP}/link-vless.json")" = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA abcd xtls-rprx-vision chrome" ] \
+    && ok "vless reality 链接解析" || bad "vless reality 链接解析"
+parse_outbound_link "vless://${U}@203.0.113.5:443?security=tls&sni=e.com&type=ws&path=%2Fws&host=e.com&alpn=h2,http/1.1" "${TMP}/link-vless2.json" \
+    && [ "$(jq -r '.transport.type + " " + .transport.path + " " + .transport.headers.Host + " " + (.tls.alpn|join(","))' "${TMP}/link-vless2.json")" = "ws /ws e.com h2,http/1.1" ] \
+    && ok "vless ws+tls 链接解析" || bad "vless ws 链接解析"
+parse_outbound_link "vless://${U}@203.0.113.5:8443?security=tls&sni=e.com&type=grpc&serviceName=svc" "${TMP}/link-vless3.json" \
+    && [ "$(jq -r '.transport.service_name' "${TMP}/link-vless3.json")" = "svc" ] \
+    && ok "vless grpc 链接解析" || bad "vless grpc 链接解析"
+parse_outbound_link "vless://${U}@203.0.113.5:80?type=httpupgrade&path=%2Fup&host=e.com" "${TMP}/link-vless4.json" \
+    && [ "$(jq -r '.transport.type + " " + (.tls // "none")' "${TMP}/link-vless4.json")" = "httpupgrade none" ] \
+    && ok "vless httpupgrade 无 tls 解析" || bad "vless httpupgrade 解析"
+if parse_outbound_link "vless://${U}@203.0.113.5:443?security=reality&sni=e.com" "${TMP}/link-x.json" 2>/dev/null; then
+    bad "vless reality 缺 pbk 应报错"
+else ok "vless reality 缺 pbk 报错"; fi
+VM_B64="$(printf '{"v":"2","ps":"VM Node","add":"203.0.113.6","port":"443","id":"%s","aid":"0","net":"ws","host":"e.com","path":"/vm","tls":"tls","sni":"e.com","fp":"chrome"}' "${U}" | openssl base64 -A)"
+parse_outbound_link "vmess://${VM_B64}" "${TMP}/link-vmess.json" \
+    && [ "${LINK_OUTBOUND_NAME}" = "VM-Node" ] \
+    && [ "$(jq -r '.type + " " + .transport.path + " " + .tls.server_name' "${TMP}/link-vmess.json")" = "vmess /vm e.com" ] \
+    && ok "vmess base64 JSON 解析+ps 名称" || bad "vmess 链接解析"
+if parse_outbound_link "vmess://notbase64json" "${TMP}/link-x.json" 2>/dev/null; then
+    bad "坏 vmess 应报错"
+else ok "坏 vmess 报错"; fi
+parse_outbound_link "trojan://p%40ss@203.0.113.7:443?sni=e.com&type=ws&path=%2Ftj&host=e.com&allowInsecure=1#TJ" "${TMP}/link-trojan.json" \
+    && [ "$(jq -r '.password + " " + (.tls.insecure|tostring) + " " + .transport.type' "${TMP}/link-trojan.json")" = "p@ss true ws" ] \
+    && ok "trojan ws 链接解析" || bad "trojan 链接解析"
+parse_outbound_link "hysteria2://pw@203.0.113.8:443?sni=e.com&obfs=salamander&obfs-password=ob#HY2" "${TMP}/link-hy2.json" \
+    && [ "$(jq -r '.obfs.type + " " + .obfs.password' "${TMP}/link-hy2.json")" = "salamander ob" ] \
+    && ok "hysteria2 obfs 链接解析" || bad "hysteria2 链接解析"
+parse_outbound_link "hy2://pw@203.0.113.8?sni=e.com&insecure=1" "${TMP}/link-hy2b.json" \
+    && [ "$(jq -r '(.server_port|tostring) + " " + (.tls.insecure|tostring)' "${TMP}/link-hy2b.json")" = "443 true" ] \
+    && ok "hy2 别名+默认端口解析" || bad "hy2 别名解析"
+if parse_outbound_link "hysteria2://pw@203.0.113.8:443?pinSHA256=AA:BB" "${TMP}/link-x.json" 2>/dev/null; then
+    bad "hy2 pinSHA256 应拒绝"
+else ok "hy2 pinSHA256 拒绝并说明"; fi
+parse_outbound_link "tuic://${U}:pw@203.0.113.9:443?sni=e.com&congestion_control=bbr&udp_relay_mode=native&alpn=h3" "${TMP}/link-tuic.json" \
+    && [ "$(jq -r '.congestion_control + " " + .udp_relay_mode + " " + (.tls.alpn|join(","))' "${TMP}/link-tuic.json")" = "bbr native h3" ] \
+    && ok "tuic 链接解析" || bad "tuic 链接解析"
+parse_outbound_link "anytls://pw@203.0.113.10:8443?sni=e.com&fp=chrome&alpn=h2" "${TMP}/link-anytls.json" \
+    && [ "$(jq -r '.type + " " + .tls.utls.fingerprint' "${TMP}/link-anytls.json")" = "anytls chrome" ] \
+    && ok "anytls 链接解析" || bad "anytls 链接解析"
+if parse_outbound_link "wireguard://x@203.0.113.11:51820" "${TMP}/link-x.json" 2>"${TMP}/wg.err"; then
+    bad "wireguard 链接应报错"
+elif grep -q "outbound JSON" "${TMP}/wg.err"; then
+    ok "wireguard 无链接格式报错提示 JSON"
+else bad "wireguard 报错提示"; fi
+# 生成的 outbound 组合过真实 sing-box check（本地有二进制才跑）
+SB_BIN=""
+for cand in /tmp/sb232/sing-box "$(command -v sing-box || true)"; do
+    [ -n "${cand}" ] && [ -x "${cand}" ] && SB_BIN="${cand}" && break
+done
+if [ -n "${SB_BIN}" ]; then
+    jq -s '{log:{disabled:true},outbounds:.}' \
+        "${TMP}/link-vless.json" "${TMP}/link-vless2.json" "${TMP}/link-vless3.json" \
+        "${TMP}/link-vless4.json" "${TMP}/link-vmess.json" "${TMP}/link-trojan.json" \
+        "${TMP}/link-hy2.json" "${TMP}/link-tuic.json" "${TMP}/link-anytls.json" \
+        > "${TMP}/all-links.json"
+    # tag 去重
+    jq '.outbounds |= to_entries | .outbounds |= map(.value.tag = (.value.tag + "-" + (.key|tostring)) | .value)' \
+        "${TMP}/all-links.json" > "${TMP}/all-links2.json"
+    if "${SB_BIN}" check -c "${TMP}/all-links2.json" >/dev/null 2>&1; then
+        ok "各链接生成 outbound 过 sing-box check"
+    else bad "各链接生成 outbound 过 sing-box check"; fi
+fi
+# 卸载模式：--full 与 --keep-cert 冲突报错（子进程跑 main，不真卸载）
+if bash "${SCRIPT_DIR}/install.sh" uninstall --full --keep-cert --yes >/dev/null 2>"${TMP}/conflict.err"; then
+    bad "--full 与 --keep-cert 冲突应报错"
+elif grep -q "冲突" "${TMP}/conflict.err"; then
+    ok "--full 与 --keep-cert 冲突报错"
+else bad "--full/--keep-cert 冲突提示"; fi
+if bash "${SCRIPT_DIR}/install.sh" show --full >/dev/null 2>&1; then
+    bad "--full 用于非 uninstall 应报错"
+else ok "--full 仅限 uninstall"; fi
+# 卸载选择菜单：伪造残缺安装 + stub systemctl/confirm 相关依赖，
+# 用 pty 输入 0 返回应取消且不删文件；普通/全量删除行为在临时 PREFIX 内验证。
+UN_TMP="${TMP}/uninstall-prefix"
+mkdir -p "${UN_TMP}/opt/singbox-lite/acme" "${UN_TMP}/etc/singbox-lite" \
+         "${UN_TMP}/etc/systemd/system" "${UN_TMP}/run" \
+         "${UN_TMP}/root/singbox-lite-cert-backup" "${UN_TMP}/var/www/singbox-lite" \
+         "${UN_TMP}/var/log/singbox-lite" "${UN_TMP}/var/cache/singbox-lite" \
+         "${UN_TMP}/usr/local/bin"
+printf 'CERT' > "${UN_TMP}/etc/singbox-lite/cert.pem"
+printf '{}' > "${UN_TMP}/etc/singbox-lite/config.json"
+printf 'KEY' > "${UN_TMP}/etc/singbox-lite/key.pem"
+printf 'OLDCERT' > "${UN_TMP}/root/singbox-lite-cert-backup/cert.pem"
+printf 'acme-data' > "${UN_TMP}/opt/singbox-lite/acme/account.conf"
+cat > "${TMP}/uninstall-driver.sh" <<'DRIVER'
+#!/usr/bin/env bash
+export SINGBOX_LITE_PREFIX="$1"
+source "$2/install.sh"
+set +e
+require_root() { :; }
+require_systemd() { :; }
+systemctl() { :; }
+ASSUME_YES=1
+UNINSTALL_FULL="$3"
+cmd_uninstall
+DRIVER
+# 普通卸载（默认）：证书备份保留且更新为当前证书，acme 随 OPT_DIR 删除
+bash "${TMP}/uninstall-driver.sh" "${UN_TMP}" "${SCRIPT_DIR}" 0 >/dev/null 2>&1
+if [ -f "${UN_TMP}/root/singbox-lite-cert-backup/cert.pem" ] \
+    && [ "$(cat "${UN_TMP}/root/singbox-lite-cert-backup/cert.pem")" = "CERT" ] \
+    && [ ! -e "${UN_TMP}/opt/singbox-lite" ] \
+    && [ ! -e "${UN_TMP}/etc/singbox-lite" ]; then
+    ok "普通卸载保留证书备份、删安装目录（含 acme）"
+else bad "普通卸载保留证书备份"; fi
+# 全量卸载：连证书备份一起删
+mkdir -p "${UN_TMP}/opt/singbox-lite/acme" "${UN_TMP}/etc/singbox-lite"
+printf 'CERT2' > "${UN_TMP}/etc/singbox-lite/cert.pem"
+printf '{}' > "${UN_TMP}/etc/singbox-lite/config.json"
+printf 'KEY2' > "${UN_TMP}/etc/singbox-lite/key.pem"
+bash "${TMP}/uninstall-driver.sh" "${UN_TMP}" "${SCRIPT_DIR}" 1 >/dev/null 2>&1
+if [ ! -e "${UN_TMP}/root/singbox-lite-cert-backup" ] \
+    && [ ! -e "${UN_TMP}/opt/singbox-lite" ] \
+    && [ ! -e "${UN_TMP}/etc/singbox-lite" ]; then
+    ok "全量卸载连证书备份一起删"
+else bad "全量卸载删证书备份"; fi
+# 交互选择 0 返回：pty 输入，文件不删
+mkdir -p "${UN_TMP}/opt/singbox-lite" "${UN_TMP}/etc/singbox-lite"
+printf 'CERT3' > "${UN_TMP}/etc/singbox-lite/cert.pem"
+printf '{}' > "${UN_TMP}/etc/singbox-lite/config.json"
+cat > "${TMP}/uninstall-menu-driver.sh" <<'DRIVER'
+#!/usr/bin/env bash
+export SINGBOX_LITE_PREFIX="$1"
+source "$2/install.sh"
+set +e
+require_root() { :; }
+require_systemd() { :; }
+systemctl() { :; }
+cmd_uninstall
+DRIVER
+if command -v python3 >/dev/null 2>&1; then
+    python3 - "${UN_TMP}" "${SCRIPT_DIR}" "${TMP}/uninstall-menu-driver.sh" <<'PYEOF' >/dev/null 2>&1
+import os, pty, sys, time
+prefix, script_dir, driver = sys.argv[1], sys.argv[2], sys.argv[3]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv("/bin/bash", ["bash", driver, prefix, script_dir])
+time.sleep(0.5)
+os.write(fd, b"0\n")
+_, status = os.waitpid(pid, 0)
+sys.exit(0 if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0 else 1)
+PYEOF
+    if [ -f "${UN_TMP}/etc/singbox-lite/cert.pem" ]; then
+        ok "卸载菜单选 0 返回不删文件"
+    else bad "卸载菜单选 0 返回"; fi
+fi
+
+
+
+# 证书备份检测复用：自签证书验 SAN/到期解析与复用分支
+mkdir -p "${CERT_BACKUP_DIR}" "${ETC_DIR}"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -keyout "${CERT_BACKUP_DIR}/key.pem" -out "${CERT_BACKUP_DIR}/cert.pem" \
+    -days 90 -subj "/CN=www.example.com" \
+    -addext "subjectAltName=DNS:www.example.com,DNS:cdn.example.com" >/dev/null 2>&1
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -keyout "${CERT_BACKUP_DIR}/camo-key.pem" -out "${CERT_BACKUP_DIR}/camo-cert.pem" \
+    -days 90 -subj "/CN=intranet.other.com" \
+    -addext "subjectAltName=DNS:intranet.other.com" >/dev/null 2>&1
+[ "$(cert_sans "${CERT_BACKUP_DIR}/cert.pem" | tr '\n' ',')" = "www.example.com,cdn.example.com," ] \
+    && [ -n "$(cert_enddate "${CERT_BACKUP_DIR}/cert.pem")" ] \
+    && ok "备份证书 SAN/到期解析" || bad "备份证书 SAN/到期解析"
+HIT="$(find_reusable_backup_cert "www.example.com,cdn.example.com" 2>/dev/null)"
+[ "${HIT%%|*}" = "${CERT_BACKUP_DIR}/cert.pem" ] \
+    && ok "备份全覆盖命中（双 SAN）" || bad "备份全覆盖命中: ${HIT}"
+HIT="$(find_reusable_backup_cert "intranet.other.com" 2>/dev/null)"
+[ "${HIT%%|*}" = "${CERT_BACKUP_DIR}/camo-cert.pem" ] \
+    && ok "分主域名备份分别匹配" || bad "分主域名备份匹配: ${HIT}"
+if find_reusable_backup_cert "nope.example.com" >/dev/null 2>"${TMP}/backup-miss.log"; then
+    bad "备份不覆盖应不命中"
+elif grep -q "不复用" "${TMP}/backup-miss.log"; then
+    ok "备份不覆盖提示不阻断"
+else bad "备份不覆盖提示"; fi
+# 30 天内到期不复用
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -keyout "${CERT_BACKUP_DIR}/short-key.pem" -out "${CERT_BACKUP_DIR}/short-cert.pem" \
+    -days 10 -subj "/CN=short.example.com" \
+    -addext "subjectAltName=DNS:short.example.com" >/dev/null 2>&1
+if find_reusable_backup_cert "short.example.com" >/dev/null 2>&1; then
+    bad "30 天内到期备份应不复用"
+else ok "30 天内到期备份不复用"; fi
+rm -f "${CERT_BACKUP_DIR}/short-cert.pem" "${CERT_BACKUP_DIR}/short-key.pem"
+# 非交互 issue_certs 自动复用备份、跳过 ACME（acme 不存在也不报错）
+CFG_FEATURES="camo,cdn"; CFG_CAMO_DOMAIN="www.example.com"
+CFG_CDN_DOMAIN="cdn.example.com"; CFG_SEPARATE_CAMO_ZONE=0
+CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.com"
+rm -f "${CERT_PATH}" "${KEY_PATH}"
+ASSUME_YES=1
+issue_certs >"${TMP}/issue-reuse.log" 2>&1
+ASSUME_YES=0
+if [ -f "${CERT_PATH}" ] && grep -q "自动复用" "${TMP}/issue-reuse.log" \
+    && cmp -s "${CERT_PATH}" "${CERT_BACKUP_DIR}/cert.pem"; then
+    ok "非交互自动复用证书备份跳过 ACME"
+else bad "非交互自动复用证书备份"; cat "${TMP}/issue-reuse.log"; fi
+# 交互选 n：pty 输入 n 后应走签发（acme 缺失报错即证明没复用）
+rm -f "${CERT_PATH}" "${KEY_PATH}"
+cat > "${TMP}/issue-menu-driver.sh" <<'DRIVER'
+#!/usr/bin/env bash
+export SINGBOX_LITE_PREFIX="$1"
+source "$2/install.sh"
+set +e
+CFG_FEATURES="camo,cdn"; CFG_CAMO_DOMAIN="www.example.com"
+CFG_CDN_DOMAIN="cdn.example.com"; CFG_SEPARATE_CAMO_ZONE=0
+CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.com"
+issue_certs
+echo "ISSUE_RC=$?"
+DRIVER
+python3 - "${SINGBOX_LITE_PREFIX}" "${SCRIPT_DIR}" "${TMP}/issue-menu-driver.sh" <<'PYEOF2' >"${TMP}/issue-n.log" 2>&1
+import os, pty, sys, time, select
+prefix, script_dir, driver = sys.argv[1], sys.argv[2], sys.argv[3]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv("/bin/bash", ["bash", driver, prefix, script_dir])
+out = b""
+time.sleep(0.8)
+os.write(fd, b"n\n")
+deadline = time.time() + 15
+while time.time() < deadline:
+    r, _, _ = select.select([fd], [], [], 0.5)
+    if r:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        out += chunk
+    wpid, status = os.waitpid(pid, os.WNOHANG)
+    if wpid:
+        break
+sys.stdout.write(out.decode(errors="replace"))
+PYEOF2
+if grep -q "不复用证书备份，正常签发" "${TMP}/issue-n.log" \
+    && [ ! -f "${CERT_PATH}" ]; then
+    ok "交互选 n 不复用、正常签发"
+else bad "交互选 n 不复用"; cat "${TMP}/issue-n.log"; fi
+rm -rf "${CERT_BACKUP_DIR}"
+CFG_FEATURES="reality,anytls,hy2,camo"
 
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
