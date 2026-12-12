@@ -4,7 +4,7 @@
 Origin Rule 与 ACME DNS-01 证书签发。一台入口机可同时跑多个协议，
 节点按「协议 × 出站」组合生成，用哪个节点就是哪个出站（直连或经中转 VPS）。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.3.4
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.3.5
 - 支持系统：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
 - 不使用 Docker，不带面板；装好后用快捷命令 `singbox` 管理
 - 模型是要么安装、要么卸载：没有备份/恢复、订阅链接、流量统计、
@@ -233,7 +233,14 @@ CDN 前缀或主域名、换 Cloudflare Token（验证通过才替换）、重�
 - 删除协议保留凭据 / 绑定 / DNS / 证书，重新添加恢复原节点信息；
   最后一个协议不能在修改里删，只能卸载。
 - 每次修改都走备份 → 变更 → 校验 → 重启，失败或中断自动回滚
-  （Cloudflare 侧已发生的 DNS / 规则变更不在回滚范围）。
+  （Cloudflare 侧已发生的 DNS / 规则变更不在回滚范围）。服务重启
+  统一走容错入口：重启前 `systemctl reset-failed`、unit 关闭
+  start-limit（`StartLimitIntervalSec=0`）、重启后轮询等待 active，
+  快速连续修改不再误报失败。删除出站失败会报服务状态与回滚结果。
+- 节点名前缀自动去掉首尾连字符/空格（不会出现双连字符）；
+  `singbox set-node-name-prefix` 不给参数即清空。
+- `singbox status` 独立输出状态摘要（与菜单顶部一致，非交互可用）；
+  `repair` / `ddns` / `renew-cert` 亦可命令行直接跑，见 `--help`。
 - 换域名会建新 DNS 记录并按需重签证书，旧记录保留并提示手动清理。
 
 更新菜单（v2.2.0 起合并）：选「更新」后统一检查脚本、sing-box
@@ -244,8 +251,9 @@ CDN 前缀或主域名、换 Cloudflare Token（验证通过才替换）、重�
 `singbox`）；单项失败不中断其余所选项，跑完汇总。状态摘要同时显示
 nginx 版本。各单项行为：
 
-- sing-box：官方 GitHub Release，校验发布方 digest，先用新二进制
-  校验现有配置，通过才替换重启，失败保留旧版。
+- sing-box：先查最新版（与 `check-update` 共用查询），已最新直接
+  提示不下载；有新版才从官方 GitHub Release 下载并校验发布方
+  digest，先用新二进制校验现有配置，通过才替换重启，失败保留旧版。
 - nginx：`apt-get update` 后查候选版本，升级时只
   `--only-upgrade nginx libnginx-mod-stream`，不动其他系统包；升级后
   用本脚本配置 `nginx -t` 校验并重启服务，失败报错并显示服务状态
@@ -262,9 +270,11 @@ nginx 版本。各单项行为：
 
 - **普通卸载（默认）**：停服务并删除二进制、配置、凭据、定时器、
   快捷命令、伪装站文件与日志，回到未安装状态；证书备份保留到
-  `/root/singbox-lite-cert-backup/`，重装同域名把证书放回原路径即可
-  复用，避免反复用同一域名测试重签撞 Let's Encrypt 上限。
+  `/root/singbox-lite-cert-backup/`，重装同域名时脚本自动检测并
+  提醒复用，避免反复用同一域名测试重签撞 Let's Encrypt 上限。
   命令行 `singbox uninstall`（`--keep-cert` 等价，兼容旧写法）。
+  注意 Cloudflare Token 随状态文件一并删除，重装时需重新准备并
+  输入 CF Token（卸载完成时会提示）。
 - **全量卸载**：在普通卸载基础上连证书、证书备份目录、acme
   账户/证书数据一起删，不留脚本痕迹。命令行
   `singbox uninstall --full`；`--full` 与 `--keep-cert` 冲突报错。

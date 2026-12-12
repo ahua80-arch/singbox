@@ -1501,5 +1501,113 @@ rm -rf "${CERT_BACKUP_DIR}"
 CFG_FEATURES="reality,anytls,hy2,camo"
 
 
+
+# ---- v2.3.5 实测问题修复 ----
+# 节点名前缀规范化：去首尾连字符/空格/下划线，不双连字符，清空可靠
+[ "$(normalize_node_name_prefix 'TEST-')" = "TEST" ] \
+    && [ "$(normalize_node_name_prefix ' -hk1_ ')" = "hk1" ] \
+    && [ -z "$(normalize_node_name_prefix '')" ] \
+    && [ -z "$(normalize_node_name_prefix '--')" ] \
+    && ok "前缀规范化去首尾连字符/空格" || bad "前缀规范化"
+CFG_NODE_NAME_PREFIX="TEST-"
+[ "$(node_name Reality direct v4)" = "TEST-Reality-direct-v4" ] \
+    && ok "node_name 无双连字符" || bad "node_name 双连字符: $(node_name Reality direct v4)"
+ASSUME_YES=1
+cmd_set_node_name_prefix "hk2-" >/dev/null 2>&1
+[ "${CFG_NODE_NAME_PREFIX}" = "hk2" ] \
+    && ok "set-node-name-prefix 规范化存储" || bad "set-node-name-prefix 规范化"
+cmd_set_node_name_prefix "" >/dev/null 2>&1
+[ -z "${CFG_NODE_NAME_PREFIX}" ] \
+    && ok "set-node-name-prefix 空参数清空" || bad "清空前缀"
+cmd_set_node_name_prefix >/dev/null 2>&1 \
+    && ok "set-node-name-prefix 无参数清空成功" || bad "无参数清空前缀"
+CFG_NODE_NAME_PREFIX="hk1"; write_env_file
+# unit 关闭 start-limit
+write_units
+[ "$(grep -c '^StartLimitIntervalSec=0' "${UNIT_DIR}/singbox-lite.service" "${UNIT_DIR}/singbox-lite-nginx.service" | awk -F: '{n+=$2} END {print n}')" = "2" ] \
+    && ok "unit StartLimitIntervalSec=0（两服务）" || bad "unit start-limit"
+# restart_service：reset-failed 先行 + is-active 轮询重试后成功
+RESTART_LOG="${TMP}/restart.log"; : > "${RESTART_LOG}"
+RESTART_COUNT="${TMP}/restart.count"; printf '0' > "${RESTART_COUNT}"
+( systemctl() {
+      printf '%s\n' "$*" >> "${RESTART_LOG}"
+      if [ "$1" = "is-active" ]; then
+          n="$(cat "${RESTART_COUNT}")"; n=$((n + 1))
+          printf '%s' "${n}" > "${RESTART_COUNT}"
+          [ "${n}" -ge 3 ]
+          return $?
+      fi
+      return 0
+  }
+  SINGBOX_LITE_RESTART_TRIES=10 restart_service singbox-lite.service )
+if [ $? -eq 0 ] \
+    && [ "$(head -n 1 "${RESTART_LOG}")" = "reset-failed singbox-lite.service" ] \
+    && grep -q '^restart singbox-lite.service$' "${RESTART_LOG}"; then
+    ok "restart_service reset-failed+轮询等待 active"
+else bad "restart_service 容错"; cat "${RESTART_LOG}"; fi
+# wait_service_active 超时返回失败
+( systemctl() { return 1; }
+  SINGBOX_LITE_RESTART_TRIES=2 wait_service_active singbox-lite.service ) \
+    && bad "wait_service_active 超时应失败" || ok "wait_service_active 超时失败"
+# status 独立命令 + help 补齐
+STATUS_OUT="$(cmd_status 2>/dev/null)"
+printf '%s' "${STATUS_OUT}" | grep -q '已装协议' \
+    && ok "singbox status 输出状态摘要" || bad "cmd_status"
+HELP_OUT="$(usage)"
+if printf '%s' "${HELP_OUT}" | grep -q 'install.sh status' \
+    && printf '%s' "${HELP_OUT}" | grep -q 'install.sh ddns' \
+    && printf '%s' "${HELP_OUT}" | grep -q 'install.sh renew-cert' \
+    && printf '%s' "${HELP_OUT}" | grep -q 'install.sh repair'; then
+    ok "help 含 status/ddns/renew-cert/repair"
+else bad "help 命令补齐"; fi
+# update 先查后下：已最新不下载
+CFG_VERSION="1.14.9"; UPD_SINGBOX_LATEST=""
+rm -f "${TMP}/download-called"
+UPDATE_OUT="$(
+    check_singbox_latest() { printf '1.14.9'; }
+    download_singbox() { touch "${TMP}/download-called"; }
+    cmd_update_singbox 2>&1
+)"
+if [ ! -e "${TMP}/download-called" ] \
+    && printf '%s' "${UPDATE_OUT}" | grep -q '已是最新版.*未下载'; then
+    ok "update 已最新先查后下不下载"
+else bad "update 先查后下: ${UPDATE_OUT}"; fi
+# remove-outbound 失败报具体原因/服务状态/回滚结果，恢复后可重试成功
+cat > "${TMP}/fake-sing-box-check" <<'STUB'
+#!/bin/sh
+if [ "$1" = "check" ] && [ -f "${FAIL_FLAG:-/nonexistent}" ]; then exit 1; fi
+if [ "$1" = "generate" ] && [ "$2" = "uuid" ]; then
+    cat /proc/sys/kernel/random/uuid; exit 0
+fi
+exit 0
+STUB
+chmod +x "${TMP}/fake-sing-box-check"
+BIN_PATH="${TMP}/fake-sing-box-check"
+cmd_add_outbound relay-rmtest "${TMP}/jp.json" none >/dev/null 2>&1
+export FAIL_FLAG="${TMP}/fail-flag"; touch "${FAIL_FLAG}"
+RM_OUT="$( (cmd_remove_outbound relay-rmtest) 2>&1 )"
+rm -f "${FAIL_FLAG}"
+if printf '%s' "${RM_OUT}" | grep -q '删除中转出站 relay-rmtest 失败' \
+    && printf '%s' "${RM_OUT}" | grep -q '服务状态' \
+    && printf '%s' "${RM_OUT}" | grep -q '已随回滚恢复' \
+    && [ -f "${OUTBOUNDS_DIR}/relay-rmtest.json" ]; then
+    ok "remove-outbound 失败报原因/服务状态/回滚恢复"
+else bad "remove-outbound 失败信息: ${RM_OUT}"; fi
+cmd_remove_outbound relay-rmtest >/dev/null 2>&1 \
+    && [ ! -e "${OUTBOUNDS_DIR}/relay-rmtest.json" ] \
+    && ok "remove-outbound 恢复后重试成功" || bad "remove-outbound 重试"
+# 普通卸载完成提示：证书保留 + 重装需重新准备 CF Token
+mkdir -p "${UN_TMP}/opt/singbox-lite" "${UN_TMP}/etc/singbox-lite" \
+         "${UN_TMP}/root/singbox-lite-cert-backup"
+printf 'CERT4' > "${UN_TMP}/etc/singbox-lite/cert.pem"
+printf '{}' > "${UN_TMP}/etc/singbox-lite/config.json"
+printf 'KEY4' > "${UN_TMP}/etc/singbox-lite/key.pem"
+UN_OUT="$(bash "${TMP}/uninstall-driver.sh" "${UN_TMP}" "${SCRIPT_DIR}" 0 2>&1)"
+if printf '%s' "${UN_OUT}" | grep -q '证书已保留在备份目录' \
+    && printf '%s' "${UN_OUT}" | grep -q '重装时需重新准备并输入 CF Token'; then
+    ok "普通卸载提示证书保留+重装备 Token"
+else bad "普通卸载完成提示: ${UN_OUT}"; fi
+ASSUME_YES=0
+
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]

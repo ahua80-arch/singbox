@@ -24,7 +24,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="2.3.4"
+SCRIPT_VERSION="2.3.5"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -1452,7 +1452,7 @@ load_input() {
         || die "PUBLIC_IPV4 不合法: ${CFG_PUBLIC_IPV4}"
     [ -z "${CFG_PUBLIC_IPV6}" ] || validate_ipv6 "${CFG_PUBLIC_IPV6}" \
         || die "PUBLIC_IPV6 不合法: ${CFG_PUBLIC_IPV6}"
-    CFG_NODE_NAME_PREFIX="$(input_value NODE_NAME_PREFIX)"
+    CFG_NODE_NAME_PREFIX="$(normalize_node_name_prefix "$(input_value NODE_NAME_PREFIX)")"
     case "${CFG_NODE_NAME_PREFIX}" in
         *[!A-Za-z0-9_-]*) die "NODE_NAME_PREFIX 不合法: ${CFG_NODE_NAME_PREFIX}（字母/数字/连字符/下划线）" ;;
     esac
@@ -3239,6 +3239,7 @@ write_units() {
 Description=singbox-lite sing-box
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -3263,6 +3264,7 @@ EOF
 Description=singbox-lite nginx (SNI stream + camouflage site)
 After=network-online.target singbox-lite.service
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=forking
@@ -3339,10 +3341,27 @@ EOF
 
 # ---------- 节点输出 ----------
 
+normalize_node_name_prefix() {
+    # 去首尾空格与连字符/下划线，避免生成 TEST--Reality 双连字符；
+    # 内部非法字符原样保留，由调用方校验报错。空输入（清空）返回空。
+    local prefix="$1"
+    prefix="$(printf '%s' "${prefix}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    while :; do
+        case "${prefix}" in
+            [-_]*) prefix="${prefix#?}" ;;
+            *[-_]) prefix="${prefix%?}" ;;
+            *) break ;;
+        esac
+    done
+    printf '%s' "${prefix}"
+}
+
 node_name() {
     # $1 协议显示名, $2 出站名, $3 后缀（v4/v6/空）
     local prefix=""
-    [ -n "${CFG_NODE_NAME_PREFIX}" ] && prefix="${CFG_NODE_NAME_PREFIX}-"
+    local normalized
+    normalized="$(normalize_node_name_prefix "${CFG_NODE_NAME_PREFIX}")"
+    [ -n "${normalized}" ] && prefix="${normalized}-"
     if [ -n "$3" ]; then
         printf '%s%s-%s-%s' "${prefix}" "$1" "$2" "$3"
     else
@@ -3586,6 +3605,46 @@ save_client_info() {
     mv "${NODES_PATH}.tmp" "${NODES_PATH}"
 }
 
+# ---------- 服务重启统一入口 ----------
+# 快速连续修改会触发 systemd start-limit（Start request repeated too
+# quickly），旧写法 restart 后立即 is-active 判定会误报失败。统一入口：
+# 重启前 reset-failed 清限流计数，重启后轮询等待 active（默认约 10 秒），
+# unit 另设 StartLimitIntervalSec=0 从源头关限流。
+
+wait_service_active() {
+    # $1 服务名；轮询等待 active，超时返回 1
+    local svc="$1" tries="${SINGBOX_LITE_RESTART_TRIES:-20}" i=0
+    while [ "${i}" -lt "${tries}" ]; do
+        systemctl is-active --quiet "${svc}" 2>/dev/null && return 0
+        i=$((i + 1))
+        [ "${i}" -lt "${tries}" ] && sleep 0.5
+    done
+    systemctl is-active --quiet "${svc}" 2>/dev/null
+}
+
+restart_service() {
+    # $1 服务名；reset-failed + restart + 等待 active
+    local svc="$1"
+    systemctl reset-failed "${svc}" >/dev/null 2>&1 || true
+    systemctl restart "${svc}" || return 1
+    wait_service_active "${svc}"
+}
+
+reload_or_restart_service() {
+    # $1 服务名；优先 reload，失败（未运行/限流）则走 restart 入口
+    local svc="$1"
+    systemctl reset-failed "${svc}" >/dev/null 2>&1 || true
+    if systemctl reload "${svc}" >/dev/null 2>&1 \
+        && wait_service_active "${svc}"; then
+        return 0
+    fi
+    restart_service "${svc}"
+}
+
+service_state() {
+    systemctl is-active "$1" 2>/dev/null || printf '未知'
+}
+
 status_summary() {
     printf 'singbox-lite 脚本 %s / sing-box %s\n' \
         "${SCRIPT_VERSION}" "${CFG_VERSION:-未知}"
@@ -3659,8 +3718,8 @@ rollback_change() {
         rm -rf "${WEB_ROOT}"
         cp -a "${CHANGE_BACKUP}/web" "${WEB_ROOT}"
     fi
-    systemctl restart singbox-lite.service >/dev/null 2>&1 || true
-    systemctl reload singbox-lite-nginx.service >/dev/null 2>&1 || true
+    restart_service singbox-lite.service >/dev/null 2>&1 || true
+    reload_or_restart_service singbox-lite-nginx.service >/dev/null 2>&1 || true
     CHANGE_BACKUP=""
 }
 
@@ -3696,13 +3755,12 @@ finish_change() {
     fi
     if [ "${ok}" -eq 1 ]; then
         systemctl daemon-reload >/dev/null 2>&1 || true
-        systemctl restart singbox-lite.service || ok=0
-        systemctl is-active --quiet singbox-lite.service || ok=0
+        restart_service singbox-lite.service || ok=0
     fi
     if [ "${ok}" -eq 1 ]; then
         if needs_nginx; then
-            systemctl enable --now singbox-lite-nginx.service >/dev/null 2>&1 || ok=0
-            systemctl reload singbox-lite-nginx.service >/dev/null 2>&1 || ok=0
+            systemctl enable singbox-lite-nginx.service >/dev/null 2>&1 || true
+            reload_or_restart_service singbox-lite-nginx.service || ok=0
         else
             systemctl disable --now singbox-lite-nginx.service >/dev/null 2>&1 || true
         fi
@@ -3716,7 +3774,7 @@ finish_change() {
     fi
     if [ "${ok}" -ne 1 ]; then
         rollback_change
-        die "变更失败，已回滚旧配置。用 journalctl -u singbox-lite -u singbox-lite-nginx 查看原因。"
+        die "变更失败，已回滚旧配置。服务状态: singbox-lite=$(service_state singbox-lite.service) singbox-lite-nginx=$(service_state singbox-lite-nginx.service)。用 journalctl -u singbox-lite -u singbox-lite-nginx 查看原因。"
     fi
     CHANGE_BACKUP=""
     save_client_info
@@ -3892,7 +3950,7 @@ issue_certs() {
             || die "证书签发失败（${group}: ${domains}）。常见原因: Token 权限不足（需 Zone Read + Zone DNS Edit）、域名不在该 zone、Let's Encrypt 限流（同一组域名 168 小时最多 5 张）。"
         # 续期时 acme 以 root 重写私钥文件；sing-box 要读的那把须先改回
         # 服务用户属主再重启，否则 permission denied。
-        local reload_cmd="systemctl reload singbox-lite-nginx.service 2>/dev/null || true; systemctl restart singbox-lite.service 2>/dev/null || true"
+        local reload_cmd="systemctl reset-failed singbox-lite.service singbox-lite-nginx.service 2>/dev/null || true; systemctl reload singbox-lite-nginx.service 2>/dev/null || systemctl restart singbox-lite-nginx.service 2>/dev/null || true; systemctl restart singbox-lite.service 2>/dev/null || true"
         if { feature_enabled anytls || feature_enabled hy2; } \
             && [ "${key}" = "$(camo_key_path)" ]; then
             reload_cmd="chown ${SERVICE_USER}:${SERVICE_USER} ${key} 2>/dev/null || true; chmod 600 ${key} 2>/dev/null || true; ${reload_cmd}"
@@ -4531,8 +4589,9 @@ interactive_install_input() {
     local prefix_answer=""
     printf '节点名前缀（可选，如 hk1，回车不用）: '
     read -r prefix_answer || true
+    prefix_answer="$(normalize_node_name_prefix "${prefix_answer}")"
     case "${prefix_answer}" in
-        *[!A-Za-z0-9_-]*) die "节点名前缀不合法: ${prefix_answer}" ;;
+        *[!A-Za-z0-9_-]*) die "节点名前缀不合法: ${prefix_answer}（字母/数字/连字符/下划线）" ;;
     esac
     CFG_NODE_NAME_PREFIX="${prefix_answer}"
     derive_domains
@@ -4739,13 +4798,16 @@ cmd_install() {
     local units_to_enable=(singbox-lite.service)
     needs_nginx && units_to_enable+=(singbox-lite-nginx.service)
     needs_cf_cert && units_to_enable+=(singbox-lite-ddns.timer singbox-lite-renew.timer)
-    systemctl enable --now "${units_to_enable[@]}" >/dev/null \
-        || die "启动服务失败。用 systemctl status singbox-lite 查看原因。"
-    systemctl is-active --quiet singbox-lite.service \
-        || die "singbox-lite.service 未能保持运行。用 journalctl -u singbox-lite 查看日志。"
+    systemctl enable "${units_to_enable[@]}" >/dev/null 2>&1 || true
+    systemctl reset-failed singbox-lite.service singbox-lite-nginx.service \
+        >/dev/null 2>&1 || true
+    systemctl start "${units_to_enable[@]}" >/dev/null \
+        || die "启动服务失败。服务状态: singbox-lite=$(service_state singbox-lite.service)。用 systemctl status singbox-lite 查看原因。"
+    wait_service_active singbox-lite.service \
+        || die "singbox-lite.service 未能保持运行（状态: $(service_state singbox-lite.service)）。用 journalctl -u singbox-lite 查看日志。"
     if needs_nginx; then
-        systemctl is-active --quiet singbox-lite-nginx.service \
-            || die "singbox-lite-nginx.service 未能保持运行。用 journalctl -u singbox-lite-nginx 查看日志。"
+        wait_service_active singbox-lite-nginx.service \
+            || die "singbox-lite-nginx.service 未能保持运行（状态: $(service_state singbox-lite-nginx.service)）。用 journalctl -u singbox-lite-nginx 查看日志。"
     fi
     if feature_enabled camo; then
         local camo_cert="${CERT_PATH}"
@@ -4792,6 +4854,14 @@ cmd_show() {
     if [ "${mode}" = "links" ] || [ "${mode}" = "all" ]; then
         firewall_reminder
     fi
+}
+
+cmd_status() {
+    # 独立状态命令：与交互菜单顶部状态摘要一致，非交互可用，不进菜单
+    require_root
+    is_installed || die "尚未安装。先运行: $0 install"
+    read_env_file
+    status_summary
 }
 
 menu_show_nodes() {
@@ -4972,7 +5042,14 @@ cmd_remove_outbound() {
     begin_change
     trap on_exit_trap EXIT INT TERM
     rm -f "${OUTBOUNDS_DIR}/${name}.json" "${CREDENTIALS_DIR}/${name}.json"
-    finish_change
+    # finish_change 失败会回滚并 die；在子 shell 里跑以便报具体原因与
+    # 服务状态（旧版只报通用变更失败，偶发失败无从判断）
+    if ! ( finish_change ); then
+        local restored="未恢复"
+        [ -f "${OUTBOUNDS_DIR}/${name}.json" ] && restored="已随回滚恢复"
+        die "删除中转出站 ${name} 失败：服务状态 singbox-lite=$(service_state singbox-lite.service) singbox-lite-nginx=$(service_state singbox-lite-nginx.service)，出站文件${restored}，其他节点不受影响。可稍后重试；用 journalctl -u singbox-lite -u singbox-lite-nginx 查看原因。"
+    fi
+    CHANGE_BACKUP=""
     log "中转出站 ${name} 已删除。"
 }
 
@@ -5322,11 +5399,13 @@ cmd_set_reality_domain() {
 
 cmd_set_node_name_prefix() {
     require_installed
-    local prefix="${1:-}"
+    # 无参数/空参数 = 清空前缀，必须可靠成功（菜单回车清空同理）
+    local prefix
+    prefix="$(normalize_node_name_prefix "${1:-}")"
     case "${prefix}" in
-        *[!A-Za-z0-9_-]*) die "节点名前缀不合法: ${prefix}" ;;
+        *[!A-Za-z0-9_-]*) die "节点名前缀不合法: ${prefix}（字母/数字/连字符/下划线）" ;;
     esac
-    confirm "确认把节点名前缀改为 '${prefix}'？（客户端节点名变化，凭据不变）"
+    confirm "确认把节点名前缀改为 '${prefix:-（清空）}'？（客户端节点名变化，凭据不变）"
     begin_change
     trap on_exit_trap EXIT INT TERM
     CFG_NODE_NAME_PREFIX="${prefix}"
@@ -5761,6 +5840,22 @@ cmd_update_singbox() {
     local arch
     arch="$(detect_arch "$(uname -m)")" \
         || die "不支持的架构: $(uname -m)（仅 amd64/arm64）。"
+    # 先查后下：与 check-update 共用 check_singbox_latest，已最新不下载
+    # 30MB 包。统一更新流程刚查过时复用 UPD_SINGBOX_LATEST，不重复请求。
+    local current latest
+    current="$(singbox_current_version)"
+    latest="${UPD_SINGBOX_LATEST:-}"
+    if [ -z "${latest}" ]; then
+        log "检查 sing-box 最新版..."
+        latest="$(check_singbox_latest || true)"
+    fi
+    if [ -n "${latest}" ] && [ -n "${current}" ] \
+        && ! version_newer "${latest}" "${current}"; then
+        log "sing-box 已是最新版 ${current}，无需更新（未下载）。"
+        return 0
+    fi
+    [ -n "${latest}" ] \
+        || warn "查不到 sing-box 最新版（GitHub API 无响应），改为直接下载校验。"
     make_tmp
     trap on_exit_trap EXIT INT TERM
     download_singbox "${arch}" "${TMP_DIR}/sing-box"
@@ -5774,15 +5869,14 @@ cmd_update_singbox() {
         || die "新版 sing-box 校验现有配置失败，已保留旧二进制，未做改动。"
     cp -a "${BIN_PATH}" "${TMP_DIR}/sing-box.old"
     install -m 0755 "${TMP_DIR}/sing-box" "${BIN_PATH}"
-    if systemctl restart singbox-lite.service \
-        && systemctl is-active --quiet singbox-lite.service; then
+    if restart_service singbox-lite.service; then
         CFG_VERSION="${DOWNLOADED_VERSION}"
         write_env_file
         log "更新完成: sing-box ${CFG_VERSION}，服务运行正常。"
     else
-        warn "新版启动失败，正在恢复旧二进制..."
+        warn "新版启动失败（服务状态: $(service_state singbox-lite.service)），正在恢复旧二进制..."
         install -m 0755 "${TMP_DIR}/sing-box.old" "${BIN_PATH}"
-        systemctl restart singbox-lite.service || true
+        restart_service singbox-lite.service || true
         die "更新失败，已恢复旧版 sing-box ${CFG_VERSION}。用 journalctl -u singbox-lite 查看原因。"
     fi
 }
@@ -5850,9 +5944,8 @@ cmd_update_nginx() {
         if ! /usr/sbin/nginx -t -c "${NGINX_CONF}" -q; then
             die "nginx 已升级到 ${new_version:-未知}，但用本脚本配置校验失败（nginx -t）。服务状态: $(systemctl is-active singbox-lite-nginx.service 2>/dev/null || printf '未知')；请查看上方报错，必要时手动处理（脚本不做 apt 降级）。"
         fi
-        if ! systemctl restart singbox-lite-nginx.service \
-            || ! systemctl is-active --quiet singbox-lite-nginx.service; then
-            die "nginx 已升级到 ${new_version:-未知} 且配置校验通过，但服务重启失败。服务状态: $(systemctl is-active singbox-lite-nginx.service 2>/dev/null || printf '未知')；用 journalctl -u singbox-lite-nginx 查看原因。"
+        if ! restart_service singbox-lite-nginx.service; then
+            die "nginx 已升级到 ${new_version:-未知} 且配置校验通过，但服务重启失败。服务状态: $(service_state singbox-lite-nginx.service)；用 journalctl -u singbox-lite-nginx 查看原因。"
         fi
     fi
     log "更新完成: nginx ${new_version:-${candidate}}，服务运行正常。"
@@ -5991,6 +6084,14 @@ cmd_uninstall() {
             || warn "删除系统用户 ${SERVICE_USER} 失败，可手动 userdel ${SERVICE_USER}。"
     fi
     log "$([ "${full_uninstall}" -eq 1 ] && printf '全量' || printf '普通')卸载完成，本机已清理干净，回到未安装状态。"
+    if [ "${full_uninstall}" -ne 1 ]; then
+        if [ -d "${cert_backup_dir}" ]; then
+            log "证书已保留在备份目录 ${cert_backup_dir}，重装同域名时脚本会检测并提醒复用，不重新申请。"
+        else
+            log "本次无证书可保留（未装证书类功能或证书文件不存在）。"
+        fi
+        log "注意: Cloudflare Token 随状态文件一并删除，重装时需重新准备并输入 CF Token。"
+    fi
     if [ "${CFG_NGINX_BY_US}" = "1" ]; then
         log "提示: nginx 是本脚本 apt 装的，软件包保留，系统 nginx.service 保持禁用；需要时 systemctl enable --now nginx。"
     fi
@@ -6352,6 +6453,10 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
                                         中转机 = install --with ss2022
   ./install.sh show [links|yaml|outbound|all]
                                         查看节点（默认只链接；yaml/outbound/all 按需）
+  ./install.sh status                   状态摘要（版本/协议/出站/端口/服务/证书，非交互）
+  ./install.sh repair [--yes]           按保存状态修复残缺安装
+  ./install.sh ddns                     立即同步 Cloudflare DNS 记录（定时器同款）
+  ./install.sh renew-cert               立即检查并续期证书（未临期跳过，定时器同款）
   ./install.sh check-update             统一检查脚本/sing-box/nginx 版本（只查不装）
   ./install.sh update [--yes]           更新 sing-box（官方源校验）
   ./install.sh update --all [--yes]     更新全部可更新项（脚本/sing-box/nginx）
@@ -6377,7 +6482,8 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
   ./install.sh set-domain <camo|cdn> <前缀> [主域名] [--yes]
   ./install.sh set-token [--yes]        更换 CF Token（验证通过才替换）
   ./install.sh reset-credentials [协议|cdn-path|all] [出站名] [--yes]
-  ./install.sh set-node-name-prefix <前缀> [--yes]
+  ./install.sh set-node-name-prefix [前缀] [--yes]
+                                        不给参数 = 清空；首尾连字符/空格自动去掉
 
 非交互输入（环境变量优先，其次 .env）:
   CLOUDFLARE_TOKEN / ZONE_NAME / CAMO_ZONE_NAME（伪装分主域名时）
@@ -6392,7 +6498,7 @@ main() {
     local cmd="" cmd_arg="" cmd_arg2="" cmd_arg3=""
     while [ $# -gt 0 ]; do
         case "$1" in
-            install|update|update-all|update-script|update-nginx|check-update|uninstall|list-outbounds|ddns|renew-cert|repair)
+            install|update|update-all|update-script|update-nginx|check-update|uninstall|list-outbounds|ddns|renew-cert|repair|status)
                 cmd="$1" ;;
             show)
                 cmd="$1"
@@ -6435,10 +6541,16 @@ main() {
                     case "$2" in --*) ;; *) shift; cmd_arg2="$1" ;; esac
                 fi ;;
             remove-outbound|enable|disable|set-port|set-anytls-port|set-cdn-origin-port|\
-            set-cdn-preferred-domain|set-reality-domain|set-node-name-prefix)
+            set-cdn-preferred-domain|set-reality-domain)
                 cmd="$1"; shift
                 [ $# -gt 0 ] || die "用法: $0 ${cmd} <参数>"
                 cmd_arg="$1" ;;
+            set-node-name-prefix)
+                # 参数可选：不给 = 清空前缀
+                cmd="$1"
+                if [ $# -ge 2 ]; then
+                    case "$2" in --*) ;; *) shift; cmd_arg="$1" ;; esac
+                fi ;;
             set-token) cmd="$1" ;;
             --with) shift; [ $# -gt 0 ] || die "用法: --with reality,anytls,hy2,cdn,ss2022,camo"
                 WITH_FEATURES="$1" ;;
@@ -6495,7 +6607,7 @@ main() {
         die "--full 只用于 uninstall 命令。"
     fi
     case "${cmd}" in
-        show|list-outbounds) ;;
+        show|list-outbounds|status) ;;
         *) acquire_lock ;;
     esac
     trap on_exit_trap EXIT INT TERM
@@ -6510,6 +6622,7 @@ main() {
         uninstall) cmd_uninstall ;;
         repair) cmd_repair ;;
         show) cmd_show "${cmd_arg}" ;;
+        status) cmd_status ;;
         enable) cmd_enable "${cmd_arg}" ;;
         disable) cmd_disable "${cmd_arg}" ;;
         add-outbound) cmd_add_outbound "${cmd_arg}" "${cmd_arg2}" ;;
