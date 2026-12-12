@@ -3834,9 +3834,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.5.3"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.5.3' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.5.3" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.5.4"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.5.4' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.5.4" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -5226,6 +5226,113 @@ if [ ! -e "${WEB_ROOT}/assets" ] && [ ! -e "${WEB_ROOT}/favicon.svg" ] \
     && [ -f "${ETC_DIR}/keep-foreign.txt" ]; then
     ok "v2.5.3 卸载白名单补全且保留外来文件"
 else bad "v2.5.3 卸载白名单残留"; fi
+
+
+
+# ---- v2.5.4 十一项修复回归 ----
+# 4) wg-quick AllowedIPs 前缀超范围拒绝
+cat > "${TMP}/v254-wg.conf" <<EOF
+[Interface]
+PrivateKey = ${WARP_KP253% *}
+Address = 172.16.0.3/32
+[Peer]
+PublicKey = bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=
+AllowedIPs = 0.0.0.0/0, ::/0, 1.2.3.4/99
+Endpoint = engage.cloudflareclient.com:2408
+EOF
+warp_parse_wg_quick "${TMP}/v254-wg.conf" "${TMP}/v254-wg.json" >/dev/null 2>&1 \
+    && bad "v2.5.4 AllowedIPs v4/99应拒绝" || ok "v2.5.4 AllowedIPs前缀范围v4"
+sed -i 's|1.2.3.4/99|2001:db8::1/129|' "${TMP}/v254-wg.conf"
+warp_parse_wg_quick "${TMP}/v254-wg.conf" "${TMP}/v254-wg.json" >/dev/null 2>&1 \
+    && bad "v2.5.4 AllowedIPs v6/129应拒绝" || ok "v2.5.4 AllowedIPs前缀范围v6"
+
+# 5) 链接 host 格式校验
+if parse_outbound_link "trojan://pw@999.999.999.999:443?sni=example.com#BAD" "${TMP}/v254-bad.json" >/dev/null 2>&1; then
+    bad "v2.5.4 非法IP host应拒绝"
+elif parse_outbound_link "trojan://pw@bad_host!:443?sni=example.com#BAD" "${TMP}/v254-bad.json" >/dev/null 2>&1; then
+    bad "v2.5.4 非法主机名应拒绝"
+elif parse_outbound_link "trojan://pw@relay.example.com.:443?sni=example.com#OK254" "${TMP}/v254-ok.json" >/dev/null 2>&1 \
+    && [ "$(jq -r '.server' "${TMP}/v254-ok.json")" = "relay.example.com" ]; then
+    ok "v2.5.4 链接host格式校验"
+else bad "v2.5.4 链接host校验"; fi
+
+# 6/7) wireguard 必需字段校验 + dangers 私网全形式
+printf '{"type":"wireguard","private_key":"x"}' > "${TMP}/v254-wg-bad.json"
+validate_outbound_json "${TMP}/v254-wg-bad.json" >/dev/null 2>&1 \
+    && bad "v2.5.4 wireguard缺字段应拒绝" || ok "v2.5.4 wireguard必需字段校验"
+cat > "${TMP}/v254-wg-ok.json" <<'EOF'
+{"type":"wireguard","tag":"wg254","private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+ "address":["172.16.0.2/32"],
+ "peers":[{"address":"203.0.113.20","port":51820,
+   "public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+   "allowed_ips":["0.0.0.0/0","::/0"]}]}
+EOF
+[ "$(validate_outbound_json "${TMP}/v254-wg-ok.json" 2>/dev/null)" = "wireguard" ] \
+    && ok "v2.5.4 wireguard合法JSON接受" || bad "v2.5.4 wireguard合法JSON"
+cat > "${TMP}/v254-dangers.json" <<'EOF'
+{"type":"wireguard","private_key":"x","address":["172.16.0.2/32"],
+ "peers":[{"address":"203.0.113.20","port":51820,"public_key":"y",
+   "allowed_ips":["0:0:0:0:0:0:0:1/128","::ffff:127.0.0.1/128",
+     "0.0.0.0/8","192.0.0.0/24","224.0.0.0/4","0.0.0.0/0","::/0"]}]}
+EOF
+V254_DANGERS="$(outbound_json_dangers "${TMP}/v254-dangers.json")"
+V254_DCOUNT="$(printf '%s\n' "${V254_DANGERS}" | grep -c 'allowed_ips=')"
+[ "${V254_DCOUNT}" -eq 5 ] \
+    && ok "v2.5.4 dangers展开/mapped/保留段全检出" \
+    || bad "v2.5.4 dangers检出数=${V254_DCOUNT}: ${V254_DANGERS}"
+
+# 6) wireguard 出站注入 endpoints 而非 outbounds
+CFG_FEATURES="ss2022"; CFG_SS_PORT=23459
+CFG_SS_SERVER_PSK="dGVzdHBzay10ZXN0cHNrLXRlc3Rwc2s="
+CFG_WARP_ENABLED=0; CFG_WARP_READY=0
+CFG_PUBLIC_IPV4="198.51.100.9"; CFG_PUBLIC_IPV6=""
+mkdir -p "${OUTBOUNDS_DIR}"
+cp "${TMP}/v254-wg-ok.json" "${OUTBOUNDS_DIR}/wg254.json"
+gen_credentials direct all
+gen_credentials wg254 ss2022
+write_singbox_config "${TMP}/v254-config.json"
+python3 - "${TMP}/v254-config.json" <<'PYEOF' && V254_EP_OK=1 || V254_EP_OK=0
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+assert all(o["type"] != "wireguard" for o in cfg["outbounds"]), cfg["outbounds"]
+eps = cfg.get("endpoints") or []
+assert len(eps) == 1 and eps[0]["type"] == "wireguard" and eps[0]["tag"] == "wg254", eps
+assert any(r.get("outbound") == "wg254" for r in cfg["route"]["rules"]), cfg["route"]
+PYEOF
+rm -f "${OUTBOUNDS_DIR}/wg254.json" "${CREDENTIALS_DIR}/wg254.json"
+[ "${V254_EP_OK}" -eq 1 ] \
+    && ok "v2.5.4 wireguard注入endpoints" || bad "v2.5.4 wireguard endpoints注入"
+
+# 11) 中转 outbound JSON 转义
+CFG_FEATURES="ss2022"; CFG_SS_PORT=23460
+CFG_SS_SERVER_PSK='a"b\c'; CFG_PUBLIC_IPV4="203.0.113.10"; CFG_PUBLIC_IPV6=""
+gen_credentials direct all
+V254_OUT="$(print_client_info outbound)"
+printf '%s' "${V254_OUT}" | sed -n '/^{$/,/^}$/p' | jq -e '.server=="203.0.113.10"' >/dev/null \
+    && ok "v2.5.4 中转JSON转义可解析" || bad "v2.5.4 中转JSON转义: ${V254_OUT}"
+
+# 3) 临时客户端 dns/resolver（静态断言两处生成点）
+if grep -A2 'warp_egress_ip()' "${SCRIPT_DIR}/install.sh" >/dev/null \
+    && [ "$(grep -c 'default_domain_resolver.: .local' "${SCRIPT_DIR}/install.sh")" -ge 3 ]; then
+    ok "v2.5.4 临时客户端dns/resolver"
+else bad "v2.5.4 临时客户端dns/resolver"; fi
+
+# 1/2/8/9/10) 静态断言：DDNS 落盘顺序/同目录临时文件/回滚删用户/
+# require_root/load_input 无空转
+V254_INSTALL="${SCRIPT_DIR}/install.sh" python3 - <<'PYEOF' && ok "v2.5.4 DDNS顺序/原子mv/回滚用户/root/空转" || bad "v2.5.4 静态断言"
+import os
+s = open(os.environ["V254_INSTALL"]).read()
+ddns = s[s.index("cmd_ddns_inner()"):s.index("cmd_ddns() {")]
+assert ddns.index("refresh_config_for_public_ips") < ddns.index("write_env_file"), "ddns order"
+refresh = s[s.index("refresh_config_for_public_ips()"):s.index("cmd_ddns_inner()")]
+assert 'mktemp "${cfg_dir}/.config.' in refresh and "/tmp/singbox-lite-config" not in refresh
+rollback = s[s.index("rollback_change()"):s.index("finish_change()")]
+assert 'userdel "${SERVICE_USER}"' in rollback
+assert "cmd_ddns() {\n    require_root" in s
+assert "cmd_renew_cert() {\n    require_root" in s
+load = s[s.index("load_input()"):s.index("validate_feature_selection()", s.index("load_input()"))] if "validate_feature_selection()" in s[s.index("load_input()"):] else s[s.index("load_input()"):s.index("load_input()")+6000]
+assert "normalize_cfg_ports" not in load
+PYEOF
 
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"

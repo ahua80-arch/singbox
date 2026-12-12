@@ -8,7 +8,7 @@ Origin Rule 与 ACME DNS-01 证书签发。一台入口机可同时跑多个协�
 
 本项目主要由 Muse AI 协助设计、编写与测试，需求与取舍由作者决定。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.5.3
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.5.4
   （RC，Release Candidate）：在 v2.4.3 双机实测基础上完成全脚本
   审查修复（P0–P3：事务回滚、输入校验、证书精确 SAN、权限探针、
   规则 ref 唯一化、unit 沙箱等）与剩余收尾（编号八进制、状态
@@ -276,6 +276,10 @@ Full (Strict)，脚本会自动设置并记录原值（伪装分主域名时两�
 
   wireguard / shadowtls / naive / ssh 等 sing-box 出站没有通用链接
   格式，输入这类链接会明确报错，改用 outbound JSON 即可。
+  其中 wireguard JSON 须含 `private_key`、`address[]` 与
+  `peers[]`（每项 `address`/`port`/`public_key`/`allowed_ips[]`），
+  生成配置时按 sing-box 1.13+ 规范注入 `endpoints`（不再放
+  `outbounds`），绑定与路由方式与其它中转出站一致。
 - `direct` 不参与绑定调整：始终绑全部已启用协议，每个协议一个
   `-direct` 节点是常驻基础，修改菜单 / `set-binding` 对它不提供
   （拒绝并说明）。
@@ -886,10 +890,17 @@ robots/ssl-quiet 标记、remove-outbound 不二次回滚且清 CF
 补偿日志标记、GitHub API JSON 改 jq 解析、DDNS 公网 IP 变化
 后重写配置刷新防回环本机 IP 列表并安全重启、SS2022 来源
 限制规则排到 direct resolve 之前、sing-box 配置显式声明
-dns 本地解析与 route.default_domain_resolver），本地单元/mock
-测试 630 项全过。
+dns 本地解析与 route.default_domain_resolver），v2.5.4 十一项
+修复（DDNS 先刷新防回环配置成功后才落盘 env、配置临时文件
+同目录原子替换、临时测试客户端补 dns/resolver、wg-quick
+AllowedIPs 前缀范围校验、节点链接 host 格式统一校验、
+WireGuard outbound 必需字段校验并改注入 endpoints、outbound
+危险扫描覆盖展开/mapped IPv6 与保留段、repair 回滚清理新建
+系统用户、ddns/renew-cert 统一 root 检查、load_input 删无效
+空转规范化、中转 outbound JSON 转义），本地单元/mock 测试
+测试 640 项全过。
 
-v2.4.3（RC）双机实测通过（v2.5.3 的修复尚未上
+v2.4.3（RC）双机实测通过（v2.5.4 的修复尚未上
 测试机复验，部署后建议跑 doctor/test-nodes 确认）：真双机中转（AnyTLS/Hy2 经中转机出口
 IP 正确、跨机 UDP 通、两台互绑）、全出站类型流量（脚本建
 Reality/SS2022 节点 + 模拟入站 AnyTLS/Hy2/Trojan/VMess/VLESS-WS/

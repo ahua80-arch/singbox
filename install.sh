@@ -33,7 +33,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.5.3"
+SCRIPT_VERSION="2.5.4"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -1531,13 +1531,6 @@ outbound_json_dangers() {
         (if ((.private_key // "") | type == "string" and length > 0)
             and .type == "ssh"
          then "private_key（SSH 内嵌私钥）" else empty end),
-        # WireGuard peers.allowed_ips 含私网段（全量 0.0.0.0/0 与
-        # ::/0 是 WG 出站本义，不报）：经 peer 可达对方内网
-        ((.peers // [])[]? | (.allowed_ips // [])[]?
-         | select(type == "string")
-         | select(. != "0.0.0.0/0" and . != "::/0")
-         | select(test("^(10\\.|127\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|169\\.254\\.|100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\.|::1(/|$)|fe[89ab][0-9a-f]:|f[cd][0-9a-f]{2}:)"; "i"))
-         | "peers.allowed_ips=\(.)（经 WireGuard peer 可达私网段）"),
         (keys[] | select(. as $k | known_top | index($k) | not)
          | "未知顶层字段 \(.)（不默默透传进配置）"),
         ((.tls // {}) | if type == "object" then
@@ -1592,6 +1585,18 @@ outbound_json_dangers() {
             | "未知 tls.ech 字段 tls.ech.\(.)")
          else empty end)
     ' "${file}" 2>/dev/null | sort -u
+    # WireGuard peers.allowed_ips 含私网/保留段（全量 0.0.0.0/0 与
+    # ::/0 是 WG 出站本义，不报）：用 is_private_ip 判段，覆盖
+    # 全展开 IPv6、IPv4-mapped、0.0.0.0/8、192.0.0.0/24、
+    # 224.0.0.0/4 等保留段（正则前缀匹配会漏报这些形式）。
+    local aip
+    for aip in $(jq -r '(.peers // [])[]? | (.allowed_ips // [])[]?
+        | select(type == "string")' "${file}" 2>/dev/null); do
+        case "${aip}" in 0.0.0.0/0|::/0) continue ;; esac
+        if is_private_ip "${aip%/*}"; then
+            printf 'peers.allowed_ips=%s（经 WireGuard peer 可达私网/保留段）\n' "${aip}"
+        fi
+    done
     local server
     server="$(jq -r '[.server // empty, .handshake.server // empty,
         (.peers[]?.address // empty)] | .[]' "${file}" 2>/dev/null)"
@@ -1716,6 +1721,24 @@ validate_outbound_json() {
             || { printf '错误: outbound JSON 缺少 server 字段。\n' >&2; return 1; }
         validate_port "${server_port}" \
             || { printf '错误: outbound JSON 的 server_port 不合法: %s。\n' "${server_port:-空}" >&2; return 1; }
+    fi
+    if [ "${otype}" = "wireguard" ]; then
+        # sing-box 1.13+ 已移除 outbounds 中的 wireguard 类型：
+        # 校验 endpoint 必需字段，生成配置时改注入 endpoints
+        # （见 write_singbox_config），不原样塞进 outbounds。
+        jq -e '(.private_key|type=="string" and length>0)
+            and (.address|type=="array" and length>0
+                 and all(.[]; type=="string" and length>0))
+            and (.peers|type=="array" and length>0
+                 and all(.[]; type=="object"
+                   and (.address|type=="string" and length>0)
+                   and (.port|type=="number" and .==floor
+                        and .>=1 and .<=65535)
+                   and (.public_key|type=="string" and length>0)
+                   and (.allowed_ips|type=="array" and length>0
+                        and all(.[]; type=="string" and length>0))))' \
+            "${file}" >/dev/null \
+            || { printf '错误: wireguard outbound 需要 private_key、address[] 与 peers[]（每项含 address/port/public_key/allowed_ips[]）字段，将作为 sing-box endpoint 注入。\n' >&2; return 1; }
     fi
     case "${otype}" in
         shadowsocks)
@@ -2060,10 +2083,14 @@ parse_outbound_link() {
     if [ -z "${host}" ]; then
         printf '链接缺少服务器地址。\n' >&2; return 1
     fi
-    case "${host}" in
-        *' '*|*'/'*|*'@'*)
-            printf '链接服务器地址不合法: %s\n' "${host}" >&2; return 1 ;;
-    esac
+    host="${host%.}"
+    if ! validate_ipv4 "${host}" && ! validate_ipv6 "${host}" \
+        && ! validate_hostname "${host}" \
+        && ! { validate_dns_labels "${host}" 0 \
+               && case "${host}" in *[A-Za-z]*) true ;; *) false ;; esac; }; then
+        printf '链接服务器地址不合法: %s（应为合法 IPv4/IPv6/主机名）。\n' "${host}" >&2
+        return 1
+    fi
     if [ -z "${port}" ]; then
         case "${scheme}" in
             socks|socks5) port=1080 ;;
@@ -2509,10 +2536,6 @@ load_input() {
     CFG_PORT="$(normalize_port "${CFG_PORT}")"
     CFG_ANYTLS_PORT="${CLI_ANYTLS_PORT:-$(input_value ANYTLS_PORT)}"
     [ -n "${CFG_ANYTLS_PORT}" ] || CFG_ANYTLS_PORT="${DEFAULT_ANYTLS_PORT}"
-    normalize_cfg_ports
-    # 枚举字段统一小写（存量状态/手改状态里的大写不让 show/enable 报错）
-    CFG_FEATURES="$(printf '%s' "${CFG_FEATURES}" | tr 'A-Z' 'a-z' | tr -d '[:space:]')"
-    CFG_WARP_MODE="$(printf '%s' "${CFG_WARP_MODE}" | tr 'A-Z' 'a-z')"
     validate_port "${CFG_ANYTLS_PORT}" \
         || die "AnyTLS 端口不合法: ${CFG_ANYTLS_PORT}（应为 1-65535）。"
     CFG_ANYTLS_PORT="$(normalize_port "${CFG_ANYTLS_PORT}")"
@@ -5249,11 +5272,21 @@ EOF_R
                                     warn "wg-quick AllowedIPs 不合法: ${a}"
                                     return 1 ;;
                                 esac
-                                validate_ipv4 "${aip}" \
-                                    || validate_ipv6 "${aip}" || {
+                                aprefix="$(normalize_port "${aprefix}")"
+                                if validate_ipv4 "${aip}"; then
+                                    [ "${aprefix}" -le 32 ] || {
+                                        warn "wg-quick AllowedIPs 前缀超范围: ${a}（IPv4 应 ≤32）"
+                                        return 1
+                                    }
+                                elif validate_ipv6 "${aip}"; then
+                                    [ "${aprefix}" -le 128 ] || {
+                                        warn "wg-quick AllowedIPs 前缀超范围: ${a}（IPv6 应 ≤128）"
+                                        return 1
+                                    }
+                                else
                                     warn "wg-quick AllowedIPs 不合法: ${a}"
                                     return 1
-                                }
+                                fi
                                 ;;
                             *)
                                 warn "wg-quick AllowedIPs 不合法: ${a}（应为 CIDR）。"
@@ -6374,7 +6407,7 @@ write_singbox_config() {
     # ip_cidr 可绕过）；中转用户不本地解析，域名原样交给中转站解析，
     # 避免本机 DNS 泄露与中转侧解析结果不一致。direct 拨号用 resolve
     # 的结果，不二次解析，防 DNS rebinding 检查后换 IP。
-    local relay_block="" route_rules="" name f sep=","
+    local relay_block="" wg_endpoints_block="" route_rules="" name f sep=","
     for name in $(all_outbound_names); do
         if [ "${name}" != "direct" ] && [ -n "$(outbound_bindings "${name}")" ]; then
             route_rules="${route_rules}${sep}
@@ -6387,8 +6420,15 @@ write_singbox_config() {
             && [ -n "$(outbound_bindings "${name}")" ]; then
             f="${OUTBOUNDS_DIR}/${name}.json"
             [ -f "${f}" ] || die "缺少出站文件 ${f}，无法生成配置。"
-            relay_block="${relay_block},
+            if [ "$(jq -r '.type // ""' "${f}" 2>/dev/null)" = "wireguard" ]; then
+                # sing-box 1.13+ outbounds 无 wireguard 类型：改注入
+                # endpoints（route 规则按 tag 引用 endpoint 同样有效）
+                wg_endpoints_block="${wg_endpoints_block}${wg_endpoints_block:+,}
     $(cat "${f}")"
+            else
+                relay_block="${relay_block},
+    $(cat "${f}")"
+            fi
         fi
     done
     # route.final 只能填出站 tag（sing-box 1.13+ 无 block 出站），
@@ -6413,17 +6453,20 @@ write_singbox_config() {
         ss_allow_rule="
       { \"inbound\": [\"ss2022-in\"], \"source_ip_cidr\": [\"${cidr}\"], \"invert\": true, \"action\": \"reject\" },"
     fi
-    local endpoints_block=""
+    local endpoints_block="" endpoints_items="${wg_endpoints_block}"
     if warp_active; then
-        endpoints_block=",
-  \"endpoints\": [
-    $(warp_endpoint_json)
-  ]"
+        endpoints_items="${endpoints_items}${endpoints_items:+,}
+    $(warp_endpoint_json)"
         route_rules="${route_rules}${sep}
       $(warp_route_rule_json)"
         sep=","
     elif [ "${CFG_WARP_ENABLED}" = "1" ]; then
         warn "WARP 已启用但未就绪（凭据缺失或注册未成功），本次配置不含 WARP 分流，direct 全部直连。运行 singbox warp rebuild 重试。"
+    fi
+    if [ -n "${endpoints_items}" ]; then
+        endpoints_block=",
+  \"endpoints\": [${endpoints_items}
+  ]"
     fi
     if [ -n "$(outbound_bindings direct)" ]; then
         route_rules="${route_rules}${sep}
@@ -7794,10 +7837,10 @@ EOF
                 cat <<EOF
 {
   "type": "shadowsocks",
-  "server": "${addr}",
+  "server": "$(json_escape "${addr}")",
   "server_port": ${CFG_SS_PORT},
   "method": "2022-blake3-aes-128-gcm",
-  "password": "${CFG_SS_SERVER_PSK}:$(cred_field "${name}" ss_user_psk)"
+  "password": "$(json_escape "${CFG_SS_SERVER_PSK}:$(cred_field "${name}" ss_user_psk)")"
 }
 EOF
             done
@@ -8117,6 +8160,13 @@ rollback_change() {
         reload_or_restart_service singbox-lite-nginx.service >/dev/null 2>&1 || true
     fi
     restore_system_nginx
+    # 本次变更新建的系统用户（如 repair 补建）回滚时删除，
+    # 不残留；预先存在的用户 CREATED_USER=0 不动。
+    if [ "${CREATED_USER}" -eq 1 ] && id "${SERVICE_USER}" >/dev/null 2>&1; then
+        userdel "${SERVICE_USER}" >/dev/null 2>&1 || true
+    fi
+    CREATED_USER=0
+    CFG_USER_CREATED=0
     CF_JOURNAL_FILE=""
     CHANGE_BACKUP=""
 }
@@ -10680,6 +10730,7 @@ warp_egress_ip() {
     cat > "${config}" <<EOF
 {
   "log": { "level": "error" },
+  "dns": { "servers": [ { "type": "local", "tag": "local" } ], "final": "local" },
   "inbounds": [
     { "type": "socks", "tag": "socks-in", "listen": "127.0.0.1", "listen_port": ${port} }
   ],
@@ -10689,7 +10740,7 @@ warp_egress_ip() {
   "endpoints": [
     $(warp_endpoint_json)
   ],
-  "route": { "final": "warp" }
+  "route": { "final": "warp", "default_domain_resolver": "local" }
 }
 EOF
     chmod 600 "${config}"
@@ -11003,10 +11054,11 @@ test_one_node() {
     config="${dir}/client.json"
     {
         printf '{\n  "log": { "level": "error" },\n'
+        printf '  "dns": { "servers": [ { "type": "local", "tag": "local" } ], "final": "local" },\n'
         printf '  "inbounds": [ { "type": "socks", "tag": "socks-in", "listen": "127.0.0.1", "listen_port": %s } ],\n' "${port}"
         printf '  "outbounds": [\n'
         node_client_outbound_json "${proto}" "${name}" "${addr}"
-        printf '  ],\n  "route": { "final": "proxy" }\n}\n'
+        printf '  ],\n  "route": { "final": "proxy", "default_domain_resolver": "local" }\n}\n'
     } > "${config}"
     chmod 600 "${config}"
     start="$(date +%s)"
@@ -12936,9 +12988,12 @@ refresh_config_for_public_ips() {
     # 服务运行中才重启（未运行下次启动自然用新配置）；任一步
     # 失败恢复旧配置并返回 1，由 DDNS 外层记失败状态。
     [ -f "${CONFIG_PATH}" ] || return 0
-    local tmp bak
-    tmp="$(mktemp "${TMPDIR:-/tmp}/singbox-lite-config.XXXXXX")" || return 1
-    bak="$(mktemp "${TMPDIR:-/tmp}/singbox-lite-config-bak.XXXXXX")" \
+    local tmp bak cfg_dir
+    # 临时文件建在目标同目录：mv 同文件系统才是原子替换，
+    # /tmp 可能是独立挂载（PrivateTmp），跨文件系统 mv 非原子。
+    cfg_dir="$(dirname "${CONFIG_PATH}")"
+    tmp="$(mktemp "${cfg_dir}/.config.XXXXXX")" || return 1
+    bak="$(mktemp "${cfg_dir}/.config-bak.XXXXXX")" \
         || { rm -f "${tmp}"; return 1; }
     cp "${CONFIG_PATH}" "${bak}" 2>/dev/null \
         || { rm -f "${tmp}" "${bak}"; return 1; }
@@ -13071,11 +13126,10 @@ cmd_ddns_inner() {
         # 伪装域名翻橙云时靠这里补上；已是 Strict 时静默）
         cf_ensure_ssl_strict_for_proxied quiet
     fi
-    write_env_file
-    save_client_info
     if [ "${now4}" != "${old4}" ] || [ "${now6}" != "${old6}" ]; then
-        # IP 变了必须刷新 config.json 的防回环本机 IP 列表；
-        # 失败不静默（外层 cmd_ddns 记失败状态）。
+        # 先刷新 config.json 防回环列表、成功后才落盘 env：
+        # 刷新失败时 env 仍是旧 IP，下一轮定时器判定 IP 已变
+        # 会重试刷新，不会永久失同步。失败不静默（外层记状态）。
         refresh_config_for_public_ips || return 1
         record_status "${DDNS_STATUS_PATH}" \
             "IP 已更新 IPv4=${CFG_PUBLIC_IPV4:-无} IPv6=${CFG_PUBLIC_IPV6:-无}，节点链接需重新导入${retain_note}"
@@ -13086,9 +13140,12 @@ cmd_ddns_inner() {
     else
         record_status "${DDNS_STATUS_PATH}" "正常 IPv4=${CFG_PUBLIC_IPV4:-无} IPv6=${CFG_PUBLIC_IPV6:-无}"
     fi
+    write_env_file
+    save_client_info
 }
 
 cmd_ddns() {
+    require_root
     # 外层捕获 CF/网络失败并写失败状态（定时器失败不能静默）：
     # 内层在子 shell 跑，die 不跳过状态记录。
     local rc=0
@@ -13133,6 +13190,7 @@ verify_cert_group() {
 }
 
 cmd_renew_cert() {
+    require_root
     read_env_file
     local groups group domains cert key failures=""
     groups="$(cert_groups)"
