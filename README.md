@@ -6,7 +6,7 @@ Origin Rule 与 ACME DNS-01 证书签发。一台入口机可同时跑多个协�
 （不绑只存储，不做协议 × 出站全展开），用哪个节点就是哪个出站
 （直连或经中转 VPS）。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.3.9
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.4.0
 - 支持系统：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
 - 不使用 Docker，不带面板；装好后用快捷命令 `singbox` 管理
 - 模型是要么安装、要么卸载：没有备份/恢复、订阅链接、流量统计、
@@ -30,14 +30,17 @@ flowchart TD
     J -->|"否"| K["全部 direct"]
     J -->|"是"| L["输节点链接或 JSON<br/>选绑定入站, 可不绑只存储"]
     L -->|"再加一条"| L
-    K --> M["确认汇总"]
-    L --> M
+    K --> W{"WARP 域名分流?<br/>默认不启用"}
+    L --> W
+    W -->|"免费版 / Zero Trust 邮箱验证码<br/>/ 手动 wg-quick"| W1["输分流域名<br/>注册失败不阻断"]
+    W -->|"不启用"| M["确认汇总"]
+    W1 --> M
     M --> N["执行安装: 下载校验 / DNS 黄云 / Origin Rule<br/>证书复用检测或签发 / 生成配置 / 服务与定时器"]
     N --> O["输出节点池: 链接 + Clash YAML"]
     B -->|"已安装"| P["状态摘要 + 主菜单"]
     P --> P1["1 查看节点: 链接 / YAML"]
     P --> P2["2 更新: 脚本/sing-box/nginx 合并检查多选"]
-    P --> P3["3 修改: 增删协议 / 出站管理与绑定<br/>改端口/域名/前缀/凭据"]
+    P --> P3["3 修改: 增删协议 / 出站管理与绑定<br/>改端口/域名/前缀/凭据 / WARP 管理"]
     P --> P4["4 卸载: 普通保留证书 / 全量连证书删"]
     P --> P5["0 退出"]
     B -->|"残缺"| Q["修复 / 卸载清理"]
@@ -59,13 +62,15 @@ flowchart LR
     AT --> RT
     HY --> RT
     SS --> RT
-    RT -->|"direct"| OUT1["本机直连"]
-    RT -->|"绑定中转"| OUT2["中转出站"]
+    RT -->|"direct + 命中 WARP 域名"| WARP["Cloudflare WARP 出口"]
+    RT -->|"direct 其它域名"| OUT1["本机直连"]
+    RT -->|"绑定中转（命中域名也走中转）"| OUT2["中转出站"]
 ```
 
 要点：`direct` 始终绑全部协议；中转出站只有绑定了入站才进节点池，
 不绑只存储。AnyTLS 独立端口不经 nginx，Hy2 走 UDP，
-443 上靠 SNI 分 Reality / CDN / 伪装站三路。
+443 上靠 SNI 分 Reality / CDN / 伪装站三路。可选 WARP 分流只作用于
+`direct` 用户命中的指定域名，中转用户命中同一域名仍走中转。
 
 ## 安装
 
@@ -105,8 +110,13 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
    （编号或协议名，单选 / 多选；回车不选 = 只存储这条出站，之后绑定
    才生成节点），可循环添加多条。只生成绑定的组合，不做全展开。
    `direct` 不参与绑定调整，始终绑全部已启用协议。
-8. 权限与 DNS 冲突复查 → 确认汇总 → 确认后才下载二进制执行安装，
-   失败自动回滚，不留残缺状态。
+8. 问是否启用 WARP 域名分流（选项式，默认不启用）：免费版自动注册；
+   Zero Trust 输组织名 + 邮箱，注册时收邮箱验证码；也可手动粘贴已有
+   wg-quick 配置。启用后输入分流域名列表（见下「WARP 域名分流」）。
+9. 权限与 DNS 冲突复查 → 确认汇总 → 确认后才下载二进制执行安装，
+   失败自动回滚，不留残缺状态。WARP 注册在二进制就位后进行，
+   注册失败只标记未就绪、不阻断安装，装好后 `singbox warp rebuild`
+   重新注册即可。
 
 已安装后运行 `singbox`（或再次运行脚本）先显示状态摘要，菜单为：
 
@@ -253,6 +263,220 @@ Clash Verge YAML，同时保存到 `/etc/singbox-lite/nodes.txt`（0600）。
 `singbox show all` 全量。中转 outbound JSON 只在纯中转机（只装
 SS2022）上显示，入口机不显示——需要时在中转机上运行脚本查看。
 
+## WARP 域名分流（可选，默认关）
+
+`direct` 节点的用户访问指定域名时，改走 Cloudflare WARP 出口
+（sing-box WireGuard endpoint），其余流量仍本机直连；中转节点
+（`auth_user` 为中转出站名）命中同一域名仍走中转，不受影响。
+路由顺序：内网/保留地址拦截 → 中转 `auth_user` → WARP 域名
+（仅 `direct`）→ `direct` → 拒绝。用途典型是给直连节点换一个
+Cloudflare 出口 IP 访问某些站点（解锁效果不保证，见下代价）。
+
+分流域名支持通配与精确两种，逗号/空格分隔，小写规范化去重：
+
+- `*.example.com`：只匹配子域（`api.example.com`），不含裸域本身；
+- `example.com`：只匹配裸域本身。
+
+三种模式（安装时选项式询问，默认不启用；修改菜单第 10 项
+「WARP 域名分流」或命令行随时开关/改域名/换模式/重新注册）：
+
+```bash
+singbox warp enable --mode free --domains '*.openai.com,example.org'
+singbox warp enable --mode zero-trust --org <组织名> --email you@example.com \
+  --domains '*.openai.com,example.org'
+singbox warp enable --mode manual --wg-file /root/warp.conf --domains '*.example.com'
+singbox warp set-domains '*.netflix.com,example.net'
+singbox warp rebuild        # 重新注册（别名 re-register）
+singbox warp disable        # 关闭（凭据保留，卸载时删）
+singbox warp status         # 开关/模式/组织/邮箱/域名数/就绪状态
+```
+
+- **免费版**：脚本自动生成 WireGuard 密钥，向 WARP 客户端注册
+  接口注册一个免费设备，拿配置。无需账号。
+- **Zero Trust**：只输组织名（team name）+ 邮箱，脚本自动拼
+  `<组织名>.cloudflareaccess.com`，打开其 WARP 登录页触发邮箱
+  验证码，提示输入 6 位验证码完成登录，再注册设备拿 WireGuard
+  配置。前提是组织已开启 One-time PIN 且邮箱在设备注册策略内
+  （配置教程见下一节）。组织若用 Google/Microsoft 等 IdP 登录、
+  或未开启 One-time PIN，验证码流程走不通，脚本会提示改用备选：
+  浏览器登录后粘贴 enrollment token（`com.cloudflare.warp://...`
+  整串或裸 JWT，约 60 秒过期，粘贴要快）、服务令牌
+  （CF-Access-Client-Id/Secret，策略需 Service Auth 规则），或
+  粘贴已有 wg-quick 配置。非交互可用环境变量 `WARP_ZT_TOKEN` /
+  `WARP_ACCESS_CLIENT_ID`+`WARP_ACCESS_CLIENT_SECRET`（只走环境
+  变量，不写 `.env` 状态文件）。
+- **手动 wg-quick**：粘贴/导入已有 WireGuard 配置
+  （wgcf / wgcf-teams 等工具生成的都行），作为兜底路径。
+
+**重新注册**是明确功能：修改菜单 WARP 管理第 5 项「重新注册」，
+或 `singbox warp rebuild`（别名 `re-register`）。免费版重新生成
+密钥注册新账号替换旧配置（旧账号被回收/失效时一键重建）；
+Zero Trust 重新走组织名 + 邮箱验证码注册新设备；手动模式重新
+粘贴/导入。**重新注册失败保留旧配置、服务不中断**，稍后再试。
+
+注册失败（网络、接口拒绝、验证码没过等）不阻断安装与其它功能：
+WARP 标记未就绪，配置里不含 WARP 分流（`direct` 全部直连），
+状态摘要会显示，`singbox warp rebuild` 重试。凭据（WireGuard
+私钥等）只存 `/etc/singbox-lite/warp.json`（0600），不回显、
+不进日志；普通/全量卸载都删除（凭据不是证书，不保留）。
+
+代价与不确定性，先说清：
+
+- 出口是 Cloudflare 共享 IP，解锁流媒体/AI 站点**不保证**，
+  有些站点反而对 WARP IP 更严格；多一跳延迟也更高。
+- 免费版与 Zero Trust 注册都走 WARP 客户端的**非官方接口**，
+  Cloudflare 改接口就可能失效；免费账号可能被回收，失效就
+  `warp rebuild` 重新注册。邮箱验证码同样没有公开 API，脚本按
+  登录页自身表单流程走，登录页结构变化/加人机验证时会走不通，
+  届时用粘贴 token / 服务令牌 / wg-quick 备选。
+- Zero Trust 每个注册都占组织里一个设备名额，频繁重新注册会
+  累积旧设备，记得在后台删（见教程常见问题）。
+
+非交互安装同样可开：`--warp free|zero-trust|manual|off
+--warp-domains <列表> --warp-org <组织名> --warp-email <邮箱>`
+（或 `.env` 里 `WARP_MODE/WARP_DOMAINS/WARP_ORG/WARP_EMAIL`）。
+
+## Zero Trust 配置教程（邮箱验证码登录）
+
+用 Zero Trust 模式前，先在 Cloudflare 后台把组织配好。菜单名
+按当前后台写，旧版后台位置不同处会注明；后台改版时以实际界面
+为准（不确定的地方已标注）。
+
+### 1. 注册 Cloudflare Zero Trust、创建组织
+
+1. 登录 Cloudflare 控制台，左侧进入 **Zero Trust**
+   （或直接打开 one.dash.cloudflare.com）。
+2. 首次进入会走 onboarding：先起 **team name（组织名）**。
+   它是全网唯一的标识，会成为
+   `<team-name>.cloudflareaccess.com`，设备注册、登录页都用它。
+   起名建议：短、小写字母/数字/连字符（如 `myteam`、
+   `home-lab`），不要用公司全称拼写太长的；**定下来别轻易改**
+   （改名会释放旧名字、已注册设备要重新登录；改名入口在
+   Zero Trust > Settings 里找 team name/domain 相关项，
+   具体位置随后台版本可能不同）。
+3. 选套餐：个人用选 **Free**（免费版上限 50 个用户）。
+   onboarding 会要求选套餐并填支付方式，免费版不扣费
+   （是否强制绑卡以注册时页面为准）。
+4. 完成后记住 team name，脚本里输的就是它（只输名字，
+   不用输完整域名，脚本自动拼）。
+
+### 2. 开启邮箱验证码登录（One-time PIN）
+
+新组织默认登录方式是 Cloudflare 账号 IdP，**One-time PIN 不再
+自动添加**，要手动开：
+
+1. Zero Trust > **Integrations** > **Identity providers**。
+2. **Add new identity provider**（添加新身份提供商）>
+   选 **One-time PIN**，保存即可（无额外表单）。
+3. 之后登录页会出现邮箱输入 + Send login code。验证码 6 位、
+   10 分钟有效、只能用一次，发件人 `noreply@notify.cloudflare.com`。
+
+### 3. 设备注册/授权策略（谁能注册设备）
+
+光开 One-time PIN 还不够，邮箱必须在设备注册策略的 Allow
+规则里，否则 Cloudflare 静默不发验证码（防枚举，页面看起来
+一样）或登录后注册被拒：
+
+1. Zero Trust > **Team & Resources** > **Devices** >
+   **Management** 页签（旧版后台在 **Settings > WARP Client** >
+   Device enrollment permissions）> **Device enrollment
+   permissions** 点 **Manage**。
+2. **Policies** 页签：新建或编辑策略，Action 选 **Allow**，
+   Include 规则加你的邮箱：Selector 选 **Emails**、Value 填
+   完整邮箱（或 Emails ending in 填 `@你的域名`）。个人用
+   就加自己一个邮箱，别用 Everyone。
+3. **Login methods** 页签：勾选 **One-time PIN** 作为允许的
+   登录方式（若开了 instant authentication 直跳某个 IdP，
+   验证码流程会被跳过，关掉它或确认 One-time PIN 在列表里）。
+4. 保存。策略对应的就是 WARP 登录应用（WARP Login App），
+   不用再单独建 Access 应用。
+
+用服务令牌备选时：Zero Trust > **Access controls** >
+**Service credentials** > **Service Tokens** 建令牌，再在上面
+设备注册策略里加一条 Action=**Service Auth**、Include >
+Service Token > 该令牌的规则（旧版菜单在 Access > Service
+Auth > Service Tokens）。
+
+### 4. 在脚本里输入组织名 + 邮箱验证码
+
+装好后任选一种入口：
+
+- 修改菜单：`singbox` > 3 修改 > 10 WARP 域名分流 >
+  2 启用 Zero Trust；
+- 命令行：`singbox warp enable --mode zero-trust --org <组织名>
+  --email <邮箱> --domains '*.example.com'`；
+- 安装时：WARP 询问选 3 Zero Trust，输组织名、邮箱、分流域名。
+
+流程：脚本拼 `<组织名>.cloudflareaccess.com/warp` 打开登录页
+→ 提交邮箱触发验证码 → 终端提示输入 6 位验证码（去邮箱查，
+含垃圾箱，10 分钟内）→ 登录成功后自动注册设备、保存
+WireGuard 配置并生成分流规则。`singbox warp status` 看状态，
+之后重新注册（菜单 WARP 管理第 5 项或 `singbox warp rebuild`）
+会再走一遍组织名 + 邮箱验证码。
+
+### 5. 常见问题
+
+- **收不到验证码**：先查垃圾箱与发件人
+  `noreply@notify.cloudflare.com` 是否被拦；再确认邮箱在第 3 步
+  策略的 Allow 规则里（不在规则内 Cloudflare 静默不发码）；
+  确认 One-time PIN 已添加且在 Login methods 里勾选。
+- **组织用 IdP 登录（Google/Microsoft/Okta 等）走不通验证码**：
+  登录页没有邮箱入口或直跳 IdP，脚本会识别并提示备选：
+  浏览器打开 `https://<组织名>.cloudflareaccess.com/warp`
+  用 IdP 登录，成功页复制 `com.cloudflare.warp://...?token=...`
+  整串粘贴给脚本（token 约 60 秒过期，复制完立即粘贴）；
+  或按第 3 步末尾配服务令牌；或用 wgcf-teams 等工具生成
+  wg-quick 配置后选手动模式导入。也可以在组织里补开
+  One-time PIN 并把邮箱加进策略，两种登录方式可并存。
+- **设备数限制**：免费版上限 50 个用户；每个注册（包括每次
+  重新注册）都是组织里一台新设备，旧设备不会自动消失。
+  频繁 rebuild 前先去后台删旧设备，避免累积占名额
+  （单用户设备上限以 Cloudflare 当前政策为准）。
+- **后台查看/删除设备**：Zero Trust > **Team & Resources** >
+  **Devices**（旧版 **My Team > Devices**）看已注册设备、
+  最后在线时间；选中设备可删除/吊销（Revoke/Delete），删掉
+  后该设备凭据立即失效。脚本卸载/关闭 WARP 不会通知后台，
+  设备记录要在这里手动清。
+- **验证码输错/过期**：重新运行 `singbox warp rebuild` 再走
+  一遍即可，旧配置在成功前一直保留可用。
+
+### 6. 网页端管理（设备/用户/策略）
+
+Zero Trust 模式有完整管理面，日常在 Cloudflare 后台网页操作
+（当前菜单 **Zero Trust > Team & Resources**，旧版后台叫
+**My Team**，下同）：
+
+- **看注册设备**：Team & Resources > **Devices**（旧 My Team >
+  Devices）。脚本每次注册/重新注册都是一台新设备（设备名
+  `singbox-lite`），点设备 **View details** 看关联用户、注册
+  状态（Active/Revoked）、最后在线时间与虚拟 IP。
+- **撤销/删除设备**：Devices 里选中设备 > View details >
+  Users 区勾选注册记录 > **Action**：**Revoke**（撤销：公钥
+  作废、连不上，记录保留、不释放虚拟 IP）或 **Delete access**
+  （删除注册：永久移除并释放虚拟 IP，官方更推荐删而不是撤销）；
+  也可以直接删除整台设备记录（连同其全部注册）。
+- **看/管用户**：Team & Resources > **Users**（旧 My Team >
+  Users）看用户与席位占用；勾选用户 > **Action** 可
+  **Revoke**（撤销活跃会话，席位仍占）或 **Remove users**
+  （移除用户、释放席位，并删除其全部设备注册）。注意：撤销/
+  移除用户本身不阻止再次登录，要彻底踢掉还要把邮箱从设备
+  注册策略（第 3 步）或 IdP 里移除。
+- **改策略**：谁能注册设备改第 3 步的 Device enrollment
+  permissions；登录方式在 Integrations > Identity providers
+  与注册策略的 Login methods 页签改；设备行为（分流、模式等）
+  在 Devices 的 Device profiles 里改——脚本只用 WireGuard
+  配置本身，后台设备配置档对脚本分流的影响以实际为准（未实测）。
+- **踢掉后恢复**：设备被撤销/删除、用户被移除后，脚本里旧
+  WARP 凭据立即失效（命中域名流量会断或超时，其余 direct/
+  中转不受影响）。恢复就是在脚本里重新注册：修改菜单 WARP
+  管理 > 重新注册，或 `singbox warp rebuild`，重新走组织名 +
+  邮箱验证码（邮箱须仍在策略内）拿新设备配置替换旧的；
+  重新注册失败时旧配置保留不中断，但已被后台踢掉的旧凭据
+  本身已失效，须修好策略/邮箱后重试成功才恢复。
+- **免费模式没有管理面**：没有组织、没有后台设备列表，
+  账号被回收/失效只能 `singbox warp rebuild` 重新注册新账号；
+  脚本卸载/关闭也不会注销云端设备（免费版无处可注销）。
+
 ## 中转站部署
 
 同一脚本，在中转 VPS 上只选 SS2022（无需域名与 Cloudflare API）：
@@ -298,7 +522,8 @@ A/AAAA 会被更新。
 修改菜单（也可命令行）：增删协议、增删改出站与绑定、改主端口 /
 AnyTLS 端口、改 CDN 回源端口 / 优选域名、改 Reality 域名、改伪装 /
 CDN 前缀或主域名、换 Cloudflare Token（验证通过才替换）、重置凭据
-（含 CDN 秘密路径）、改节点名前缀。规则：
+（含 CDN 秘密路径）、改节点名前缀、WARP 管理（开关/改域名/换模式/
+重新注册）。规则：
 
 - 删除协议保留凭据 / 绑定 / DNS / 证书，重新添加恢复原节点信息；
   最后一个协议不能在修改里删，只能卸载。
@@ -348,7 +573,8 @@ nginx 版本。各单项行为：
 
 卸载分两种，交互时先选（二次确认写清区别）：
 
-- **普通卸载（默认）**：停服务并删除二进制、配置、凭据、定时器、
+- **普通卸载（默认）**：停服务并删除二进制、配置、凭据（含 WARP
+  凭据，普通/全量都删）、定时器、
   快捷命令、伪装站文件与日志，回到未安装状态；证书备份保留到
   `/root/singbox-lite-cert-backup/`，重装同域名时脚本自动检测并
   提醒复用，避免反复用同一域名测试重签撞 Let's Encrypt 上限。
@@ -380,7 +606,8 @@ nginx 版本。各单项行为：
   云厂商安全组仍需手动放行：主端口 TCP（Reality/伪装/CDN 回源）、
   AnyTLS 端口 TCP（默认 8443）、主端口同号 UDP（Hy2）、
   CDN 回源端口 TCP、SS2022 端口 TCP+UDP。
-- Token 与凭据只存本机 0600 文件，不回显到菜单与日志；
+- Token 与凭据（含 WARP WireGuard 私钥）只存本机 0600 文件，
+  不回显到菜单与日志；
   节点链接本身含客户端凭据，注意保管。acme.sh 的账号配置里也会
   保存 Cloudflare Token（DNS-01 需要），同样按 0600 处理。
 - sing-box 以专用低权限用户 `singboxlite` 运行；日志有大小限制
@@ -424,7 +651,10 @@ CF API 外：查看节点/YAML、合并更新、菜单、出站全类型链接�
 跳过、repair、伪装站/CDN 200、masquerade、未知 SNI 落伪装站，
 证书全程复用未重签，测后恢复原状），v2.3.5–v2.3.9（重启容错、
 `singbox status`、节点名前缀国家+公司首词选项式、伪装前缀默认
-公司名首词）已部署测试机。仍需验证：新架构下 AnyTLS（8443）/
+公司名首词）已部署测试机。v2.4.0 新增可选 WARP 域名分流（免费版/Zero Trust 邮箱验证码/
+手动 wg-quick、重新注册），本地 mock 测试覆盖注册请求、OTP 表单
+流程、路由优先级与失败保留，未真注册、未上测试机。仍需验证：
+WARP 真实注册（免费版与 Zero Trust 验证码）与出口连通、新架构下 AnyTLS（8443）/
 Hy2 节点重新导入客户端实连、绑定中转节点实际连通、真双机中转
 （出口变中转 IP）、四客户端逐协议真机导入、IPv6 实机、已有系统
 nginx 共存、普通卸载+重装、生产部署。

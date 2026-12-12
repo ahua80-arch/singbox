@@ -9,6 +9,7 @@ PASS=0 FAIL=0
 cleanup() {
     [ -n "${MOCK_PID:-}" ] && kill "${MOCK_PID}" 2>/dev/null
     [ -n "${LISTEN_PID:-}" ] && kill "${LISTEN_PID}" 2>/dev/null
+    [ -n "${WARP_MOCK_PID:-}" ] && kill "${WARP_MOCK_PID}" 2>/dev/null
     rm -rf "${TMP}"
 }
 trap cleanup EXIT
@@ -1157,6 +1158,11 @@ ensure_singbox_key_perms
 [ ! -s "${CHOWN_LOG}" ] \
     && ok "无 anytls/hy2 不修正私钥属主" || bad "无 anytls/hy2 不修正私钥属主"
 unset -f chown
+# 上面用 junk 内容测属主修正，恢复有效证书供后续 nginx -t 用
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "${KEY_PATH}" -out "${CERT_PATH}" -days 1 \
+    -subj "/CN=www.example.com" >/dev/null 2>&1
+cp "${CERT_PATH}" "${CAMO_CERT_PATH}"; cp "${KEY_PATH}" "${CAMO_KEY_PATH}"
 
 
 # ---- v2.3.3 安装时自定义出站（先问有无 + 节点链接输入）----
@@ -1499,6 +1505,11 @@ if grep -q "不复用证书备份，正常签发" "${TMP}/issue-n.log" \
 else bad "交互选 n 不复用"; cat "${TMP}/issue-n.log"; fi
 rm -rf "${CERT_BACKUP_DIR}"
 CFG_FEATURES="reality,anytls,hy2,camo"
+# 上面 issue_certs 测试删了证书，恢复有效证书供后续变更命令 nginx -t
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "${KEY_PATH}" -out "${CERT_PATH}" -days 365 \
+    -subj "/CN=www.example.com" >/dev/null 2>&1
+cp "${CERT_PATH}" "${CAMO_CERT_PATH}"; cp "${KEY_PATH}" "${CAMO_KEY_PATH}"
 
 
 
@@ -1857,6 +1868,393 @@ EOF
     && [ "${CFG_CAMO_DOMAIN}" = "intranet.example.com" ] \
     && [ -z "${CFG_CAMO_PREFIX}" ] ) \
     && ok "非交互给完整伪装域名不覆盖" || bad "非交互完整伪装域名"
+
+
+
+# ---- v2.4.0 WARP 可选域名分流（全 mock，不真注册）----
+# mock WARP 注册接口 + Zero Trust 登录页（OTP 表单/服务令牌/IdP 页）
+WARP_MOCK_PORT=$((20000 + RANDOM % 20000))
+: > "${TMP}/warp-requests.log"
+cat > "${TMP}/mock_warp.py" <<'PYEOF'
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs
+
+port, log_path = int(sys.argv[1]), sys.argv[2]
+JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.signature_abc-123"
+SUCCESS = ('<html><head><meta http-equiv="refresh" '
+           'content="0;url=com.cloudflare.warp://testorg.cloudflareaccess.com'
+           '/auth?token=%s"></head><body>Success</body></html>' % JWT)
+LOGIN = ('<html><body><h1>Sign in</h1>'
+         '<form method="post" action="/cdn-cgi/access/login/testorg">'
+         '<input type="hidden" name="aud" value="abc123">'
+         '<input type="email" name="email">'
+         '<button>Send login code</button></form></body></html>')
+CODE = ('<html><body><p>code emailed</p>'
+        '<form method="post" action="/cdn-cgi/access/callback">'
+        '<input type="hidden" name="state" value="xyz">'
+        '<input type="text" name="code" autocomplete="one-time-code">'
+        '<button>Sign in</button></form></body></html>')
+IDP = ('<html><body><a href="https://accounts.google.com/o/oauth2">'
+       'Sign in with Google</a></body></html>')
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def record(self, body=b""):
+        with open(log_path, "a") as f:
+            f.write(json.dumps({
+                "method": self.command, "path": self.path,
+                "headers": {k.lower(): v for k, v in self.headers.items()},
+                "body": body.decode(errors="replace"),
+            }) + "\n")
+    def send_html(self, html, code=200, extra=None):
+        data = html.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def do_GET(self):
+        self.record()
+        if self.path.startswith("/idp/"):
+            return self.send_html(IDP)
+        if self.path.endswith("/warp"):
+            if self.headers.get("CF-Access-Client-Id") == "svc-id" and \
+               self.headers.get("CF-Access-Client-Secret") == "svc-secret":
+                return self.send_html(SUCCESS)
+            if "session=ok" in (self.headers.get("Cookie") or ""):
+                return self.send_html(SUCCESS)
+            return self.send_html(LOGIN)
+        self.send_html("not found", 404)
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.record(body)
+        if self.path.endswith("/fail/reg"):
+            return self.send_html('{"errors":[{"code":1,"message":"boom"}]}', 500)
+        if self.path.endswith("/reg"):
+            if self.headers.get("CF-Access-Jwt-Assertion") == "bad.jwt.token":
+                return self.send_html('{"errors":[{"code":401,"message":"bad jwt"}]}', 401)
+            resp = {
+                "id": "device-123", "token": "access-token-xyz",
+                "account": {"license": "free"},
+                "config": {
+                    "client_id": "AQID",
+                    "interface": {"addresses": {
+                        "v4": "172.16.0.2", "v6": "2606:4700:110::2"}},
+                    "peers": [{
+                        "public_key": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+                        "endpoint": {"host": "engage.cloudflareclient.com:2408",
+                                     "v4": "162.159.192.1:0"}}],
+                },
+            }
+            data = json.dumps(resp).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        form = parse_qs(body.decode())
+        if "/cdn-cgi/access/login/" in self.path:
+            return self.send_html(CODE)
+        if self.path.endswith("/cdn-cgi/access/callback"):
+            if form.get("code") == ["123456"]:
+                return self.send_html("", 302, {
+                    "Location": "/warp",
+                    "Set-Cookie": "session=ok; Path=/"})
+            return self.send_html("<html><body>invalid code</body></html>")
+        self.send_html("not found", 404)
+
+HTTPServer(("127.0.0.1", port), H).serve_forever()
+PYEOF
+python3 "${TMP}/mock_warp.py" "${WARP_MOCK_PORT}" "${TMP}/warp-requests.log" &
+WARP_MOCK_PID=$!
+for _ in $(seq 1 50); do
+    curl -fsS "http://127.0.0.1:${WARP_MOCK_PORT}/warp" >/dev/null 2>&1 && break
+    sleep 0.1
+done
+WARP_API_BASE="http://127.0.0.1:${WARP_MOCK_PORT}/v0a2158"
+export SINGBOX_WARP_ACCESS_BASE="http://127.0.0.1:${WARP_MOCK_PORT}"
+CLI_WARP_MODE=""; CLI_WARP_ORG=""; CLI_WARP_EMAIL=""
+CLI_WARP_DOMAINS=""; CLI_WARP_WG_FILE=""; CLI_WARP_ZT_METHOD=""
+
+# 域名规范化：通配/精确/大小写/去重/非法
+[ "$(normalize_warp_domains '*.OpenAI.com, example.org ,*.openai.com,API.example.net.')" = "*.openai.com,example.org,api.example.net" ] \
+    && ok "WARP 域名规范化去重" || bad "WARP 域名规范化: $(normalize_warp_domains '*.OpenAI.com, example.org' 2>&1)"
+if (normalize_warp_domains 'not a domain!.com') >/dev/null 2>&1; then
+    bad "WARP 非法域名应拒绝"
+else ok "WARP 非法域名拒绝"; fi
+if (normalize_warp_domains '*.com') >/dev/null 2>&1; then
+    bad "WARP *.com 应拒绝"
+else ok "WARP *.com 拒绝"; fi
+CFG_WARP_DOMAINS="*.openai.com,example.org,api.example.net"
+[ "$(warp_domain_count)" = "3" ] && ok "WARP 域名计数" || bad "WARP 域名计数"
+warp_route_rule_json > "${TMP}/warp-rule.json"
+python3 - "${TMP}/warp-rule.json" <<'PYEOF' && ok "WARP 规则通配转 domain_suffix" || bad "WARP 规则生成"
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["auth_user"] == ["direct"] and r["outbound"] == "warp", r
+assert r["domain_suffix"] == [".openai.com"], r
+assert r["domain"] == ["example.org", "api.example.net"], r
+PYEOF
+# WG 密钥（openssl 兜底）与 JWT 提取 / reserved 解码
+WARP_KP="$(gen_wg_keypair /nonexistent)"
+[ "${#WARP_KP}" -eq 89 ] && ok "WG 密钥 openssl 生成" || bad "WG 密钥生成: ${WARP_KP}"
+FAKE_JWT="eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.signature_abc-123"
+[ "$(warp_extract_jwt "com.cloudflare.warp://testorg.cloudflareaccess.com/auth?token=${FAKE_JWT}")" = "${FAKE_JWT}" ] \
+    && ok "JWT 从 warp URL 提取" || bad "JWT 提取"
+[ "$(warp_extract_jwt "${FAKE_JWT}")" = "${FAKE_JWT}" ] \
+    && ok "裸 JWT 提取" || bad "裸 JWT 提取"
+if warp_extract_jwt "not-a-token" >/dev/null 2>&1; then
+    bad "非法 JWT 应拒绝"
+else ok "非法 JWT 拒绝"; fi
+[ "$(warp_reserved_from_client_id AQID)" = "[1,2,3]" ] \
+    && ok "client_id 解码 reserved" || bad "reserved 解码"
+[ "$(warp_reserved_from_client_id '')" = "[]" ] \
+    && ok "client_id 缺失 reserved 空" || bad "reserved 空"
+
+# load_input WARP 非交互输入
+cat > "${TMP}/warp.env" <<'EOF'
+FEATURES=ss2022
+WARP_MODE=free
+WARP_DOMAINS=*.openai.com,example.org
+EOF
+( SINGBOX_ENV_FILE="${TMP}/warp.env" load_input >/dev/null \
+    && [ "${CFG_WARP_ENABLED}" = "1" ] && [ "${CFG_WARP_MODE}" = "free" ] \
+    && [ "${CFG_WARP_DOMAINS}" = "*.openai.com,example.org" ] ) \
+    && ok "load_input WARP 免费版" || bad "load_input WARP"
+printf 'FEATURES=ss2022\nWARP_MODE=zero-trust\nWARP_DOMAINS=example.org\n' \
+    > "${TMP}/warp-zt-noorg.env"
+if (SINGBOX_ENV_FILE="${TMP}/warp-zt-noorg.env" load_input) >/dev/null 2>&1; then
+    bad "ZT 缺组织名应报错"
+else ok "ZT 缺组织名报错"; fi
+
+# 免费版 mock 注册：请求头/body + 凭据落盘 600
+CFG_WARP_ENABLED=1; CFG_WARP_MODE="free"; CFG_WARP_ORG=""; CFG_WARP_EMAIL=""
+CFG_WARP_DOMAINS="*.openai.com,example.org"; CFG_WARP_READY=0
+rm -f "${WARP_CRED_PATH}"
+warp_attempt_register 0 >/dev/null 2>&1
+[ "${CFG_WARP_READY}" = "1" ] && warp_cred_valid \
+    && [ "$(stat -c '%a' "${WARP_CRED_PATH}")" = "600" ] \
+    && ok "WARP 免费版 mock 注册+凭据600" || bad "WARP 免费版注册"
+python3 - "${TMP}/warp-requests.log" "${WARP_CRED_PATH}" <<'PYEOF' && ok "WARP 注册请求格式" || bad "WARP 注册请求格式"
+import json, sys
+reqs = [json.loads(l) for l in open(sys.argv[1])]
+reg = [r for r in reqs if r["path"].endswith("/v0a2158/reg")][-1]
+assert reg["headers"]["cf-client-version"] == "a-6.10-2158", reg["headers"]
+assert reg["headers"]["user-agent"] == "okhttp/3.12.1"
+body = json.loads(reg["body"])
+assert len(body["key"]) == 44 and len(body["install_id"]) == 22, body
+assert body["fcm_token"].startswith(body["install_id"] + ":APA91b")
+assert len(body["fcm_token"].split("APA91b")[1]) == 134
+assert body["type"] == "Android" and body["tos"].endswith("Z")
+cred = json.load(open(sys.argv[2]))
+assert cred["reserved"] == [1, 2, 3] and cred["endpoint_port"] == 2408
+assert cred["addresses"] == ["172.16.0.2/32", "2606:4700:110::2/128"], cred
+PYEOF
+
+# 配置生成：endpoint + 路由顺序 私网->中转->WARP(direct)->direct->拒绝
+CFG_FEATURES="reality,anytls,hy2,cdn,camo"
+gen_credentials direct all
+gen_credentials relay-hk "anytls,hy2" 2>/dev/null || true
+write_singbox_config "${TMP}/config-warp.json"
+python3 - "${TMP}/config-warp.json" <<'PYEOF' && ok "WARP endpoint 与路由优先级" || bad "WARP 配置生成"
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+ep = cfg["endpoints"][0]
+assert ep["type"] == "wireguard" and ep["tag"] == "warp", ep
+assert ep["address"] == ["172.16.0.2/32", "2606:4700:110::2/128"]
+assert ep["peers"][0]["reserved"] == [1, 2, 3]
+assert ep["peers"][0]["address"] == "engage.cloudflareclient.com"
+assert ep["peers"][0]["port"] == 2408
+assert ep["peers"][0]["allowed_ips"] == ["0.0.0.0/0", "::/0"]
+rules = cfg["route"]["rules"]
+def idx(pred):
+    return next(i for i, r in enumerate(rules) if pred(r))
+i_priv = idx(lambda r: r.get("action") == "reject" and "ip_cidr" in r)
+i_relay = idx(lambda r: r.get("auth_user") == ["relay-hk"])
+i_warp = idx(lambda r: r.get("outbound") == "warp")
+i_direct = idx(lambda r: r.get("outbound") == "direct")
+assert i_priv < i_relay < i_warp < i_direct < len(rules) - 1, rules
+assert rules[i_warp]["auth_user"] == ["direct"]
+assert rules[i_warp]["domain_suffix"] == [".openai.com"]
+assert rules[-1] == {"action": "reject"}
+PYEOF
+# sing-box 二进制可用时 check 含 warp endpoint 的配置（假密钥/假凭据）
+WARP_SB_BIN="${SING_BOX_BIN:-/tmp/singbox-lite-work/sing-box}"
+if [ -x "${WARP_SB_BIN}" ]; then
+    check "sing-box check 含 WARP endpoint 配置" \
+        "${WARP_SB_BIN}" check -c "${TMP}/config-warp.json"
+else
+    printf 'skip sing-box check（无二进制 %s）\n' "${WARP_SB_BIN}"
+    ok "sing-box check 跳过（无二进制，已说明）"
+fi
+# 关闭 WARP：配置无 endpoint/规则，direct 规则保留
+CFG_WARP_ENABLED=0; CFG_WARP_READY=0
+write_singbox_config "${TMP}/config-nowarp.json"
+python3 - "${TMP}/config-nowarp.json" <<'PYEOF' && ok "WARP 关闭无 endpoint" || bad "WARP 关闭配置"
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+assert "endpoints" not in cfg
+assert not any(r.get("outbound") == "warp" for r in cfg["route"]["rules"])
+assert any(r.get("outbound") == "direct" for r in cfg["route"]["rules"])
+PYEOF
+
+# Zero Trust 邮箱验证码流程（mock 登录页表单回放）
+CFG_WARP_ENABLED=1; CFG_WARP_MODE="zero-trust"; CFG_WARP_ORG="testorg"
+CFG_WARP_EMAIL="user@example.com"; CFG_WARP_READY=0
+rm -f "${WARP_CRED_PATH}"
+warp_attempt_register 1 >/dev/null 2>&1 <<'EOF'
+123456
+EOF
+[ "${CFG_WARP_READY}" = "1" ] && [ "$(jq -r .mode "${WARP_CRED_PATH}")" = "zero-trust" ] \
+    && ok "ZT 邮箱验证码注册" || bad "ZT 邮箱验证码注册"
+python3 - "${TMP}/warp-requests.log" <<'PYEOF' && ok "ZT OTP 请求与认证头" || bad "ZT OTP 请求"
+import json, sys
+reqs = [json.loads(l) for l in open(sys.argv[1])]
+assert any("/cdn-cgi/access/login/" in r["path"]
+           and "user%40example.com" in r["body"] for r in reqs)
+assert any(r["path"].endswith("/cdn-cgi/access/callback")
+           and "code=123456" in r["body"] for r in reqs)
+reg = [r for r in reqs if r["path"].endswith("/reg")][-1]
+assert reg["headers"].get("cf-access-jwt-assertion", "").startswith("eyJ"), reg
+body = json.loads(reg["body"])
+assert body["name"] == "singbox-lite" and "tos" not in body, body
+PYEOF
+# IdP 组织（无邮箱表单）OTP 返回 2 走备选
+SINGBOX_WARP_ACCESS_BASE="http://127.0.0.1:${WARP_MOCK_PORT}/idp" \
+    warp_zt_otp_jwt "user@example.com" >/dev/null 2>&1
+[ "$?" -eq 2 ] && ok "IdP 组织 OTP 不可用识别" || bad "IdP 识别"
+# ZT 粘贴 token 备选（非交互 env）
+CFG_WARP_READY=0; rm -f "${WARP_CRED_PATH}"
+WARP_ZT_TOKEN="com.cloudflare.warp://testorg.cloudflareaccess.com/auth?token=${FAKE_JWT}" \
+    warp_attempt_register 0 >/dev/null 2>&1
+[ "${CFG_WARP_READY}" = "1" ] && ok "ZT 粘贴 token 注册" || bad "ZT token 注册"
+# ZT 服务令牌备选
+CFG_WARP_READY=0; rm -f "${WARP_CRED_PATH}"
+WARP_ACCESS_CLIENT_ID="svc-id" WARP_ACCESS_CLIENT_SECRET="svc-secret" \
+    warp_attempt_register 0 >/dev/null 2>&1
+[ "${CFG_WARP_READY}" = "1" ] && ok "ZT 服务令牌注册" || bad "ZT 服务令牌注册"
+
+# 注册失败容错：未就绪但配置仍可生成（无 WARP 规则）
+CFG_WARP_MODE="free"; CFG_WARP_READY=0; rm -f "${WARP_CRED_PATH}"
+WARP_API_BASE_SAVED="${WARP_API_BASE}"
+WARP_API_BASE="http://127.0.0.1:${WARP_MOCK_PORT}/fail"
+if warp_attempt_register 0 >/dev/null 2>&1; then
+    bad "WARP 注册失败应返回非零"
+else ok "WARP 注册失败返回非零"; fi
+WARP_API_BASE="${WARP_API_BASE_SAVED}"
+[ "${CFG_WARP_READY}" = "0" ] && ok "WARP 失败标记未就绪" || bad "WARP 未就绪标记"
+write_singbox_config "${TMP}/config-warp-fail.json" 2>/dev/null
+python3 - "${TMP}/config-warp-fail.json" <<'PYEOF' && ok "WARP 未就绪配置仍生成" || bad "WARP 未就绪配置"
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+assert "endpoints" not in cfg and cfg["inbounds"]
+PYEOF
+
+# wg-quick 粘贴/文件解析（手动兜底）
+WARP_KP2="$(gen_wg_keypair /nonexistent)"
+cat > "${TMP}/warp-manual.conf" <<EOF
+[Interface]
+PrivateKey = ${WARP_KP2% *}
+Address = 172.16.0.3/32, 2606:4700:110::3/128
+MTU = 1420
+[Peer]
+PublicKey = bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=
+AllowedIPs = 0.0.0.0/0, ::/0
+Endpoint = engage.cloudflareclient.com:2408
+PersistentKeepalive = 25
+Reserved = 4, 5, 6
+EOF
+CFG_WARP_MODE="manual"; CFG_WARP_READY=0
+CLI_WARP_WG_FILE="${TMP}/warp-manual.conf"
+warp_attempt_register 0 >/dev/null 2>&1
+CLI_WARP_WG_FILE=""
+[ "${CFG_WARP_READY}" = "1" ] \
+    && [ "$(jq -c .reserved "${WARP_CRED_PATH}")" = "[4,5,6]" ] \
+    && [ "$(jq -r .mtu "${WARP_CRED_PATH}")" = "1420" ] \
+    && ok "wg-quick 解析导入" || bad "wg-quick 解析"
+printf '[Interface]\nPrivateKey = bad\nAddress = 172.16.0.3/32\n[Peer]\nPublicKey = bad\nEndpoint = engage.cloudflareclient.com:2408\n' \
+    > "${TMP}/warp-bad.conf"
+if warp_parse_wg_quick "${TMP}/warp-bad.conf" "${TMP}/warp-bad.json" >/dev/null 2>&1; then
+    bad "wg-quick 非法密钥应拒绝"
+else ok "wg-quick 非法密钥拒绝"; fi
+
+# 状态往返 + 状态摘要 + 命令开关/改域名（stub systemctl/假 sing-box）
+# 给后续命令测试一个自洽的已安装状态（nginx 配置可过 -t）
+CFG_FEATURES="reality,anytls,hy2,cdn,camo"
+CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.com"; CFG_SEPARATE_CAMO_ZONE=0
+CFG_CAMO_PREFIX="www"; CFG_CDN_PREFIX="cdn"
+CFG_CAMO_DOMAIN="www.example.com"; CFG_CDN_DOMAIN="cdn.example.com"
+CFG_REALITY_TARGET="www.debian.org"; CFG_PORT=443; CFG_ANYTLS_PORT=8443
+CFG_CDN_ORIGIN_PORT=23456; CFG_CDN_PATH="/test-secret-path"
+CFG_PUBLIC_IPV4="203.0.113.10"; CFG_PUBLIC_IPV6=""; CFG_NODE_NAME_PREFIX="hk1"
+CFG_REALITY_PRIVATE_KEY="test-private"; CFG_REALITY_PUBLIC_KEY="test-public"
+CFG_REALITY_SHORT_ID="0123456789abcdef"; CFG_HY2_OBFS=1
+CFG_HY2_OBFS_PASSWORD="test-obfs-password"
+CFG_WARP_ENABLED=1; CFG_WARP_MODE="zero-trust"; CFG_WARP_ORG="testorg"
+CFG_WARP_EMAIL="user@example.com"; CFG_WARP_DOMAINS="*.openai.com,example.org"
+CFG_WARP_READY=1
+write_env_file
+read_env_file
+[ "${CFG_WARP_ENABLED}" = "1" ] && [ "${CFG_WARP_ORG}" = "testorg" ] \
+    && [ "${CFG_WARP_EMAIL}" = "user@example.com" ] \
+    && [ "${CFG_WARP_DOMAINS}" = "*.openai.com,example.org" ] \
+    && ok "WARP 状态文件往返" || bad "WARP 状态往返"
+warp_status_text > "${TMP}/warp-status.txt"
+grep -q 'Zero Trust' "${TMP}/warp-status.txt" \
+    && grep -q '分流域名 2 个' "${TMP}/warp-status.txt" \
+    && ! grep -q 'private_key' "${TMP}/warp-status.txt" \
+    && ok "WARP 状态摘要不回显凭据" || bad "WARP 状态摘要"
+ASSUME_YES=1
+(cmd_warp_set_domains "*.netflix.com,example.net") >"${TMP}/warp-cmd.log" 2>&1 || cat "${TMP}/warp-cmd.log"
+read_env_file
+[ "${CFG_WARP_DOMAINS}" = "*.netflix.com,example.net" ] \
+    && ok "warp set-domains" || bad "warp set-domains: ${CFG_WARP_DOMAINS}"
+(cmd_warp_disable) >>"${TMP}/warp-cmd.log" 2>&1 || cat "${TMP}/warp-cmd.log"
+read_env_file
+[ "${CFG_WARP_ENABLED}" = "0" ] && [ -f "${WARP_CRED_PATH}" ] \
+    && ok "warp disable 保留凭据" || bad "warp disable"
+CLI_WARP_MODE="free"; CLI_WARP_DOMAINS="*.openai.com"
+(cmd_warp enable) >>"${TMP}/warp-cmd.log" 2>&1 || cat "${TMP}/warp-cmd.log"
+CLI_WARP_MODE=""; CLI_WARP_DOMAINS=""
+read_env_file
+[ "${CFG_WARP_ENABLED}" = "1" ] && [ "${CFG_WARP_MODE}" = "free" ] \
+    && [ "${CFG_WARP_READY}" = "1" ] \
+    && ok "warp enable free（mock 注册）" || bad "warp enable free"
+WARP_PRIV_BEFORE="$(jq -r .private_key "${WARP_CRED_PATH}")"
+(cmd_warp_rebuild) >>"${TMP}/warp-cmd.log" 2>&1 || cat "${TMP}/warp-cmd.log"
+read_env_file
+[ "${CFG_WARP_READY}" = "1" ] \
+    && [ "$(jq -r .private_key "${WARP_CRED_PATH}")" != "${WARP_PRIV_BEFORE}" ] \
+    && ok "warp rebuild 重新注册替换密钥" || bad "warp rebuild 替换"
+# 重新注册失败保留旧配置（凭据不变、仍就绪）
+WARP_PRIV_BEFORE="$(jq -r .private_key "${WARP_CRED_PATH}")"
+WARP_API_BASE="http://127.0.0.1:${WARP_MOCK_PORT}/fail"
+(cmd_warp re-register) >>"${TMP}/warp-cmd.log" 2>&1 || cat "${TMP}/warp-cmd.log"
+WARP_API_BASE="${WARP_API_BASE_SAVED}"
+read_env_file
+[ "${CFG_WARP_READY}" = "1" ] \
+    && [ "$(jq -r .private_key "${WARP_CRED_PATH}")" = "${WARP_PRIV_BEFORE}" ] \
+    && ok "warp re-register 失败保留旧配置" || bad "re-register 失败保留"
+# ZT 重新注册（token 备选路径；OTP 路径上面已测）
+CFG_WARP_MODE="zero-trust"; CFG_WARP_ORG="testorg"
+CFG_WARP_EMAIL="user@example.com"; write_env_file
+(WARP_ZT_TOKEN="${FAKE_JWT}" cmd_warp_rebuild) >>"${TMP}/warp-cmd.log" 2>&1 || cat "${TMP}/warp-cmd.log"
+read_env_file
+[ "${CFG_WARP_READY}" = "1" ] && [ "$(jq -r .mode "${WARP_CRED_PATH}")" = "zero-trust" ] \
+    && ok "ZT warp rebuild 重新注册" || bad "ZT rebuild"
+# 卸载删 WARP 凭据（普通卸载驱动，临时 PREFIX）
+mkdir -p "${UN_TMP}/etc/singbox-lite" "${UN_TMP}/opt/singbox-lite"
+printf '{"private_key":"x"}' > "${UN_TMP}/etc/singbox-lite/warp.json"
+printf '{}' > "${UN_TMP}/etc/singbox-lite/config.json"
+bash "${TMP}/uninstall-driver.sh" "${UN_TMP}" "${SCRIPT_DIR}" 0 >/dev/null 2>&1
+[ ! -e "${UN_TMP}/etc/singbox-lite/warp.json" ] \
+    && ok "普通卸载删除 WARP 凭据" || bad "卸载删 WARP 凭据"
+kill "${WARP_MOCK_PID}" 2>/dev/null; WARP_MOCK_PID=""
 
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
