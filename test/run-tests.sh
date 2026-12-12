@@ -3834,9 +3834,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.5.9"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.5.9' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.5.9" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.5.10"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.5.10' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.5.10" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -6017,6 +6017,62 @@ elif grep -E '(log|warn|die) "[^"]*\$\{?[A-Za-z_]*(TOKEN|PASSWORD|PRIVATE|PSK|SE
 else
     ok "v2.5.9日志脱敏uuid密码token样值不出现"
 fi
+
+
+
+# ---- v2.5.10 Clash YAML 缩进回归 ----
+SINGBOX_ENV_FILE="${TMP}/.env" load_input
+CFG_FEATURES="reality,anytls,hy2,ss2022,cdn,camo"
+CFG_REALITY_PRIVATE_KEY="test-private-key"
+CFG_REALITY_PUBLIC_KEY="test-public-key"
+CFG_REALITY_SHORT_ID="0123456789abcdef"
+CFG_HY2_OBFS=1
+CFG_HY2_OBFS_PASSWORD="obfs-pass"
+CFG_SS_SERVER_PSK="dGVzdHNlcnZlcnBzaw=="
+CFG_SS_PORT=23456
+CFG_CDN_PATH="/test-secret-path"
+OUTBOUNDS_DIR="${TMP}/v2510-outbounds"; CREDENTIALS_DIR="${TMP}/v2510-creds"
+mkdir -p "${OUTBOUNDS_DIR}" "${CREDENTIALS_DIR}"
+gen_credentials direct all
+print_client_info yaml > "${TMP}/v2510.yaml"
+python3 - "${TMP}/v2510.yaml" <<'PYEOF' && ok "v2.5.10 Clash YAML缩进可解析且组内成员非空" || bad "v2.5.10 Clash YAML缩进"
+import sys
+text = open(sys.argv[1]).read()
+frag = text.split("--- Clash Verge (Mihomo) YAML 片段 ---\n", 1)[1]
+# 缩进字面锁定：条目两空格、组内成员六空格，不得顶格
+assert "\n- name:" not in "\n" + frag, frag
+assert frag.count("\n  - name: ") == 10, frag  # 9 proxies + 1 group
+PYEOF
+python3 - "${TMP}/v2510.yaml" <<'PYEOF' && ok "v2.5.10 YAML解析proxies与组员一致" || bad "v2.5.10 YAML解析"
+import sys
+text = open(sys.argv[1]).read()
+frag = text.split("--- Clash Verge (Mihomo) YAML 片段 ---\n", 1)[1]
+frag = "\n".join(l for l in frag.splitlines() if not l.startswith("===="))
+# 截到 YAML 段结束（proxy-groups 之后的首个空行/分隔）
+lines = frag.splitlines(); cut = len(lines)
+for i, l in enumerate(lines):
+    if i > 0 and l and not l.startswith((" ", "-")) and not l.startswith(("proxies:", "proxy-groups:")):
+        cut = i; break
+frag = "\n".join(lines[:cut])
+try:
+    import yaml
+    doc = yaml.safe_load(frag)
+except ImportError:
+    # 无 PyYAML 时等价校验：条目/组员缩进层级
+    lines = frag.splitlines()
+    assert sum(1 for l in lines if l.startswith("  - name: ")) == 10, frag
+    assert sum(1 for l in lines if l.startswith("      - ")) == 9, frag
+    assert not any(l.startswith("- ") for l in lines), frag
+    sys.exit(0)
+proxies = doc["proxies"]
+groups = doc["proxy-groups"]
+assert isinstance(proxies, list) and len(proxies) == 9, proxies
+assert {p["type"] for p in proxies} == {"vless", "anytls", "hysteria2", "ss"}, proxies
+assert all(p.get("name") and p.get("server") and p.get("port") for p in proxies), proxies
+assert len(groups) == 1 and groups[0]["name"] == "Singbox-Lite", groups
+members = groups[0]["proxies"]
+assert members and set(members) == {p["name"] for p in proxies}, (members, proxies)
+PYEOF
 
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"

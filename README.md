@@ -8,7 +8,7 @@ Origin Rule 与 ACME DNS-01 证书签发。一台入口机可同时跑多个协�
 
 本项目主要由 Muse AI 协助设计、编写与测试，需求与取舍由作者决定。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.5.9
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.5.10
   （RC，Release Candidate）：在 v2.4.3 双机实测基础上完成全脚本
   审查修复（P0–P3：事务回滚、输入校验、证书精确 SAN、权限探针、
   规则 ref 唯一化、unit 沙箱等）与剩余收尾（编号八进制、状态
@@ -954,7 +954,7 @@ Cloudflare 探针 TXT 改固定名 `_singbox-lite-probe`，探针前与
 安装结束统一清理残留、只删探针标记记录不碰用户同名 TXT；
 `port_in_use` 无 `ss` 时明确报错拒绝、不回退 `/dev/tcp` 也不当
 端口空闲；日志脱敏回归锁定 uuid/密码/token 样值不进日志与提示
-输出），本地单元/mock 测试 683 项全过（v2.5.9 尚未上测试机）。
+输出），v2.5.10 修 Clash YAML 缩进（proxies/proxy-groups 条目恢复两空格、组内成员恢复六空格，生成 YAML 可解析且组内成员非空），本地单元/mock 测试全过（v2.5.10 尚未上测试机）。
 
 v2.4.3（RC）双机实测通过；v2.5.8 已部署入口机，
 doctor/test-nodes 正常（v2.5.x 修复未做双机全量复验）：真双机中转（AnyTLS/Hy2 经中转机出口
