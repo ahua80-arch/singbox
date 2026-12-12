@@ -33,7 +33,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.5.1"
+SCRIPT_VERSION="2.5.2"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -965,13 +965,13 @@ json_escape() {
     for ((i = 0; i < ${#s}; i++)); do
         c="${s:i:1}"
         case "${c}" in
-            '\\') out+='\\\\' ;;
-            '"') out+='\\"' ;;
-            $'\b') out+='\\b' ;;
-            $'\f') out+='\\f' ;;
-            $'\n') out+='\\n' ;;
-            $'\r') out+='\\r' ;;
-            $'\t') out+='\\t' ;;
+            '\') out+='\\' ;;
+            '"') out+='\"' ;;
+            $'\b') out+='\b' ;;
+            $'\f') out+='\f' ;;
+            $'\n') out+='\n' ;;
+            $'\r') out+='\r' ;;
+            $'\t') out+='\t' ;;
             *)
                 printf -v ord '%d' "'${c}"
                 if [ "${ord}" -lt 32 ]; then
@@ -981,6 +981,13 @@ json_escape() {
         esac
     done
     printf '%s' "${out}"
+}
+
+yaml_dq_escape() {
+    # YAML 双引号标量转义：与 JSON 字符串转义兼容（\\、\"、
+    # \n、\u00XX 等 YAML 双引号均支持）。凭据正常是 base64/hex
+    # 不含引号，但状态被手改含 " 或 \ 时不转义会损坏整个 YAML。
+    json_escape "$1"
 }
 
 gen_password() { openssl rand -hex 24; }
@@ -2223,6 +2230,10 @@ parse_outbound_link() {
                     esac
                     case "${q_flow}" in
                         ''|xtls-rprx-vision) ;;
+                        xtls-rprx-vision-udp443)
+                            # 部分第三方面板/订阅导出此变体，sing-box
+                            # 只认 xtls-rprx-vision，映射后接受导入。
+                            q_flow="xtls-rprx-vision" ;;
                         *)
                             printf 'vless:// 不支持的 flow: %s（仅 xtls-rprx-vision）。\n' "${q_flow}" >&2
                             return 1 ;;
@@ -6284,7 +6295,42 @@ users_json_for() {
     printf '%s' "${out}"
 }
 
+validate_inbound_users() {
+    # 生成配置前校验：每个已启用协议至少有一个绑定用户且凭据
+    # 非空。否则会产出 "users": []，sing-box check 才报错且
+    # 定位不到协议；users_json_for 在命令替换子 shell 里 die
+    # 也传不回调用方（finish_change 的 || 上下文更会吞掉）。
+    # 这里在主 shell 明确报错并 return 1，旧配置不被覆盖。
+    local proto field name count
+    for proto in reality anytls hy2 cdn ss2022; do
+        feature_enabled "${proto}" || continue
+        case "${proto}" in
+            reality) field="uuid" ;;
+            anytls) field="anytls_password" ;;
+            hy2) field="hy2_password" ;;
+            cdn) field="cdn_uuid" ;;
+            ss2022) field="ss_user_psk" ;;
+        esac
+        count=0
+        for name in $(bound_outbounds_for "${proto}"); do
+            count=$((count + 1))
+            if [ -z "$(cred_field "${name}" "${field}")" ]; then
+                printf '错误: 协议 %s 的绑定出站 %s 缺少凭据字段 %s（%s/%s.json 缺失、损坏或该字段为空），已停止生成配置。请修复凭据文件，或用 singbox reset-credentials %s 重置后重试。\n' \
+                    "${proto}" "${name}" "${field}" "${CREDENTIALS_DIR}" "${name}" "${name}" >&2
+                return 1
+            fi
+        done
+        if [ "${count}" -eq 0 ]; then
+            printf '错误: 协议 %s 已启用但没有任何绑定出站用户（users 为空），已停止生成配置。请检查 %s 下凭据文件的 bindings，或用 singbox set-binding 绑定后重试。\n' \
+                "${proto}" "${CREDENTIALS_DIR}" >&2
+            return 1
+        fi
+    done
+    return 0
+}
+
 write_singbox_config() {
+    validate_inbound_users || return 1
     local obfs_block=""
     if feature_enabled hy2 && [ "${CFG_HY2_OBFS}" = "1" ] \
         && [ -n "${CFG_HY2_OBFS_PASSWORD}" ]; then
@@ -6486,11 +6532,16 @@ write_nginx_config() {
         || die "找不到 nginx stream 模块（libnginx-mod-stream 未安装或路径异常），已停止。"
     local map_lines="" default_backend
     if needs_cf_cert; then
+        # 有伪装站/CDN：未知/无 SNI 落内部 HTTPS（伪装站或 404）。
         default_backend="127.0.0.1:${INTERNAL_HTTPS_PORT}"
-    elif feature_enabled reality; then
-        default_backend="127.0.0.1:${INTERNAL_REALITY_PORT}"
     else
-        default_backend="127.0.0.1:${INTERNAL_HTTPS_PORT}"
+        # 仅 Reality（或 Reality+SS2022）无证书功能：未知/无 SNI
+        # 探测流量进黑洞 127.0.0.1:9（discard 端口，通常无监听
+        # 立即拒绝；即使有 discard 服务也只是丢弃）。不额外起
+        # 内部 server 监听（占端口且 stream return 语法依版本），
+        # proxy_pass 到固定回环端口 nginx -t 最稳妥、不依赖外部
+        # 端口；只有 SNI 精确命中借用域名才转发 Reality 入站。
+        default_backend="127.0.0.1:9"
     fi
     if feature_enabled reality; then
         map_lines="${map_lines}
@@ -7555,7 +7606,7 @@ anytls://$(url_encode "${pw}")@${link_addr}:${CFG_ANYTLS_PORT}/?sni=${CFG_CAMO_D
     type: anytls
     server: ${yaml_addr}
     port: ${CFG_ANYTLS_PORT}
-    password: \"${pw}\"
+    password: \"$(yaml_dq_escape "${pw}")\"
     sni: ${CFG_CAMO_DOMAIN}
     client-fingerprint: chrome
     udp: true"
@@ -7575,12 +7626,12 @@ hysteria2://$(url_encode "${hpw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_CAMO_DOMA
     type: hysteria2
     server: ${yaml_addr}
     port: ${CFG_PORT}
-    password: \"${hpw}\"
+    password: \"$(yaml_dq_escape "${hpw}")\"
     sni: ${CFG_CAMO_DOMAIN}"
                         if [ "${CFG_HY2_OBFS}" = "1" ] && [ -n "${CFG_HY2_OBFS_PASSWORD}" ]; then
                             yaml="${yaml}
     obfs: salamander
-    obfs-password: \"${CFG_HY2_OBFS_PASSWORD}\""
+    obfs-password: \"$(yaml_dq_escape "${CFG_HY2_OBFS_PASSWORD}")\""
                         fi
                         ;;
                     ss2022)
@@ -7597,7 +7648,7 @@ ss://${ss_userinfo}@${link_addr}:${CFG_SS_PORT}#${nname}"
     server: ${yaml_addr}
     port: ${CFG_SS_PORT}
     cipher: 2022-blake3-aes-128-gcm
-    password: \"${CFG_SS_SERVER_PSK}:${ss_user}\"
+    password: \"$(yaml_dq_escape "${CFG_SS_SERVER_PSK}:${ss_user}")\"
     udp: true"
                         ;;
                 esac
@@ -7627,7 +7678,7 @@ vless://${cdn_uuid}@${CFG_CDN_PREFERRED_DOMAIN}:443?encryption=none&security=tls
     servername: ${CFG_CDN_DOMAIN}
     client-fingerprint: chrome
     ws-opts:
-      path: \"${CFG_CDN_PATH}\"
+      path: \"$(yaml_dq_escape "${CFG_CDN_PATH}")\"
       headers:
         Host: ${CFG_CDN_DOMAIN}"
             group_names="${group_names}

@@ -3834,9 +3834,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.5.1"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.5.1' "${SCRIPT_DIR}/README.md" \
-    && ok "P3 版本bump 2.5.1" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.5.2"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.5.2' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.5.2" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -5042,6 +5042,62 @@ rm -f "${TMP}/p3-legacy-deleted"
 printf '\n' | script -qec "bash ${TMP}/p3-legacy-inner.sh" /dev/null >/dev/null 2>&1
 [ ! -f "${TMP}/p3-legacy-deleted" ] \
     && ok "外部 旧节点域名交互默认不删" || bad "外部 旧节点域名默认误删"
+
+
+# ---- v2.5.2 四项小修回归 ----
+# 1) 已启用协议 users 为空/凭据缺失：生成前明确报错、旧配置不覆盖
+V252_CRED_SAVE="${CREDENTIALS_DIR}"; V252_FEAT_SAVE="${CFG_FEATURES}"
+mkdir -p "${TMP}/v252-creds"
+printf '{"bindings":"all"}' > "${TMP}/v252-creds/direct.json"
+CREDENTIALS_DIR="${TMP}/v252-creds"; CFG_FEATURES="reality"
+printf 'sentinel-old-config' > "${TMP}/v252-config.json"
+V252_ERR="$(write_singbox_config "${TMP}/v252-config.json" 2>&1)"; V252_RC=$?
+if [ "${V252_RC}" -ne 0 ] \
+    && printf '%s' "${V252_ERR}" | grep -q '协议 reality.*出站 direct 缺少凭据字段 uuid' \
+    && [ "$(cat "${TMP}/v252-config.json")" = "sentinel-old-config" ]; then
+    ok "v2.5.2 users凭据缺失明确报错且不覆盖旧配置"
+else bad "v2.5.2 users凭据缺失 rc=${V252_RC}: ${V252_ERR}"; fi
+V252_ERR2="$( ( bound_outbounds_for() { :; }; CFG_FEATURES="reality"; validate_inbound_users ) 2>&1 )"; V252_RC2=$?
+if [ "${V252_RC2}" -ne 0 ] \
+    && printf '%s' "${V252_ERR2}" | grep -q '协议 reality 已启用但没有任何绑定出站用户'; then
+    ok "v2.5.2 users为空明确报错定位协议"
+else bad "v2.5.2 users为空 rc=${V252_RC2}: ${V252_ERR2}"; fi
+CREDENTIALS_DIR="${V252_CRED_SAVE}"; CFG_FEATURES="${V252_FEAT_SAVE}"
+
+# 2) 仅 Reality：未知/无 SNI 进黑洞 127.0.0.1:9，不打 Reality 入站；
+#    有伪装站时 default 仍落伪装站内部 HTTPS
+CFG_FEATURES="reality"; CFG_REALITY_TARGET="www.example.com"
+CFG_PORT=443; CFG_CDN_ORIGIN_PORT=23456
+write_nginx_config "${TMP}/nginx-reality-only.conf"
+if grep -qE 'default[[:space:]]+127\.0\.0\.1:9;' "${TMP}/nginx-reality-only.conf" \
+    && grep -q 'www.example.com.*127.0.0.1:10444' "${TMP}/nginx-reality-only.conf" \
+    && ! grep -qE 'default[[:space:]]+127\.0\.0\.1:10444;' "${TMP}/nginx-reality-only.conf"; then
+    ok "v2.5.2 仅Reality未知SNI进黑洞不打入站"
+else bad "v2.5.2 仅Reality default路由"; fi
+CFG_FEATURES="reality,camo"; CFG_CAMO_DOMAIN="www.example.com"
+CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.com"; CFG_SEPARATE_CAMO_ZONE=0
+write_nginx_config "${TMP}/nginx-reality-camo.conf"
+grep -qE 'default[[:space:]]+127\.0\.0\.1:11443;' "${TMP}/nginx-reality-camo.conf" \
+    && ok "v2.5.2 有伪装站未知SNI仍落伪装站" \
+    || bad "v2.5.2 有伪装站default路由"
+
+# 3) vless flow=xtls-rprx-vision-udp443 映射接受
+U="123e4567-e89b-12d3-a456-426614174000"
+parse_outbound_link "vless://${U}@203.0.113.5:443?security=reality&sni=www.microsoft.com&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=abcd&flow=xtls-rprx-vision-udp443&type=tcp#VL443" "${TMP}/link-vless-udp443.json" \
+    && [ "$(jq -r '.flow' "${TMP}/link-vless-udp443.json")" = "xtls-rprx-vision" ] \
+    && ok "v2.5.2 vless flow udp443变体映射" || bad "v2.5.2 vless flow udp443映射"
+
+# 4) Clash YAML SS2022 password 引号/反斜杠转义
+mkdir -p "${TMP}/v252-creds2"
+printf '{"bindings":"all","ss_user_psk":"x\\"y\\\\z"}' > "${TMP}/v252-creds2/direct.json"
+CREDENTIALS_DIR="${TMP}/v252-creds2"; CFG_FEATURES="ss2022"
+CFG_SS_SERVER_PSK='a"b\c'; CFG_SS_PORT=23456
+CFG_PUBLIC_IPV4="203.0.113.10"; CFG_PUBLIC_IPV6=""; CFG_NODE_NAME_PREFIX=""
+V252_YAML="$(print_client_info yaml)"
+if printf '%s' "${V252_YAML}" | grep -qF 'password: "a\"b\\c:x\"y\\z"'; then
+    ok "v2.5.2 YAML SS2022密码转义"
+else bad "v2.5.2 YAML密码转义: ${V252_YAML}"; fi
+CREDENTIALS_DIR="${V252_CRED_SAVE}"; CFG_FEATURES="${V252_FEAT_SAVE}"
 
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"

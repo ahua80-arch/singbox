@@ -8,7 +8,7 @@ Origin Rule 与 ACME DNS-01 证书签发。一台入口机可同时跑多个协�
 
 本项目主要由 Muse AI 协助设计、编写与测试，需求与取舍由作者决定。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.5.1
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.5.2
   （RC，Release Candidate）：在 v2.4.3 双机实测基础上完成全脚本
   审查修复（P0–P3：事务回滚、输入校验、证书精确 SAN、权限探针、
   规则 ref 唯一化、unit 沙箱等）与剩余收尾（编号八进制、状态
@@ -217,7 +217,7 @@ TLS），内部后端只绑 `127.0.0.1`：
 |---|---|
 | Reality 域名 | sing-box VLESS + Reality |
 | CDN 域名 | nginx HTTPS，秘密 WS 路径反代 sing-box；其余路径在启用伪装站时是伪装站，未启用（含只装 CDN）返回普通 404，不对外服务伪装站 |
-| 伪装域名 / 未知 SNI / 无 SNI | 伪装站；未启用伪装时普通 404 |
+| 伪装域名 / 未知 SNI / 无 SNI | 有伪装站/CDN 时落伪装站（未启用伪装时普通 404）；仅 Reality 无证书功能时进黑洞 `127.0.0.1:9` 直接拒绝，不打入 Reality 入站 |
 
 AnyTLS 不经 nginx 分流：sing-box 直接在独立端口监听，SNI 与证书
 都是伪装域名——探测该端口拿到的是伪装站正规证书（官方 sing-box
@@ -266,7 +266,7 @@ Full (Strict)，脚本会自动设置并记录原值（伪装分主域名时两�
   | 链接 | 解析内容 |
   |---|---|
   | `ss://` | SIP002 base64 与明文 method:password 两种；带 plugin 参数报错 |
-  | `vless://` | uuid、type=tcp/ws/grpc/httpupgrade、security=tls/reality/none、sni、fp、pbk、sid、flow、path、host、serviceName、alpn、insecure |
+  | `vless://` | uuid、type=tcp/ws/grpc/httpupgrade、security=tls/reality/none、sni、fp、pbk、sid、flow（含 `xtls-rprx-vision-udp443` 变体自动映射）、path、host、serviceName、alpn、insecure |
   | `vmess://` | base64 JSON（ps/add/port/id/aid/net/host/path/tls/sni/fp/alpn） |
   | `trojan://` | password、sni、type=ws/grpc 等、path/host、fp、alpn、insecure |
   | `hysteria2://` / `hy2://` | password、sni、insecure、obfs/obfs-password、alpn；pinSHA256 与 sing-box 的 SPKI 指纹不是同一物，带此参数报错（改用 insecure=1 或 JSON） |
@@ -875,10 +875,13 @@ Cloudflare 补偿、CLI 严格解析、私网拦截、输入校验规范化、
 状态摘要 IP 真探测、服务状态单行、存量状态规范化、lockdir
 竞态、菜单子 shell 不删共享临时目录、只装 CDN 不服务伪装站、
 临时客户端清理超时、`--version`、DDNS SSL 警告降噪、doctor
-时钟与 CDN 回源暴露检查、旧节点域名交互可选删等），本地
-单元/mock 测试 616 项全过。
+时钟与 CDN 回源暴露检查、旧节点域名交互可选删等），v2.5.2
+四项小修（已启用协议 users 为空/凭据缺失生成配置前明确报错
+定位、仅 Reality 时未知/无 SNI 进黑洞不打入站、vless
+`flow=xtls-rprx-vision-udp443` 变体映射、Clash YAML 密码等
+双引号字段转义），本地单元/mock 测试 622 项全过。
 
-v2.4.3（RC）双机实测通过（v2.5.1 的 P0–P3 修复尚未上
+v2.4.3（RC）双机实测通过（v2.5.2 的修复尚未上
 测试机复验，部署后建议跑 doctor/test-nodes 确认）：真双机中转（AnyTLS/Hy2 经中转机出口
 IP 正确、跨机 UDP 通、两台互绑）、全出站类型流量（脚本建
 Reality/SS2022 节点 + 模拟入站 AnyTLS/Hy2/Trojan/VMess/VLESS-WS/
