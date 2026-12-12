@@ -45,6 +45,28 @@ source "${SCRIPT_DIR}/install.sh"
 trap cleanup EXIT  # install.sh 可能覆盖 trap，恢复测试清理
 set +e  # install.sh 的 set -e 不应中断测试计数
 
+# 测试 CA：证书复用/doctor 已拒绝自签，夹具证书须 CA 签发
+# （issuer != subject，模拟 Let's Encrypt 叶子证书）。
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "${TMP}/test-ca-key.pem" -out "${TMP}/test-ca.pem" -days 3650 \
+    -subj "/CN=Test CA" >/dev/null 2>&1
+make_test_cert() {
+    # $1 证书 $2 私钥 $3 天数 $4 CN $5 SAN 逗号列表（可空=CN）
+    local cert="$1" key="$2" days="$3" cn="$4" sans="${5:-$4}"
+    local csr="${TMP}/test-cert-$$.csr" ext="${TMP}/test-cert-$$.ext"
+    local san_ext="" d
+    local IFS=','
+    for d in ${sans}; do san_ext="${san_ext:+${san_ext},}DNS:${d}"; done
+    unset IFS
+    printf 'subjectAltName=%s\n' "${san_ext}" > "${ext}"
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+        -keyout "${key}" -out "${csr}" -subj "/CN=${cn}" >/dev/null 2>&1
+    openssl x509 -req -in "${csr}" -CA "${TMP}/test-ca.pem" \
+        -CAkey "${TMP}/test-ca-key.pem" -CAcreateserial \
+        -out "${cert}" -days "${days}" -extfile "${ext}" >/dev/null 2>&1
+    rm -f "${csr}" "${ext}"
+}
+
 # ---- 基础校验 ----
 check "validate_port 合法" validate_port 443
 if validate_port 0; then bad "validate_port 拒绝 0"; else ok "validate_port 拒绝 0"; fi
@@ -654,9 +676,7 @@ require_root() { :; }
 require_systemd() { :; }
 systemctl() { return 0; }
 ASSUME_YES=1
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-    -keyout "${KEY_PATH}" -out "${CERT_PATH}" -days 1 \
-    -subj "/CN=www.example.com" >/dev/null 2>&1
+make_test_cert "${CERT_PATH}" "${KEY_PATH}" 365 www.example.com www.example.com,cdn.example.com
 CFG_FEATURES="reality,anytls,hy2,cdn,camo"
 write_env_file
 cat > "${TMP}/fake-sing-box" <<'STUB'
@@ -1165,9 +1185,7 @@ grep -qx "root:root ${KEY_PATH}" "${CHOWN_LOG}" \
     && ok "无 anytls/hy2 私钥收回 root 不放宽" || bad "无 anytls/hy2 私钥收回 root"
 unset -f chown
 # 上面用 junk 内容测属主修正，恢复有效证书供后续 nginx -t 用
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-    -keyout "${KEY_PATH}" -out "${CERT_PATH}" -days 1 \
-    -subj "/CN=www.example.com" >/dev/null 2>&1
+make_test_cert "${CERT_PATH}" "${KEY_PATH}" 365 www.example.com www.example.com,cdn.example.com
 cp "${CERT_PATH}" "${CAMO_CERT_PATH}"; cp "${KEY_PATH}" "${CAMO_KEY_PATH}"
 
 
@@ -1353,10 +1371,12 @@ mkdir -p "${UN_TMP}/opt/singbox-lite/acme" "${UN_TMP}/etc/singbox-lite" \
          "${UN_TMP}/root/singbox-lite-cert-backup" "${UN_TMP}/var/www/singbox-lite" \
          "${UN_TMP}/var/log/singbox-lite" "${UN_TMP}/var/cache/singbox-lite" \
          "${UN_TMP}/usr/local/bin"
-printf 'CERT' > "${UN_TMP}/etc/singbox-lite/cert.pem"
+make_test_cert "${UN_TMP}/etc/singbox-lite/cert.pem" \
+    "${UN_TMP}/etc/singbox-lite/key.pem" 90 www.example.com
 printf '{}' > "${UN_TMP}/etc/singbox-lite/config.json"
-printf 'KEY' > "${UN_TMP}/etc/singbox-lite/key.pem"
-printf 'OLDCERT' > "${UN_TMP}/root/singbox-lite-cert-backup/cert.pem"
+make_test_cert "${UN_TMP}/root/singbox-lite-cert-backup/cert.pem" \
+    "${UN_TMP}/root/singbox-lite-cert-backup/key.pem" 40 www.example.com
+UN_CERT_SHA="$(sha256sum "${UN_TMP}/etc/singbox-lite/cert.pem" | awk '{print $1}')"
 printf 'acme-data' > "${UN_TMP}/opt/singbox-lite/acme/account.conf"
 cat > "${TMP}/uninstall-driver.sh" <<'DRIVER'
 #!/usr/bin/env bash
@@ -1373,7 +1393,7 @@ DRIVER
 # 普通卸载（默认）：证书备份保留且更新为当前证书，acme 随 OPT_DIR 删除
 bash "${TMP}/uninstall-driver.sh" "${UN_TMP}" "${SCRIPT_DIR}" 0 >/dev/null 2>&1
 if [ -f "${UN_TMP}/root/singbox-lite-cert-backup/cert.pem" ] \
-    && [ "$(cat "${UN_TMP}/root/singbox-lite-cert-backup/cert.pem")" = "CERT" ] \
+    && [ "$(sha256sum "${UN_TMP}/root/singbox-lite-cert-backup/cert.pem" | awk '{print $1}')" = "${UN_CERT_SHA}" ] \
     && [ ! -e "${UN_TMP}/opt/singbox-lite" ] \
     && [ ! -e "${UN_TMP}/etc/singbox-lite" ]; then
     ok "普通卸载保留证书备份、删安装目录（含 acme）"
@@ -1422,16 +1442,10 @@ fi
 
 
 
-# 证书备份检测复用：自签证书验 SAN/到期解析与复用分支
+# 证书备份检测复用：CA 签发证书验 SAN/到期解析与复用分支（自签不复用见 P2 回归）
 mkdir -p "${CERT_BACKUP_DIR}" "${ETC_DIR}"
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
-    -keyout "${CERT_BACKUP_DIR}/key.pem" -out "${CERT_BACKUP_DIR}/cert.pem" \
-    -days 90 -subj "/CN=www.example.com" \
-    -addext "subjectAltName=DNS:www.example.com,DNS:cdn.example.com" >/dev/null 2>&1
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
-    -keyout "${CERT_BACKUP_DIR}/camo-key.pem" -out "${CERT_BACKUP_DIR}/camo-cert.pem" \
-    -days 90 -subj "/CN=intranet.other.com" \
-    -addext "subjectAltName=DNS:intranet.other.com" >/dev/null 2>&1
+make_test_cert "${CERT_BACKUP_DIR}/cert.pem" "${CERT_BACKUP_DIR}/key.pem" 90 www.example.com www.example.com,cdn.example.com
+make_test_cert "${CERT_BACKUP_DIR}/camo-cert.pem" "${CERT_BACKUP_DIR}/camo-key.pem" 90 intranet.other.com
 [ "$(cert_sans "${CERT_BACKUP_DIR}/cert.pem" | tr '\n' ',')" = "www.example.com,cdn.example.com," ] \
     && [ -n "$(cert_enddate "${CERT_BACKUP_DIR}/cert.pem")" ] \
     && ok "备份证书 SAN/到期解析" || bad "备份证书 SAN/到期解析"
@@ -1447,15 +1461,13 @@ elif grep -q "不复用" "${TMP}/backup-miss.log"; then
     ok "备份不覆盖提示不阻断"
 else bad "备份不覆盖提示"; fi
 # 30 天内到期不复用
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
-    -keyout "${CERT_BACKUP_DIR}/short-key.pem" -out "${CERT_BACKUP_DIR}/short-cert.pem" \
-    -days 10 -subj "/CN=short.example.com" \
-    -addext "subjectAltName=DNS:short.example.com" >/dev/null 2>&1
+make_test_cert "${CERT_BACKUP_DIR}/short-cert.pem" "${CERT_BACKUP_DIR}/short-key.pem" 10 short.example.com
 if find_reusable_backup_cert "short.example.com" >/dev/null 2>&1; then
     bad "30 天内到期备份应不复用"
 else ok "30 天内到期备份不复用"; fi
 rm -f "${CERT_BACKUP_DIR}/short-cert.pem" "${CERT_BACKUP_DIR}/short-key.pem"
-# mock acme.sh：--install-cert/--cron 记录并成功，--issue 失败
+# mock acme.sh：--install-cert 记录部署目标、--renew 记录并成功
+# （存在 acme-renew-skip 标记时 --renew 返回 2=未到期），--issue 失败
 # （复用分支必须注册 acme 续期；选 n 走签发时以失败证明没复用）
 mkdir -p "${ACME_HOME}"
 cat > "${ACME_HOME}/acme.sh" <<MOCKACME
@@ -1463,6 +1475,26 @@ cat > "${ACME_HOME}/acme.sh" <<MOCKACME
 printf '%s\n' "\$*" >> "${TMP}/acme-mock.log"
 case " \$* " in
     *" --issue "*) exit 1 ;;
+    *" --renew "*)
+        [ -f "${TMP}/acme-renew-skip" ] && exit 2
+        exit 0 ;;
+    *" --install-cert "*)
+        _d=""; _fc=""; _kf=""; _home=""
+        while [ \$# -gt 0 ]; do
+            case "\$1" in
+                -d) _d="\$2"; shift 2 ;;
+                --fullchain-file) _fc="\$2"; shift 2 ;;
+                --key-file) _kf="\$2"; shift 2 ;;
+                --home) _home="\$2"; shift 2 ;;
+                *) shift ;;
+            esac
+        done
+        if [ -n "\$_d" ] && [ -n "\$_home" ]; then
+            mkdir -p "\$_home/\${_d}_ecc"
+            printf "Le_RealFullChainPath='%s'\nLe_RealKeyPath='%s'\n" \
+                "\$_fc" "\$_kf" >> "\$_home/\${_d}_ecc/\${_d}.conf"
+        fi
+        exit 0 ;;
 esac
 exit 0
 MOCKACME
@@ -1527,9 +1559,7 @@ else bad "交互选 n 不复用"; cat "${TMP}/issue-n.log"; fi
 rm -rf "${CERT_BACKUP_DIR}"
 CFG_FEATURES="reality,anytls,hy2,camo"
 # 上面 issue_certs 测试删了证书，恢复有效证书供后续变更命令 nginx -t
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-    -keyout "${KEY_PATH}" -out "${CERT_PATH}" -days 365 \
-    -subj "/CN=www.example.com" >/dev/null 2>&1
+make_test_cert "${CERT_PATH}" "${KEY_PATH}" 365 www.example.com www.example.com,cdn.example.com
 cp "${CERT_PATH}" "${CAMO_CERT_PATH}"; cp "${KEY_PATH}" "${CAMO_KEY_PATH}"
 
 
@@ -2319,9 +2349,7 @@ CFG_TOKEN="test-token-dummy"
 gen_credentials direct all
 gen_credentials relay-hk "anytls,hy2"
 write_env_file
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-    -keyout "${KEY_PATH}" -out "${CERT_PATH}" -days 365 \
-    -subj "/CN=www.example.com" >/dev/null 2>&1
+make_test_cert "${CERT_PATH}" "${KEY_PATH}" 365 www.example.com www.example.com,cdn.example.com
 printf '%s 正常 IPv4=203.0.113.10\n' "$(date '+%Y-%m-%d %H:%M:%S')" > "${DDNS_STATUS_PATH}"
 printf '%s 正常（已检查）\n' "$(date '+%Y-%m-%d %H:%M:%S')" > "${RENEW_STATUS_PATH}"
 # 假 sing-box 客户端：check 通过；run 时监听配置里的 socks 端口
@@ -2397,15 +2425,13 @@ udp_port_in_use() {
     return 1
 }
 # 证书临期警告
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-    -keyout "${TMP}/short-key.pem" -out "${TMP}/short-cert.pem" -days 1 \
-    -subj "/CN=www.example.com" >/dev/null 2>&1
+make_test_cert "${TMP}/short-cert.pem" "${TMP}/short-key.pem" 1 www.example.com
 DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
-DOCTOR_CERT_OUT="$(doctor_cert "${TMP}/short-cert.pem" 测试证书)"
+DOCTOR_CERT_OUT="$(doctor_cert "${TMP}/short-cert.pem" 测试证书 www.example.com)"
 printf '%s' "${DOCTOR_CERT_OUT}" | grep -q '⚠ 测试证书：剩余' \
     && ok "doctor 证书临期警告" || bad "doctor 证书临期: ${DOCTOR_CERT_OUT}"
 # WARP 启用时经出口查 IP
-CFG_WARP_ENABLED=1; CFG_WARP_READY=1; CFG_WARP_MODE="manual"
+CFG_WARP_ENABLED=1; CFG_WARP_READY=1; CFG_WARP_MODE="$(jq -r .mode "${WARP_CRED_PATH}")"; CFG_WARP_ORG="$(jq -r .org "${WARP_CRED_PATH}")"
 CFG_WARP_DOMAINS="example.org"
 DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
 DOCTOR_WARP_OUT="$(doctor_warp)"
@@ -2494,13 +2520,13 @@ ASSUME_YES=0
 
 # ---- P0 审查修复回归 ----
 # 1) README 参数核对：README 里的 --xxx 必须都在解析器允许列表里
-#    （--only-upgrade 是 apt 的参数、--help 是通用参数，白名单放行）
+#    （--only-upgrade 是 apt 的参数、--help/--version 是通用命令，白名单放行）
 README_OPTS="$(grep -oE -- '--[a-z][a-z0-9-]*' "${SCRIPT_DIR}/README.md" | sort -u)"
 PARSER_OPTS="$(sed -n '/^cli_validate_opts()/,/^}/p' "${SCRIPT_DIR}/install.sh" \
     | grep -oE -- '--[a-z][a-z0-9-]*' | sort -u)"
 README_BAD_OPTS=""
 for opt in ${README_OPTS}; do
-    case "${opt}" in --only-upgrade|--help) continue ;; esac
+    case "${opt}" in --only-upgrade|--help|--version) continue ;; esac
     printf '%s\n' "${PARSER_OPTS}" | grep -qx -- "${opt}" \
         || README_BAD_OPTS="${README_BAD_OPTS} ${opt}"
 done
@@ -2548,11 +2574,7 @@ else ok "同主域名不分开伪装证书"; fi
 CFG_FEATURES="anytls,camo,cdn"
 CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.com"; CFG_SEPARATE_CAMO_ZONE=0
 CFG_CAMO_DOMAIN="www.example.com"; CFG_CDN_DOMAIN="cdn.example.com"
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-    -keyout "${KEY_PATH}" -out "${CERT_PATH}" -days 365 \
-    -subj "/CN=www.example.com" \
-    -addext "subjectAltName=DNS:www.example.com,DNS:cdn.example.com" \
-    >/dev/null 2>&1
+make_test_cert "${CERT_PATH}" "${KEY_PATH}" 365 www.example.com www.example.com,cdn.example.com
 rm -rf "${ACME_HOME}/www.example.com_ecc"
 : > "${TMP}/acme-mock.log"
 ASSUME_YES=1
@@ -2568,30 +2590,28 @@ if [ -f "${ACME_CONF}" ] \
     && grep -q "chown ${SERVICE_USER}:${SERVICE_USER} ${KEY_PATH}" "${TMP}/acme-mock.log"; then
     ok "复用现有证书注册 acme 且 reloadcmd 含私钥 chown"
 else bad "复用证书注册 acme"; cat "${TMP}/issue-reuse-existing.log"; cat "${TMP}/acme-mock.log"; fi
-# 续期：已注册时 cron + 逐组核对通过
+# 续期：已注册时逐组显式 --renew（不用 --cron）+ 核对通过
 CFG_TOKEN="test-token"; write_env_file
 : > "${TMP}/acme-mock.log"
 if (cmd_renew_cert) >"${TMP}/renew-ok.log" 2>&1 \
-    && grep -q -- '--cron' "${TMP}/acme-mock.log" \
+    && grep -q -- '--renew -d www.example.com --ecc' "${TMP}/acme-mock.log" \
+    && ! grep -q -- '--cron' "${TMP}/acme-mock.log" \
     && grep -q '正常' "${RENEW_STATUS_PATH}" \
     && grep -q '剩余' "${TMP}/renew-ok.log"; then
-    ok "renew-cert 已注册逐组核对通过"
+    ok "renew-cert 已注册逐组显式续期核对通过"
 else bad "renew-cert 已注册"; cat "${TMP}/renew-ok.log"; fi
-# 续期：未注册记失败（不跑 cron、不报正常）
+# 续期：未注册记失败（不跑 --renew、不报正常）
 rm -rf "${ACME_HOME}/www.example.com_ecc"
 : > "${TMP}/acme-mock.log"
 if (cmd_renew_cert) >"${TMP}/renew-unreg.log" 2>&1; then
     bad "renew-cert 未注册应失败"
 elif grep -q '未注册' "${RENEW_STATUS_PATH}" \
-    && ! grep -q -- '--cron' "${TMP}/acme-mock.log"; then
+    && ! grep -q -- '--renew' "${TMP}/acme-mock.log"; then
     ok "renew-cert 未注册记失败"
 else bad "renew-cert 未注册记录"; cat "${TMP}/renew-unreg.log"; cat "${RENEW_STATUS_PATH}"; fi
 # 续期：SAN 不覆盖记失败
 ASSUME_YES=1; issue_certs >/dev/null 2>&1; ASSUME_YES=0
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-    -keyout "${KEY_PATH}" -out "${CERT_PATH}" -days 365 \
-    -subj "/CN=other.example.com" \
-    -addext "subjectAltName=DNS:other.example.com" >/dev/null 2>&1
+make_test_cert "${CERT_PATH}" "${KEY_PATH}" 365 other.example.com
 if (cmd_renew_cert) >"${TMP}/renew-san.log" 2>&1; then
     bad "renew-cert SAN 不覆盖应失败"
 elif grep -q '失败' "${RENEW_STATUS_PATH}"; then
@@ -2852,7 +2872,8 @@ EOF
     && ok "占用端口当场重输" || bad "占用端口重输: ${PROMPT_PORT_VALUE}"
 eval "${P1_SAVED_PORT_IN_USE}"
 
-# 13) DDNS：手动 IP 不覆盖、地址族消失删记录、橙云确保 Strict、失败记状态
+# 13) DDNS：手动 IP 不覆盖、单族探测失败保留旧值连续3次才删、
+# 橙云确保 Strict、失败记状态
 CFG_FEATURES="camo"; CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.com"
 CFG_CAMO_DOMAIN="ddns-p1.example.com"; CFG_PORT=443
 CFG_TOKEN="test-token-dummy"; CFG_ZONE_ID="zone123"
@@ -2864,6 +2885,7 @@ P1_SAVED_DETECT4="$(declare -f detect_public_ipv4)"
 P1_SAVED_DETECT6="$(declare -f detect_public_ipv6)"
 detect_public_ipv4() { printf '198.51.100.1'; }
 detect_public_ipv6() { return 1; }
+# 第 1 次 IPv6 探测失败：保留旧 IPv6 与 AAAA，不删
 cmd_ddns >"${TMP}/ddns.log" 2>&1
 DDNS_RC=$?
 read_env_file
@@ -2871,12 +2893,60 @@ DDNS_A="$(cf_find_records zone123 A ddns-p1.example.com | jq -r '.[0].content //
 DDNS_AAAA_COUNT="$(cf_find_records zone123 AAAA ddns-p1.example.com | jq 'length')"
 DDNS_SSL="$(cf_get_ssl_mode zone123)"
 if [ "${DDNS_RC}" -eq 0 ] && [ "${CFG_PUBLIC_IPV4}" = "203.0.113.99" ] \
-    && [ "${DDNS_A}" = "203.0.113.99" ] && [ "${DDNS_AAAA_COUNT}" = "0" ] \
-    && [ "${DDNS_SSL}" = "strict" ]; then
-    ok "DDNS手动IP不覆盖+消失删AAAA+橙云Strict"
+    && [ "${CFG_PUBLIC_IPV6}" = "2001:db8::99" ] \
+    && [ "${CFG_DDNS_MISS_IPV6}" = "1" ] \
+    && [ "${DDNS_A}" = "203.0.113.99" ] && [ "${DDNS_AAAA_COUNT}" = "1" ] \
+    && [ "${DDNS_SSL}" = "strict" ] \
+    && grep -q '保留旧值' "${DDNS_STATUS_PATH}"; then
+    ok "DDNS手动IP不覆盖+单次探测失败保留AAAA+橙云Strict"
 else
-    bad "DDNS: rc=${DDNS_RC} v4=${CFG_PUBLIC_IPV4} A=${DDNS_A} AAAA=${DDNS_AAAA_COUNT} ssl=${DDNS_SSL} token=${CFG_TOKEN} zone=${CFG_ZONE} camo=${CFG_CAMO_DOMAIN} log=$(cat "${TMP}/ddns.log")"
+    bad "DDNS保留: rc=${DDNS_RC} v4=${CFG_PUBLIC_IPV4} v6=${CFG_PUBLIC_IPV6} miss=${CFG_DDNS_MISS_IPV6} A=${DDNS_A} AAAA=${DDNS_AAAA_COUNT} ssl=${DDNS_SSL} log=$(cat "${TMP}/ddns.log")"
 fi
+# 第 2 次仍保留；第 3 次确认消失删 AAAA
+cmd_ddns >>"${TMP}/ddns.log" 2>&1
+read_env_file
+DDNS_AAAA_COUNT="$(cf_find_records zone123 AAAA ddns-p1.example.com | jq 'length')"
+[ "${CFG_DDNS_MISS_IPV6}" = "2" ] && [ "${DDNS_AAAA_COUNT}" = "1" ] \
+    && ok "DDNS第2次探测失败仍保留AAAA" \
+    || bad "DDNS第2次保留: miss=${CFG_DDNS_MISS_IPV6} AAAA=${DDNS_AAAA_COUNT}"
+cmd_ddns >>"${TMP}/ddns.log" 2>&1
+read_env_file
+DDNS_AAAA_COUNT="$(cf_find_records zone123 AAAA ddns-p1.example.com | jq 'length')"
+if [ "${CFG_DDNS_MISS_IPV6}" = "3" ] && [ -z "${CFG_PUBLIC_IPV6}" ] \
+    && [ "${DDNS_AAAA_COUNT}" = "0" ]; then
+    ok "DDNS连续3次探测失败确认消失删AAAA"
+else
+    bad "DDNS第3次删除: miss=${CFG_DDNS_MISS_IPV6} v6=${CFG_PUBLIC_IPV6} AAAA=${DDNS_AAAA_COUNT}"
+fi
+# 探测恢复：计数清零、AAAA 重建
+detect_public_ipv6() { printf '2001:db8::100'; }
+cmd_ddns >>"${TMP}/ddns.log" 2>&1
+read_env_file
+DDNS_AAAA="$(cf_find_records zone123 AAAA ddns-p1.example.com | jq -r '.[0].content // ""')"
+if [ "${CFG_DDNS_MISS_IPV6}" = "0" ] && [ "${CFG_PUBLIC_IPV6}" = "2001:db8::100" ] \
+    && [ "${DDNS_AAAA}" = "2001:db8::100" ]; then
+    ok "DDNS探测恢复计数清零重建AAAA"
+else
+    bad "DDNS恢复: miss=${CFG_DDNS_MISS_IPV6} v6=${CFG_PUBLIC_IPV6} AAAA=${DDNS_AAAA}"
+fi
+# 两族都探测不到（无手动）：跳过不删、计数不累加
+CFG_PUBLIC_IPV4_SOURCE="auto"; write_env_file
+detect_public_ipv4() { return 1; }
+detect_public_ipv6() { return 1; }
+if cmd_ddns >>"${TMP}/ddns.log" 2>&1; then
+    bad "DDNS两族探测失败应跳过返回非零"
+else
+    read_env_file
+    DDNS_AAAA_COUNT="$(cf_find_records zone123 AAAA ddns-p1.example.com | jq 'length')"
+    if [ "${CFG_DDNS_MISS_IPV4}" = "0" ] && [ "${CFG_DDNS_MISS_IPV6}" = "0" ] \
+        && [ "${CFG_PUBLIC_IPV6}" = "2001:db8::100" ] \
+        && [ "${DDNS_AAAA_COUNT}" = "1" ]; then
+        ok "DDNS两族探测失败跳过不删计数不累加"
+    else
+        bad "DDNS两族失败: miss4=${CFG_DDNS_MISS_IPV4} miss6=${CFG_DDNS_MISS_IPV6} v6=${CFG_PUBLIC_IPV6} AAAA=${DDNS_AAAA_COUNT}"
+    fi
+fi
+CFG_PUBLIC_IPV4="203.0.113.99"; CFG_PUBLIC_IPV4_SOURCE="manual"; write_env_file
 eval "${P1_SAVED_DETECT4}"; eval "${P1_SAVED_DETECT6}"
 CFG_TOKEN="bad-token"; write_env_file
 if cmd_ddns >"${TMP}/ddns-fail.log" 2>&1; then
@@ -3393,14 +3463,8 @@ CFG_FEATURES="reality,anytls,hy2,cdn,camo"; write_env_file; read_env_file
 # 22) repair 逐证书组校验：缺失/私钥不匹配/acme未注册
 mkdir -p "${ACME_HOME}"
 printf '#!/bin/sh\nexit 0\n' > "${ACME_HOME}/acme.sh"; chmod +x "${ACME_HOME}/acme.sh"
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-    -keyout "${TMP}/p2-camo-key.pem" -out "${TMP}/p2-camo-cert.pem" -days 90 \
-    -subj "/CN=www.example.com" \
-    -addext "subjectAltName=DNS:www.example.com" >/dev/null 2>&1
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-    -keyout "${TMP}/p2-other-key.pem" -out "${TMP}/p2-other-cert.pem" -days 90 \
-    -subj "/CN=other.example.com" \
-    -addext "subjectAltName=DNS:other.example.com" >/dev/null 2>&1
+make_test_cert "${TMP}/p2-camo-cert.pem" "${TMP}/p2-camo-key.pem" 90 www.example.com
+make_test_cert "${TMP}/p2-other-cert.pem" "${TMP}/p2-other-key.pem" 90 other.example.com
 if cert_key_matches "${TMP}/p2-camo-cert.pem" "${TMP}/p2-camo-key.pem" \
     && ! cert_key_matches "${TMP}/p2-camo-cert.pem" "${TMP}/p2-other-key.pem"; then
     ok "cert_key_matches配对校验"
@@ -3460,7 +3524,7 @@ else
     bad "菜单锁: state=$(cat "${TMP}/p2-lock-state" 2>/dev/null) held=${LOCK_HELD}"
 fi
 mkdir -p "${TMP}/p2-nolock-bin"
-for c in mkdir rm cat dirname rmdir; do
+for c in mkdir rm cat dirname rmdir mv sleep; do
     ln -sf "$(command -v "${c}")" "${TMP}/p2-nolock-bin/${c}"
 done
 rm -rf "${LOCK_PATH}.d"
@@ -3605,10 +3669,7 @@ for good6 in "::" "::1" "2001:db8::1" "1:2:3:4:5:6:7:8" "::ffff:192.0.2.1"; do
     check "P3 IPv6合法 ${good6}" validate_ipv6 "${good6}"
 done
 # 证书 SAN 精确 + 生效期
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
-    -keyout "${TMP}/p3-cert-key.pem" -out "${TMP}/p3-cert.pem" -days 90 \
-    -subj "/CN=www.example.com" \
-    -addext "subjectAltName=DNS:www.example.com,DNS:cdn.example.com" >/dev/null 2>&1
+make_test_cert "${TMP}/p3-cert.pem" "${TMP}/p3-cert-key.pem" 90 www.example.com www.example.com,cdn.example.com
 check "P3 证书SAN精确相等可复用" cert_reusable "${TMP}/p3-cert.pem" "${TMP}/p3-cert-key.pem" "cdn.example.com,www.example.com"
 if cert_reusable "${TMP}/p3-cert.pem" "${TMP}/p3-cert-key.pem" "www.example.com"; then
     bad "P3 证书SAN超集应不复用"
@@ -3759,7 +3820,7 @@ jq -cn --arg priv "${WG_PRIV}" --arg peer "${WG_PEER}" \
     '{mode:"zero-trust",org:"team-a",private_key:$priv,peer_public_key:$peer,
       endpoint_address:"engage.cloudflareclient.com",endpoint_port:2408,
       addresses:["172.16.0.2/32"],reserved:[1,2,3],mtu:1280}' > "${WARP_CRED_PATH}"
-reset_cfg; CFG_WARP_ENABLED=1; CFG_WARP_READY=1; CFG_WARP_DOMAINS=""
+reset_cfg; CFG_WARP_ENABLED=1; CFG_WARP_READY=1; CFG_WARP_MODE="zero-trust"; CFG_WARP_ORG="team-a"; CFG_WARP_DOMAINS=""
 if warp_active; then bad "P3 WARP域名为空不应active"; else ok "P3 WARP域名为空不全量走WARP"; fi
 CFG_WARP_DOMAINS="*.example.com"
 check "P3 WARP有域名active" warp_active
@@ -3773,9 +3834,1214 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.5.0"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.5.0' "${SCRIPT_DIR}/README.md" \
-    && ok "P3 版本bump 2.5.0" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.5.1"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.5.1' "${SCRIPT_DIR}/README.md" \
+    && ok "P3 版本bump 2.5.1" || bad "P3 版本bump"
+
+
+# ---- P1 第二轮回归 ----
+# 1) 普通卸载清全部受管子目录（含 outbounds/credentials）
+UN2_TMP="${TMP}/uninstall2-prefix"
+mkdir -p "${UN2_TMP}/opt/singbox-lite/bin" "${UN2_TMP}/opt/singbox-lite/acme" \
+         "${UN2_TMP}/etc/singbox-lite/outbounds" \
+         "${UN2_TMP}/etc/singbox-lite/credentials" \
+         "${UN2_TMP}/etc/systemd/system" "${UN2_TMP}/etc/logrotate.d" \
+         "${UN2_TMP}/run" "${UN2_TMP}/var/www/singbox-lite" \
+         "${UN2_TMP}/var/log/singbox-lite" "${UN2_TMP}/var/cache/singbox-lite" \
+         "${UN2_TMP}/usr/local/bin"
+make_test_cert "${UN2_TMP}/etc/singbox-lite/cert.pem" \
+    "${UN2_TMP}/etc/singbox-lite/key.pem" 90 www.example.com
+printf '{}' > "${UN2_TMP}/etc/singbox-lite/config.json"
+printf '{"type":"socks"}' > "${UN2_TMP}/etc/singbox-lite/outbounds/relay.json"
+printf '{"uuid":"x"}' > "${UN2_TMP}/etc/singbox-lite/credentials/direct.json"
+printf 'bin' > "${UN2_TMP}/opt/singbox-lite/bin/sing-box"
+printf 'acme' > "${UN2_TMP}/opt/singbox-lite/acme/account.conf"
+printf 'unit' > "${UN2_TMP}/etc/systemd/system/singbox-lite.service"
+printf 'lr' > "${UN2_TMP}/etc/logrotate.d/singbox-lite"
+printf 'sc' > "${UN2_TMP}/usr/local/bin/singbox"
+printf 'web' > "${UN2_TMP}/var/www/singbox-lite/notice.html"
+printf 'log' > "${UN2_TMP}/var/log/singbox-lite/nginx-access.log"
+bash "${TMP}/uninstall-driver.sh" "${UN2_TMP}" "${SCRIPT_DIR}" 0 \
+    >"${TMP}/uninstall2.log" 2>&1
+UN2_RC=$?
+if [ "${UN2_RC}" -eq 0 ] \
+    && [ ! -e "${UN2_TMP}/etc/singbox-lite" ] \
+    && [ ! -e "${UN2_TMP}/opt/singbox-lite" ] \
+    && [ ! -e "${UN2_TMP}/var/www/singbox-lite" ] \
+    && [ ! -e "${UN2_TMP}/var/log/singbox-lite" ] \
+    && [ ! -e "${UN2_TMP}/etc/systemd/system/singbox-lite.service" ] \
+    && [ ! -e "${UN2_TMP}/usr/local/bin/singbox" ] \
+    && [ -f "${UN2_TMP}/root/singbox-lite-cert-backup/cert.pem" ]; then
+    ok "P1普通卸载清outbounds/credentials等全部受管目录"
+else
+    bad "P1普通卸载: rc=${UN2_RC} log=$(cat "${TMP}/uninstall2.log")"
+fi
+# 白名单外路径仍拒绝
+mkdir -p "${TMP}/p1-evil"
+printf 'x' > "${TMP}/p1-evil/keep.txt"
+if remove_managed_dir "${TMP}/p1-evil" keep.txt >/dev/null 2>&1; then
+    bad "P1白名单外目录应拒绝删除"
+elif [ -f "${TMP}/p1-evil/keep.txt" ]; then
+    ok "P1白名单外目录拒绝删除"
+else bad "P1白名单外目录文件被删"; fi
+
+# 2) acme 旧注册清理 + 逐组显式续期 + 未到期跳过
+CFG_FEATURES="anytls,camo,cdn"
+CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.com"; CFG_SEPARATE_CAMO_ZONE=0
+CFG_CAMO_DOMAIN="www.example.com"; CFG_CDN_DOMAIN="cdn.example.com"
+CFG_TOKEN="test-token"
+mkdir -p "${ETC_DIR}" "${ACME_HOME}"
+make_test_cert "${CERT_PATH}" "${KEY_PATH}" 365 www.example.com www.example.com,cdn.example.com
+# 重装记录型 mock acme（前文 repair 测试已覆盖为 exit 0 版）
+cat > "${ACME_HOME}/acme.sh" <<MOCKACME2
+#!/bin/sh
+printf '%s\n' "\$*" >> "${TMP}/acme-mock.log"
+case " \$* " in
+    *" --issue "*) exit 1 ;;
+    *" --renew "*)
+        [ -f "${TMP}/acme-renew-skip" ] && exit 2
+        exit 0 ;;
+    *" --install-cert "*)
+        _d=""; _fc=""; _kf=""; _home=""
+        while [ \$# -gt 0 ]; do
+            case "\$1" in
+                -d) _d="\$2"; shift 2 ;;
+                --fullchain-file) _fc="\$2"; shift 2 ;;
+                --key-file) _kf="\$2"; shift 2 ;;
+                --home) _home="\$2"; shift 2 ;;
+                *) shift ;;
+            esac
+        done
+        if [ -n "\$_d" ] && [ -n "\$_home" ]; then
+            mkdir -p "\$_home/\${_d}_ecc"
+            printf "Le_RealFullChainPath='%s'\nLe_RealKeyPath='%s'\n" \
+                "\$_fc" "\$_kf" >> "\$_home/\${_d}_ecc/\${_d}.conf"
+        fi
+        exit 0 ;;
+esac
+exit 0
+MOCKACME2
+chmod +x "${ACME_HOME}/acme.sh"
+rm -rf "${ACME_HOME}/www.example.com_ecc" "${ACME_HOME}/old.example.com_ecc" \
+       "${ACME_HOME}/other.example.com_ecc"
+ASSUME_YES=1; issue_certs >/dev/null 2>&1; ASSUME_YES=0
+mkdir -p "${ACME_HOME}/old.example.com_ecc" "${ACME_HOME}/other.example.com_ecc"
+printf "Le_Domain='old.example.com'\nLe_Alt=''\nLe_RealFullChainPath='%s'\nLe_RealKeyPath='%s'\n" \
+    "${CERT_PATH}" "${KEY_PATH}" > "${ACME_HOME}/old.example.com_ecc/old.example.com.conf"
+printf "Le_Domain='other.example.com'\nLe_Alt=''\nLe_RealFullChainPath='%s'\n" \
+    "${TMP}/other-cert.pem" > "${ACME_HOME}/other.example.com_ecc/other.example.com.conf"
+write_env_file
+: > "${TMP}/acme-mock.log"
+if (cmd_renew_cert) >"${TMP}/renew-stale.log" 2>&1 \
+    && [ ! -d "${ACME_HOME}/old.example.com_ecc" ] \
+    && [ -d "${ACME_HOME}/other.example.com_ecc" ] \
+    && [ -d "${ACME_HOME}/www.example.com_ecc" ] \
+    && grep -q -- '--renew -d www.example.com --ecc' "${TMP}/acme-mock.log" \
+    && ! grep -q -- '--cron' "${TMP}/acme-mock.log" \
+    && ! grep -q 'old.example.com' "${TMP}/acme-mock.log"; then
+    ok "P1续期清旧acme注册保留外来注册且逐组显式续期"
+else
+    bad "P1续期清旧注册: log=$(cat "${TMP}/renew-stale.log") mock=$(cat "${TMP}/acme-mock.log")"
+fi
+# 未到期（acme 返回 2）不算失败
+: > "${TMP}/acme-renew-skip"
+if (cmd_renew_cert) >"${TMP}/renew-skip.log" 2>&1 \
+    && grep -q '未到期' "${TMP}/renew-skip.log" \
+    && grep -q '正常' "${RENEW_STATUS_PATH}"; then
+    ok "P1续期未到期跳过不算失败"
+else bad "P1续期未到期: $(cat "${TMP}/renew-skip.log")"; fi
+rm -f "${TMP}/acme-renew-skip"
+# 同首域名 alt 残留旧域名：注册判不一致、清理后记失败不覆盖
+printf "Le_Alt='stale.example.com'\n" >> "${ACME_HOME}/www.example.com_ecc/www.example.com.conf"
+# acme_conf_value 取首个 Le_Alt，须改原行模拟残留
+sed -i "s/^Le_Alt=.*/Le_Alt='stale.example.com'/" \
+    "${ACME_HOME}/www.example.com_ecc/www.example.com.conf"
+if (cmd_renew_cert) >"${TMP}/renew-alt.log" 2>&1; then
+    bad "P1 alt残留注册续期应失败"
+elif [ ! -d "${ACME_HOME}/www.example.com_ecc" ] \
+    && grep -q '失败' "${RENEW_STATUS_PATH}"; then
+    ok "P1 alt残留旧注册被清理且续期记失败不覆盖现证书"
+else bad "P1 alt残留: $(cat "${TMP}/renew-alt.log")"; fi
+ASSUME_YES=1; issue_certs >/dev/null 2>&1; ASSUME_YES=0
+
+# 4) 交互加出站：危险清单与 y/n 确认直达终端可见
+printf '{"type":"socks","server":"192.168.1.1","server_port":1080,"detour":"direct","tls":{"insecure":true}}' \
+    > "${TMP}/p1-danger.json"
+cat > "${TMP}/prompt-ob-driver.sh" <<'DRIVER'
+#!/usr/bin/env bash
+export SINGBOX_LITE_PREFIX="$1"
+source "$2/install.sh"
+set +e
+ASSUME_YES=0
+if prompt_one_outbound; then
+    printf 'PROMPT_OK name=%s type=%s\n' "${PROMPT_OB_NAME}" "${PROMPT_OB_TYPE}"
+else
+    printf 'PROMPT_SKIP\n'
+fi
+DRIVER
+P1_OB_OUT="$(python3 - "${SINGBOX_LITE_PREFIX}" "${SCRIPT_DIR}" \
+    "${TMP}/prompt-ob-driver.sh" "${TMP}/p1-danger.json" <<'PYEOF' 2>&1
+import os, pty, sys, time, select
+prefix, script_dir, driver, danger = sys.argv[1:5]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv("/bin/bash", ["bash", driver, prefix, script_dir])
+out = b""
+def drain(secs):
+    global out
+    end = time.time() + secs
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.1)
+        if r:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            out += chunk
+drain(1.0)
+os.write(fd, (danger + "\n").encode())
+drain(1.0)
+os.write(fd, b"y\n")
+drain(1.0)
+os.write(fd, b"relay-danger\n")
+drain(1.0)
+try:
+    os.waitpid(pid, 0)
+except ChildProcessError:
+    pass
+sys.stdout.write(out.decode(errors="replace"))
+PYEOF
+)"
+if printf '%s' "${P1_OB_OUT}" | grep -q 'detour' \
+    && printf '%s' "${P1_OB_OUT}" | grep -q 'tls.insecure' \
+    && printf '%s' "${P1_OB_OUT}" | grep -q '私网' \
+    && printf '%s' "${P1_OB_OUT}" | grep -q '确认仍要使用这条出站' \
+    && printf '%s' "${P1_OB_OUT}" | grep -q 'PROMPT_OK name=relay-danger type=socks'; then
+    ok "P1交互出站危险清单与确认提示终端可见"
+else
+    bad "P1交互出站危险确认可见: ${P1_OB_OUT}"
+fi
+# 危险确认选 n：回到重输/跳过，不退出整个流程
+P1_OB_OUT2="$(printf '%s\nn\n\n' "${TMP}/p1-danger.json" \
+    | python3 - "${SINGBOX_LITE_PREFIX}" "${SCRIPT_DIR}" \
+    "${TMP}/prompt-ob-driver.sh" "${TMP}/p1-danger.json" <<'PYEOF' 2>&1
+import os, pty, sys, time, select
+prefix, script_dir, driver, danger = sys.argv[1:5]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv("/bin/bash", ["bash", driver, prefix, script_dir])
+out = b""
+def drain(secs):
+    global out
+    end = time.time() + secs
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.1)
+        if r:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            out += chunk
+drain(1.0)
+os.write(fd, (danger + "\n").encode())
+drain(1.0)
+os.write(fd, b"n\n")
+drain(1.0)
+os.write(fd, b"\n")
+drain(1.0)
+try:
+    os.waitpid(pid, 0)
+except ChildProcessError:
+    pass
+sys.stdout.write(out.decode(errors="replace"))
+PYEOF
+)"
+if printf '%s' "${P1_OB_OUT2}" | grep -q '危险字段未确认' \
+    && printf '%s' "${P1_OB_OUT2}" | grep -q 'PROMPT_SKIP'; then
+    ok "P1危险确认选n回重输可跳过不退出"
+else
+    bad "P1危险确认选n: ${P1_OB_OUT2}"
+fi
+
+# 5) glob 不改写输入（敌对当前目录）+ 意向 glob 仍可用
+mkdir -p "${TMP}/glob-cwd"
+touch "${TMP}/glob-cwd/a.example.com" "${TMP}/glob-cwd/b.example.com" \
+      "${TMP}/glob-cwd/reality" "${TMP}/glob-cwd/x.json"
+mkdir -p "${OUTBOUNDS_DIR}"
+printf '{}' > "${OUTBOUNDS_DIR}/globtest.json"
+mkdir -p "${CERT_BACKUP_DIR}"
+printf 'cert' > "${CERT_BACKUP_DIR}/cert.pem"
+printf 'key' > "${CERT_BACKUP_DIR}/key.pem"
+P1_GLOB_OUT="$(
+    cd "${TMP}/glob-cwd" || exit 1
+    printf 'warp=%s\n' "$(normalize_warp_domains '*.example.com')"
+    printf 'query=%s\n' "$(query_param 'path=*.example.com&x=1' path)"
+    printf 'feat=%s\n' "$(normalize_features 'reality,ss2022')"
+    if validate_ipv4 '*.1.1.1'; then printf 'ipv4=bad\n'; else printf 'ipv4=rejected\n'; fi
+    if (normalize_features '*') >/dev/null 2>&1; then printf 'star=bad\n'; else printf 'star=rejected\n'; fi
+    printf 'obnames=%s\n' "$(outbound_names | tr '\n' ',')"
+    printf 'backup=%s\n' "$(backup_cert_pairs | head -n 1 | cut -d'|' -f1)"
+)"
+rm -f "${OUTBOUNDS_DIR}/globtest.json"
+if printf '%s' "${P1_GLOB_OUT}" | grep -qx 'warp=\*.example.com' \
+    && printf '%s' "${P1_GLOB_OUT}" | grep -qx 'query=\*.example.com' \
+    && printf '%s' "${P1_GLOB_OUT}" | grep -qx 'feat=reality,ss2022' \
+    && printf '%s' "${P1_GLOB_OUT}" | grep -qx 'ipv4=rejected' \
+    && printf '%s' "${P1_GLOB_OUT}" | grep -qx 'star=rejected' \
+    && printf '%s' "${P1_GLOB_OUT}" | grep -q 'globtest' \
+    && printf '%s' "${P1_GLOB_OUT}" | grep -q 'backup=.*cert.pem'; then
+    ok "P1 glob不改写输入且意向glob仍可用"
+else
+    bad "P1 glob: ${P1_GLOB_OUT}"
+fi
+
+# 6) 快照 absent/present 对称：变更回滚 + 安装回滚
+cat > "${TMP}/snapshot-driver.sh" <<'DRIVER'
+#!/usr/bin/env bash
+export SINGBOX_LITE_PREFIX="$1"
+source "$2/install.sh"
+set +e
+systemctl() {
+    case "$1" in
+        is-enabled) printf 'disabled' ;;
+        is-active) printf 'inactive' ;;
+        *) return 0 ;;
+    esac
+}
+firewall_backend() { printf ''; }
+CFG_FIREWALL_RULES=""
+mode="$3"
+make_tmp
+case "${mode}" in
+    change-absent)
+        begin_change
+        mkdir -p "${ETC_DIR}/credentials" "${WEB_ROOT}" "${LOG_DIR}" \
+                 "${CACHE_DIR}" "${OPT_DIR}/bin" "${ACME_HOME}" \
+                 "${UNIT_DIR}" "$(dirname "${LOGROTATE_PATH}")" \
+                 "$(dirname "${SHORTCUT_PATH}")"
+        printf 'x' > "${ETC_DIR}/credentials/direct.json"
+        printf 'x' > "${WEB_ROOT}/index.html"
+        printf 'x' > "${BIN_PATH}"
+        printf 'x' > "${OPT_DIR}/install.sh"
+        printf 'x' > "${ACME_HOME}/account.conf"
+        printf 'x' > "${UNIT_DIR}/singbox-lite.service"
+        printf 'x' > "${LOGROTATE_PATH}"
+        printf 'x' > "${SHORTCUT_PATH}"
+        ensure_managed_dirs
+        rollback_change >/dev/null 2>&1
+        for p in "${ETC_DIR}" "${WEB_ROOT}" "${LOG_DIR}" "${CACHE_DIR}" \
+                 "${OPT_DIR}" "${UNIT_DIR}/singbox-lite.service" \
+                 "${LOGROTATE_PATH}" "${SHORTCUT_PATH}"; do
+            [ -e "${p}" ] && { printf 'REMAINS %s\n' "${p}"; exit 1; }
+        done
+        printf 'CHANGE_ABSENT_OK\n' ;;
+    change-present|install-present)
+        mkdir -p "${ETC_DIR}" "${WEB_ROOT}" "${LOG_DIR}" "${CACHE_DIR}" \
+                 "${OPT_DIR}/bin" "${ACME_HOME}" "${UNIT_DIR}" \
+                 "$(dirname "${LOGROTATE_PATH}")" \
+                 "$(dirname "${SHORTCUT_PATH}")"
+        printf 'old-etc' > "${ETC_DIR}/marker"
+        printf 'old-web' > "${WEB_ROOT}/index.html"
+        printf 'old-log' > "${LOG_DIR}/keep.log"
+        printf 'old-cache' > "${CACHE_DIR}/keep"
+        printf 'old-bin' > "${BIN_PATH}"
+        printf 'old-script' > "${OPT_DIR}/install.sh"
+        printf 'old-acme' > "${ACME_HOME}/account.conf"
+        printf 'old-unit' > "${UNIT_DIR}/singbox-lite.service"
+        printf 'old-lr' > "${LOGROTATE_PATH}"
+        printf 'old-shortcut' > "${SHORTCUT_PATH}"
+        if [ "${mode}" = "change-present" ]; then
+            begin_change
+        else
+            snapshot_install_preexisting
+        fi
+        mkdir -p "${ETC_DIR}/credentials"
+        printf 'new' > "${ETC_DIR}/marker"
+        printf 'new' > "${ETC_DIR}/credentials/direct.json"
+        printf 'new' > "${WEB_ROOT}/index.html"
+        printf 'new' > "${BIN_PATH}"
+        printf 'new' > "${OPT_DIR}/install.sh"
+        printf 'new' > "${ACME_HOME}/account.conf"
+        printf 'new' > "${UNIT_DIR}/singbox-lite.service"
+        printf 'new' > "${LOGROTATE_PATH}"
+        printf 'new' > "${SHORTCUT_PATH}"
+        rm -f "${LOG_DIR}/keep.log"
+        if [ "${mode}" = "change-present" ]; then
+            rollback_change >/dev/null 2>&1
+        else
+            CREATED_USER=0
+            rollback_install >/dev/null 2>&1
+        fi
+        ok=1
+        [ "$(cat "${ETC_DIR}/marker")" = "old-etc" ] || ok=0
+        [ ! -e "${ETC_DIR}/credentials" ] || ok=0
+        [ "$(cat "${WEB_ROOT}/index.html")" = "old-web" ] || ok=0
+        [ "$(cat "${BIN_PATH}")" = "old-bin" ] || ok=0
+        [ "$(cat "${OPT_DIR}/install.sh")" = "old-script" ] || ok=0
+        [ "$(cat "${ACME_HOME}/account.conf")" = "old-acme" ] || ok=0
+        [ "$(cat "${UNIT_DIR}/singbox-lite.service")" = "old-unit" ] || ok=0
+        [ "$(cat "${LOGROTATE_PATH}")" = "old-lr" ] || ok=0
+        [ "$(cat "${SHORTCUT_PATH}")" = "old-shortcut" ] || ok=0
+        [ "${ok}" -eq 1 ] && printf 'PRESENT_OK\n' || printf 'PRESENT_BAD\n' ;;
+    install-absent)
+        snapshot_install_preexisting
+        mkdir -p "${ETC_DIR}/credentials" "${WEB_ROOT}" "${LOG_DIR}" \
+                 "${CACHE_DIR}" "${OPT_DIR}/bin" "${ACME_HOME}" \
+                 "${UNIT_DIR}" "$(dirname "${LOGROTATE_PATH}")" \
+                 "$(dirname "${SHORTCUT_PATH}")"
+        cp "${SNAP_CERT}" "${CERT_PATH}"
+        cp "${SNAP_KEY}" "${KEY_PATH}"
+        printf 'x' > "${ETC_DIR}/credentials/direct.json"
+        printf 'x' > "${WEB_ROOT}/index.html"
+        printf 'x' > "${BIN_PATH}"
+        printf 'x' > "${OPT_DIR}/install.sh"
+        printf 'x' > "${UNIT_DIR}/singbox-lite.service"
+        printf 'x' > "${LOGROTATE_PATH}"
+        ln -s "${OPT_DIR}/install.sh" "${SHORTCUT_PATH}"
+        ensure_managed_dirs
+        CREATED_USER=0
+        rollback_install >/dev/null 2>&1
+        for p in "${ETC_DIR}" "${WEB_ROOT}" "${LOG_DIR}" "${CACHE_DIR}" \
+                 "${OPT_DIR}" "${UNIT_DIR}/singbox-lite.service" \
+                 "${LOGROTATE_PATH}" "${SHORTCUT_PATH}"; do
+            [ -e "${p}" ] || [ -L "${p}" ] && { printf 'REMAINS %s\n' "${p}"; exit 1; }
+        done
+        [ -f "${CERT_BACKUP_DIR}/cert.pem" ] || { printf 'NO_CERT_BACKUP\n'; exit 1; }
+        printf 'INSTALL_ABSENT_OK\n' ;;
+esac
+DRIVER
+make_test_cert "${TMP}/snap-cert.pem" "${TMP}/snap-key.pem" 90 www.example.com
+export SNAP_CERT="${TMP}/snap-cert.pem" SNAP_KEY="${TMP}/snap-key.pem"
+for snap_mode in change-absent change-present install-present install-absent; do
+    SNAP_TMP="${TMP}/snap-${snap_mode}"
+    mkdir -p "${SNAP_TMP}"
+    SNAP_OUT="$(bash "${TMP}/snapshot-driver.sh" "${SNAP_TMP}" \
+        "${SCRIPT_DIR}" "${snap_mode}" 2>&1)"
+    case "${snap_mode}" in
+        change-absent) SNAP_WANT="CHANGE_ABSENT_OK" ;;
+        install-absent) SNAP_WANT="INSTALL_ABSENT_OK" ;;
+        *) SNAP_WANT="PRESENT_OK" ;;
+    esac
+    if printf '%s' "${SNAP_OUT}" | grep -qx "${SNAP_WANT}"; then
+        ok "P1快照对称回滚 ${snap_mode}"
+    else
+        bad "P1快照对称回滚 ${snap_mode}: ${SNAP_OUT}"
+    fi
+done
+
+# ---- 外部审查十项回归 ----
+# 1) read_env_file 未知键告警忽略、存量可读、每键只告警一次
+mkdir -p "${ETC_DIR}"
+write_env_file
+printf 'UNKNOWN_FUTURE_FIELD=xyz\nMALFORMED_LINE_NO_EQUALS\n' >> "${ENV_PATH}"
+P1_ENV_BOTH="$(READ_ENV_WARNED_KEYS=" "; read_env_file 2>&1; printf 'features=%s\n---SECOND---\n' "${CFG_FEATURES}"; read_env_file 2>&1)"
+P1_ENV_OUT="${P1_ENV_BOTH%%---SECOND---*}"
+P1_ENV_OUT2="${P1_ENV_BOTH##*---SECOND---}"
+if printf '%s' "${P1_ENV_OUT}" | grep -q '未知字段 UNKNOWN_FUTURE_FIELD' \
+    && printf '%s' "${P1_ENV_OUT}" | grep -q '无法解析的行' \
+    && printf '%s' "${P1_ENV_OUT}" | grep -q 'features=' \
+    && ! printf '%s' "${P1_ENV_OUT2}" | grep -q 'UNKNOWN_FUTURE_FIELD'; then
+    ok "审查1未知状态字段告警忽略且只告警一次"
+else
+    bad "审查1未知字段: ${P1_ENV_OUT} / ${P1_ENV_OUT2}"
+fi
+write_env_file
+# 2) acme_conf_set 单引号/&/| 转义 + 重复键去重
+printf "Le_Domain='www.example.com'\nLe_Alt='old'\nLe_Alt='dup'\n" \
+    > "${TMP}/acme-set.conf"
+acme_conf_set "${TMP}/acme-set.conf" Le_Alt "a'b&c|d.example.com"
+P1_ACME_VAL="$(bash -c 'source "$1"; printf %s "${Le_Alt}"' _ "${TMP}/acme-set.conf")"
+if [ "${P1_ACME_VAL}" = "a'b&c|d.example.com" ] \
+    && [ "$(grep -c '^Le_Alt=' "${TMP}/acme-set.conf")" = "1" ]; then
+    ok "审查2 acme_conf_set转义与去重"
+else
+    bad "审查2 acme_conf_set: val=${P1_ACME_VAL} conf=$(cat "${TMP}/acme-set.conf")"
+fi
+# 3) cf_probe 固定名 + 残留清理（只删探针标记记录）
+CFG_TOKEN="test-token-dummy"
+cf_api_raw POST "/zones/zone123/dns_records" \
+    '{"type":"TXT","name":"_singbox-lite-probe-deadbeef.example.com","content":"singbox-lite-probe","ttl":60}' >/dev/null
+cf_api_raw POST "/zones/zone123/dns_records" \
+    '{"type":"TXT","name":"_singbox-lite-probe.example.com","content":"user-owned","ttl":60}' >/dev/null
+if cf_probe_zone zone123 0 >/dev/null 2>&1; then
+    P1_PROBE_LEFT="$(cf_find_records zone123 TXT _singbox-lite-probe-deadbeef.example.com | jq 'length')"
+    P1_PROBE_USER="$(cf_find_records zone123 TXT _singbox-lite-probe.example.com | jq -r '.[0].content // ""')"
+    P1_PROBE_FIXED="$(cf_find_records zone123 TXT _singbox-lite-probe | jq 'length')"
+    if [ "${P1_PROBE_LEFT}" = "0" ] && [ "${P1_PROBE_USER}" = "user-owned" ] \
+        && [ "${P1_PROBE_FIXED}" = "0" ]; then
+        ok "审查3探针残留清理且不碰用户TXT"
+    else
+        bad "审查3探针残留: left=${P1_PROBE_LEFT} user=${P1_PROBE_USER} fixed=${P1_PROBE_FIXED}"
+    fi
+else
+    bad "审查3 cf_probe_zone 应通过: ${CF_MISSING_PERMISSIONS}"
+fi
+# 清理用户 TXT 夹具
+P1_USER_TXT_ID="$(cf_find_records zone123 TXT _singbox-lite-probe.example.com | jq -r '.[0].id // ""')"
+[ -n "${P1_USER_TXT_ID}" ] \
+    && cf_api_raw DELETE "/zones/zone123/dns_records/${P1_USER_TXT_ID}" >/dev/null 2>&1
+# 4) SCRIPT_UPDATED 不经 menu_run 子 shell：execute_update_items
+# 在调用方 shell 内置位（核实无丢失，回归锁定）
+P1_SAVED_UPDATE_SCRIPT="$(declare -f cmd_update_script)"
+cmd_update_script() { return 0; }
+SCRIPT_UPDATED=0
+execute_update_items script >/dev/null 2>&1
+P1_UPD_FLAG="${SCRIPT_UPDATED}"
+eval "${P1_SAVED_UPDATE_SCRIPT}"
+SCRIPT_UPDATED=0
+if [ "${P1_UPD_FLAG}" = "1" ] \
+    && ! grep -A3 '^menu_update()' "${SCRIPT_DIR}/install.sh" | grep -q 'menu_run'; then
+    ok "审查4 SCRIPT_UPDATED同shell传播无丢失"
+else
+    bad "审查4 SCRIPT_UPDATED: flag=${P1_UPD_FLAG}"
+fi
+# 5) WARP 注册 TLS 只设下限不锁死 1.2
+if grep -q -- '--tlsv1.2' "${SCRIPT_DIR}/install.sh" \
+    && ! grep -q -- '--tls-max' "${SCRIPT_DIR}/install.sh"; then
+    ok "审查5 WARP TLS放宽默认协商"
+else
+    bad "审查5 WARP TLS仍锁死"
+fi
+# 6) private_cidrs golden 清单锁定
+CFG_FEATURES="ss2022"; CFG_SS_PORT=23457
+CFG_SS_SERVER_PSK="dGVzdHBzay10ZXN0cHNrLXRlc3Rwc2s="
+CFG_PUBLIC_IPV4="8.8.8.8"; CFG_PUBLIC_IPV6="2001:4860:4860::8888"
+CFG_WARP_ENABLED=0
+gen_credentials direct all
+write_singbox_config "${TMP}/golden-config.json"
+P1_CIDRS="$(jq -c '[.route.rules[] | select(.ip_cidr) | .ip_cidr][0]' "${TMP}/golden-config.json")"
+P1_CIDRS_WANT='["0.0.0.0/8","10.0.0.0/8","100.64.0.0/10","127.0.0.0/8","169.254.0.0/16","172.16.0.0/12","192.0.0.0/24","192.0.2.0/24","192.168.0.0/16","198.51.100.0/24","198.18.0.0/15","203.0.113.0/24","224.0.0.0/4","240.0.0.0/4","::/128","::1/128","64:ff9b::/96","64:ff9b:1::/48","100::/64","2001:db8::/32","fc00::/7","fe80::/10","ff00::/8","::ffff:0:0/104","::ffff:a00:0/104","::ffff:6440:0/106","::ffff:7f00:0/104","::ffff:a9fe:0/112","::ffff:ac10:0/108","::ffff:c000:0/120","::ffff:c000:200/120","::ffff:c0a8:0/112","::ffff:c612:0/111","::ffff:c633:6400/120","::ffff:cb00:7100/120","::ffff:e000:0/100","::ffff:f000:0/100","8.8.8.8/32","2001:4860:4860::8888/128"]'
+[ "${P1_CIDRS}" = "${P1_CIDRS_WANT}" ] \
+    && ok "审查6 private_cidrs golden清单锁定" \
+    || bad "审查6 private_cidrs: ${P1_CIDRS}"
+# 7) .example.com 不静默改通配，明确拒绝并提示写法
+if (normalize_warp_domains '.example.com') >"${TMP}/warp-dot.log" 2>&1; then
+    bad "审查7 .example.com应拒绝"
+elif grep -q '不会自动当通配' "${TMP}/warp-dot.log" \
+    && grep -q '\*\.example\.com' "${TMP}/warp-dot.log"; then
+    ok "审查7点开头域名拒绝并明示通配写法"
+else
+    bad "审查7点开头域名: $(cat "${TMP}/warp-dot.log")"
+fi
+# 8) doctor CDN 优选域名只读探测：失败警告不报错
+CFG_FEATURES="cdn,camo"; CFG_CDN_PREFERRED_DOMAIN="preferred.invalid"
+DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
+P1_SAVED_GETENT="$(declare -f getent 2>/dev/null || true)"
+getent() { return 2; }
+P1_DOCTOR_OUT="$(doctor_cdn_preferred 2>&1)"
+if [ -n "${P1_SAVED_GETENT}" ]; then eval "${P1_SAVED_GETENT}"; else unset -f getent; fi
+if printf '%s' "${P1_DOCTOR_OUT}" | grep -q 'CDN 优选域名' \
+    && printf '%s' "${P1_DOCTOR_OUT}" | grep -q '解析失败'; then
+    ok "审查8 doctor优选域名解析失败警告"
+else
+    bad "审查8 doctor优选域名: ${P1_DOCTOR_OUT}"
+fi
+# 9) 无 ss 时不用 /dev/tcp 回退，明示无法准确查占用
+# 子进程新 source（本进程 port_in_use 已被前文 stub 覆盖）
+P1_SS_OUT="$(bash -c 'source "$1/install.sh"; set +e; hash -r; PATH=/nonexistent-none; port_in_use 443' _ "${SCRIPT_DIR}" 2>&1)"; P1_SS_RC=$?
+if [ "${P1_SS_RC}" -ne 0 ] \
+    && printf '%s' "${P1_SS_OUT}" | grep -q '缺少 ss' \
+    && ! grep -q 'exec 3<>/dev/tcp' "${SCRIPT_DIR}/install.sh"; then
+    ok "审查9无ss明示不回退/dev/tcp"
+else
+    bad "审查9无ss: rc=${P1_SS_RC} out=${P1_SS_OUT}"
+fi
+SS_MISSING_WARNED=0
+# 10) 日志脱敏：凭据样值不得出现在状态/校验日志输出
+CFG_FEATURES="reality,anytls,hy2,cdn,camo"
+CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.com"
+CFG_CAMO_DOMAIN="www.example.com"; CFG_CDN_DOMAIN="cdn.example.com"
+CFG_TOKEN="SENTINEL-TOKEN-12345"
+CFG_REALITY_PRIVATE_KEY="SENTINEL-REALITY-PRIVATE"
+CFG_HY2_OBFS_PASSWORD="SENTINEL-HY2-PASSWORD"
+CFG_SS_SERVER_PSK="SENTINEL-SS-PSK"
+printf '{"type":"socks","server":"192.168.1.1","server_port":1080,"password":"SENTINEL-OB-PASSWORD","detour":"direct"}' \
+    > "${TMP}/sentinel-ob.json"
+P1_LOG_OUT="$(
+    status_summary 2>&1
+    warp_status_text 2>&1
+    ASSUME_YES=1 validate_outbound_json "${TMP}/sentinel-ob.json" 2>&1
+    printf '\n'
+)"
+if printf '%s' "${P1_LOG_OUT}" | grep -q 'SENTINEL-'; then
+    bad "审查10日志泄漏凭据样值"
+elif grep -E '(log|warn) "[^"]*\$\{(CFG_TOKEN|CFG_REALITY_PRIVATE_KEY|CFG_HY2_OBFS_PASSWORD|CFG_SS_SERVER_PSK)' \
+        "${SCRIPT_DIR}/install.sh" >/dev/null; then
+    bad "审查10静态grep发现日志直引凭据变量"
+else
+    ok "审查10日志脱敏样值不出现"
+fi
+
+# ---- 第二轮审查 P2 回归（第二批十项） ----
+# 1) outbound 危险扫描：mapped IPv6 展开/十六进制、WG 危险字段
+P2B_PRIV_OK=1
+for ip in "::ffff:7f00:1" "::ffff:127.0.0.1" "0:0:0:0:0:ffff:7f00:0001" \
+        "::ffff:a00:1" "::7f00:1" "64:ff9b::7f00:1" "2002:7f00:1::" \
+        "fe80::1" "fd00::1"; do
+    is_private_ip "${ip}" || P2B_PRIV_OK=0
+done
+for ip in "::ffff:808:808" "2001:4860:4860::8888" "8.8.8.8"; do
+    is_private_ip "${ip}" && P2B_PRIV_OK=0
+done
+nonstandard_ipv4_private "127.1" || P2B_PRIV_OK=0
+nonstandard_ipv4_private "0x7f000001" || P2B_PRIV_OK=0
+[ "${P2B_PRIV_OK}" -eq 1 ] \
+    && ok "P2 mapped/展开IPv6与非标准IPv4私网检出" \
+    || bad "P2 mapped IPv6 私网检出"
+cat > "${TMP}/p2b-wg.json" <<'EOF'
+{"type":"wireguard","private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+ "address":["172.16.0.2/32"],"system_interface":true,"interface_name":"wg0",
+ "listen_port":51820,
+ "peers":[{"address":"::ffff:7f00:1","port":51820,
+   "public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+   "allowed_ips":["10.0.0.0/8","0.0.0.0/0"]}]}
+EOF
+P2B_DANGERS="$(outbound_json_dangers "${TMP}/p2b-wg.json")"
+if printf '%s' "${P2B_DANGERS}" | grep -q 'system_interface' \
+    && printf '%s' "${P2B_DANGERS}" | grep -q 'interface_name' \
+    && printf '%s' "${P2B_DANGERS}" | grep -q 'listen_port' \
+    && printf '%s' "${P2B_DANGERS}" | grep -q 'allowed_ips=10.0.0.0/8' \
+    && printf '%s' "${P2B_DANGERS}" | grep -q '::ffff:7f00:1'; then
+    ok "P2 WG危险字段进确认清单"
+else
+    bad "P2 WG危险字段: ${P2B_DANGERS}"
+fi
+printf '{"type":"shadowsocks","server":"127.1","server_port":8388,"method":"aes-256-gcm","password":"x","plugin":"/bin/sh"}' \
+    > "${TMP}/p2b-ss.json"
+P2B_DANGERS="$(outbound_json_dangers "${TMP}/p2b-ss.json")"
+printf '%s' "${P2B_DANGERS}" | grep -q 'plugin' \
+    && printf '%s' "${P2B_DANGERS}" | grep -q '127.1' \
+    && ok "P2 SS plugin与127.1检出" || bad "P2 SS plugin: ${P2B_DANGERS}"
+printf '{"type":"vless","server":"203.0.113.1","server_port":"443","uuid":"x"}' \
+    > "${TMP}/p2b-type.json"
+if validate_outbound_json "${TMP}/p2b-type.json" >/dev/null 2>&1; then
+    bad "P2 server_port字符串应拒绝"
+else ok "P2 outbound字段类型严格"; fi
+
+# 2) CF 补偿日志：多记录删除全部恢复
+CFG_TOKEN="test-token-dummy"
+for ip in 203.0.113.21 203.0.113.22 203.0.113.23; do
+    cf_api_raw POST "/zones/zone123/dns_records" \
+        "{\"type\":\"A\",\"name\":\"multi.example.com\",\"content\":\"${ip}\",\"ttl\":300,\"proxied\":false}" \
+        >/dev/null
+done
+CF_JOURNAL_FILE="${TMP}/p2b-journal.jsonl"; : > "${CF_JOURNAL_FILE}"
+cf_delete_record_type zone123 A multi.example.com >/dev/null 2>&1
+P2B_LEFT="$(cf_find_records zone123 A multi.example.com | jq 'length')"
+cf_journal_rollback >/dev/null 2>&1
+P2B_RESTORED="$(cf_find_records zone123 A multi.example.com \
+    | jq -r '[.[].content] | sort | join(",")')"
+if [ "${P2B_LEFT}" = "0" ] \
+    && [ "${P2B_RESTORED}" = "203.0.113.21,203.0.113.22,203.0.113.23" ]; then
+    ok "P2 CF多记录删除补偿全部恢复"
+else
+    bad "P2 CF多记录补偿: left=${P2B_LEFT} restored=${P2B_RESTORED}"
+fi
+cf_delete_record_type zone123 A multi.example.com >/dev/null 2>&1
+
+# 3) 防火墙：ufw DENY 不误判、firewalld runtime+permanent
+mkdir -p "${TMP}/p2b-fwbin"
+cat > "${TMP}/p2b-fwbin/ufw" <<EOF
+#!/bin/sh
+case "\$1" in
+  status)
+    echo "Status: active"
+    echo "443/tcp DENY Anywhere"
+    echo "8443/tcp ALLOW Anywhere"
+    echo "8443/tcp (v6) ALLOW Anywhere (v6)" ;;
+  allow) echo "allow \$2" >> "${TMP}/p2b-ufw.log" ;;
+  delete) echo "delete \$*" >> "${TMP}/p2b-ufw.log" ;;
+esac
+exit 0
+EOF
+chmod +x "${TMP}/p2b-fwbin/ufw"
+: > "${TMP}/p2b-ufw.log"
+P2B_OLD_PATH="${PATH}"; export PATH="${TMP}/p2b-fwbin:${PATH}"
+CFG_FIREWALL_RULES=""
+if firewall_rule_exists ufw 443/tcp; then
+    bad "P2 ufw DENY误判已放行"
+else ok "P2 ufw DENY不误判已放行"; fi
+check "P2 ufw ALLOW判已放行" firewall_rule_exists ufw 8443/tcp
+if firewall_add_one ufw 443/tcp >/dev/null 2>&1; then
+    bad "P2 ufw DENY时add应拒绝"
+elif [ ! -s "${TMP}/p2b-ufw.log" ] && [ -z "${CFG_FIREWALL_RULES}" ]; then
+    ok "P2 ufw DENY不追加无效ALLOW不记录"
+else bad "P2 ufw DENY add: log=$(cat "${TMP}/p2b-ufw.log") rules=${CFG_FIREWALL_RULES}"; fi
+export PATH="${P2B_OLD_PATH}"
+# firewalld stub：runtime/permanent 两套状态文件
+printf '443/tcp\n' > "${TMP}/p2b-fwd-runtime"
+printf '' > "${TMP}/p2b-fwd-permanent"
+cat > "${TMP}/p2b-fwbin/firewall-cmd" <<EOF
+#!/bin/sh
+perm=0
+for a in "\$@"; do [ "\$a" = "--permanent" ] && perm=1; done
+if [ "\$perm" -eq 1 ]; then state="${TMP}/p2b-fwd-permanent"; else state="${TMP}/p2b-fwd-runtime"; fi
+for a in "\$@"; do
+  case "\$a" in
+    --list-ports) tr '\n' ' ' < "\$state"; echo ;;
+    --add-port=*) r="\${a#--add-port=}"; grep -qx "\$r" "\$state" || echo "\$r" >> "\$state" ;;
+    --remove-port=*) r="\${a#--remove-port=}"; grep -vx "\$r" "\$state" > "\$state.tmp" || true; mv "\$state.tmp" "\$state" ;;
+    --reload) echo reload >> "${TMP}/p2b-fwd-reload.log" ;;
+  esac
+done
+exit 0
+EOF
+chmod +x "${TMP}/p2b-fwbin/firewall-cmd"
+: > "${TMP}/p2b-fwd-reload.log"
+export PATH="${TMP}/p2b-fwbin:${PATH}"
+CFG_FIREWALL_RULES=""
+if firewall_rule_exists firewalld 443/tcp; then
+    bad "P2 firewalld只runtime误判已放行"
+else ok "P2 firewalld runtime/permanent须都有"; fi
+firewall_add_one firewalld 443/tcp >/dev/null 2>&1
+if grep -qx '443/tcp' "${TMP}/p2b-fwd-permanent" \
+    && [ -z "${CFG_FIREWALL_RULES}" ]; then
+    ok "P2 firewalld半成品补齐不记录(不误删用户规则)"
+else bad "P2 firewalld补齐: rules=${CFG_FIREWALL_RULES}"; fi
+firewall_add_one firewalld 8443/tcp >/dev/null 2>&1
+P2B_FWD_OK=1
+grep -qx '8443/tcp' "${TMP}/p2b-fwd-runtime" || P2B_FWD_OK=0
+grep -qx '8443/tcp' "${TMP}/p2b-fwd-permanent" || P2B_FWD_OK=0
+case ",${CFG_FIREWALL_RULES}," in *",firewalld:8443/tcp,"*) ;; *) P2B_FWD_OK=0 ;; esac
+firewall_remove_one firewalld 8443/tcp >/dev/null 2>&1
+grep -qx '8443/tcp' "${TMP}/p2b-fwd-runtime" && P2B_FWD_OK=0
+grep -qx '8443/tcp' "${TMP}/p2b-fwd-permanent" && P2B_FWD_OK=0
+grep -qx '443/tcp' "${TMP}/p2b-fwd-runtime" || P2B_FWD_OK=0
+[ -s "${TMP}/p2b-fwd-reload.log" ] && P2B_FWD_OK=0
+[ "${P2B_FWD_OK}" -eq 1 ] \
+    && ok "P2 firewalld双写双删不用reload" \
+    || bad "P2 firewalld双写双删"
+export PATH="${P2B_OLD_PATH}"
+CFG_FIREWALL_RULES=""
+
+# 4) 证书 issuer/SAN：自签不复用、doctor 分级
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "${TMP}/p2b-self-key.pem" -out "${TMP}/p2b-self-cert.pem" \
+    -days 90 -subj "/CN=www.example.com" \
+    -addext "subjectAltName=DNS:www.example.com" >/dev/null 2>&1
+if cert_reusable "${TMP}/p2b-self-cert.pem" "${TMP}/p2b-self-key.pem" \
+        "www.example.com"; then
+    bad "P2 自签证书应不复用"
+else ok "P2 自签证书不复用"; fi
+DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
+P2B_DOC="$(doctor_cert "${TMP}/p2b-self-cert.pem" 测试证书 www.example.com)"
+printf '%s' "${P2B_DOC}" | grep -q '✗ 测试证书：自签' \
+    && ok "P2 doctor自签判失败" || bad "P2 doctor自签: ${P2B_DOC}"
+make_test_cert "${TMP}/p2b-ca-cert.pem" "${TMP}/p2b-ca-key.pem" 90 www.example.com
+DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
+P2B_DOC="$(doctor_cert "${TMP}/p2b-ca-cert.pem" 测试证书 cdn.example.com)"
+printf '%s' "${P2B_DOC}" | grep -q '✗ 测试证书：SAN 不精确覆盖' \
+    && ok "P2 doctor SAN不覆盖判失败" || bad "P2 doctor SAN: ${P2B_DOC}"
+P2B_DOC="$(doctor_cert "${TMP}/p2b-ca-cert.pem" 测试证书 www.example.com)"
+printf '%s' "${P2B_DOC}" | grep -q '✓ 测试证书：.*issuer.*Test CA' \
+    && ok "P2 doctor CA证书报issuer通过" || bad "P2 doctor issuer: ${P2B_DOC}"
+
+# 5) 修改路径：enable camo 查 80、set-port DDNS 失败非零、预校验列全
+P2B_SAVED_PORT_IN_USE="$(declare -f port_in_use)"
+port_in_use() { [ "$1" = "80" ]; }
+CFG_FEATURES="reality,camo"; CFG_PORT=443
+if (enable_new_listener_checks "reality" camo) >/dev/null 2>&1; then
+    bad "P2 enable camo 80被占应拒绝"
+else ok "P2 enable camo查80占用"; fi
+if (enable_new_listener_checks "reality,camo" reality) >/dev/null 2>&1; then
+    ok "P2 已有camo不重复查80(自家监听)"
+else bad "P2 已有camo误查80"; fi
+eval "${P2B_SAVED_PORT_IN_USE}"
+P2B_SETPORT_OUT="$(
+    require_installed() { :; }
+    confirm() { return 0; }
+    begin_change() { :; }
+    install_traps() { :; }
+    finish_change() { :; }
+    cmd_ddns() { return 7; }
+    print_client_info() { :; }
+    firewall_reminder() { :; }
+    check_port_free() { :; }
+    CFG_FEATURES="camo"; CFG_PORT=443; ASSUME_YES=1
+    cmd_set_port 8443 2>&1
+)"
+P2B_SETPORT_RC=$?
+if [ "${P2B_SETPORT_RC}" -eq 7 ] \
+    && printf '%s' "${P2B_SETPORT_OUT}" | grep -q '同步失败.*singbox ddns'; then
+    ok "P2 set-port DDNS失败报部分成功非零退出"
+else
+    bad "P2 set-port DDNS失败: rc=${P2B_SETPORT_RC} ${P2B_SETPORT_OUT}"
+fi
+cat > "${TMP}/p2b-preval.env" <<'EOF'
+CLOUDFLARE_TOKEN=bad token!
+ZONE_NAME=not_a_zone
+CAMO_PREFIX=-bad
+FEATURES=anytls,cdn,reality
+REALITY_DOMAIN=cdn.not_a_zone
+PUBLIC_IPV4=999.1.1.1
+HY2_OBFS=2
+SS_PORT=70000
+FIREWALL_AUTO=2
+WARP_MODE=manual
+WARP_DOMAINS=bad_domain
+WARP_WG_FILE=/nonexistent/wg.conf
+EOF
+P2B_PREVAL_OUT="$(CLI_OUTBOUND_SPECS=(); WITH_FEATURES=""; \
+    SINGBOX_ENV_FILE="${TMP}/p2b-preval.env"; \
+    install_prevalidate_noninteractive 2>&1)"
+P2B_PREVAL_RC=$?
+P2B_PREVAL_OK=1
+for pat in CLOUDFLARE_TOKEN ZONE_NAME 前缀 REALITY_DOMAIN PUBLIC_IPV4 \
+        HY2_OBFS SS_PORT FIREWALL_AUTO WARP; do
+    printf '%s' "${P2B_PREVAL_OUT}" | grep -q "${pat}" || P2B_PREVAL_OK=0
+done
+if [ "${P2B_PREVAL_RC}" -ne 0 ] && [ "${P2B_PREVAL_OK}" -eq 1 ]; then
+    ok "P2 非交互预校验一次性列全字段问题"
+else
+    bad "P2 预校验列全: rc=${P2B_PREVAL_RC} ${P2B_PREVAL_OUT}"
+fi
+
+# 6) CF 规则：自有置前保他人顺序、探针并发重读重试
+python3 - "${TMP}/cf-state.json" <<'PY'
+import json, sys
+state = json.load(open(sys.argv[1]))
+state.setdefault("rulesets", {})["zone123"] = [{
+    "id": "rs-p2b", "name": "Origin Rules", "kind": "zone",
+    "phase": "http_request_origin",
+    "rules": [
+        {"ref": "user_broad", "expression": "true", "action": "route",
+         "action_parameters": {"origin": {"port": 9000}}},
+        {"ref": "user_other", "expression": "http.host eq \"x.example.com\"",
+         "action": "route", "action_parameters": {"origin": {"port": 9001}}},
+    ],
+}]
+json.dump(state, open(sys.argv[1], "w"))
+PY
+CFG_CDN_DOMAIN="cdn.example.com"; CFG_CDN_ORIGIN_PORT=23456
+CFG_CDN_PATH="/p2b-secret"
+cf_set_cdn_rules zone123 >/dev/null 2>&1
+python3 - "${TMP}/cf-state.json" <<'PY' && ok "P2 Origin自有规则置前他人保序" || bad "P2 Origin规则顺序"
+import json, sys
+state = json.load(open(sys.argv[1]))
+origin = [r for r in state["rulesets"]["zone123"]
+          if r["phase"] == "http_request_origin"][0]
+refs = [r["ref"] for r in origin["rules"]]
+assert refs[0].startswith("singbox_lite_cdn_origin_"), refs
+assert refs[1:] == ["user_broad", "user_other"], refs
+PY
+cf_remove_cdn_rules zone123 >/dev/null 2>&1
+# 探针并发：第一次快照后规则被改，须以新快照 PUT 不覆盖
+printf '0' > "${TMP}/p2b-probe-count"
+P2B_PROBE_OUT="$(
+    cf_api_raw() {
+        local n
+        n="$(cat "${TMP}/p2b-probe-count")"; n=$((n + 1))
+        printf '%s' "${n}" > "${TMP}/p2b-probe-count"
+        case "$1" in
+            GET)
+                if [ "${n}" -le 1 ]; then
+                    printf '{"success":true,"result":{"rules":[{"ref":"v1"}]}}'
+                else
+                    printf '{"success":true,"result":{"rules":[{"ref":"v2"}]}}'
+                fi
+                ;;
+            PUT)
+                printf '%s' "$3" > "${TMP}/p2b-probe-put.json"
+                printf '{"success":true,"result":{}}'
+                ;;
+        esac
+        return 0
+    }
+    cf_probe_ruleset_edit zone123 rs-x
+    printf 'rc=%s' "$?"
+)"
+if [ "${P2B_PROBE_OUT}" = "rc=0" ] \
+    && grep -q '"v2"' "${TMP}/p2b-probe-put.json" \
+    && ! grep -q '"v1"' "${TMP}/p2b-probe-put.json"; then
+    ok "P2 CF探针并发改动重读重试不覆盖"
+else
+    bad "P2 CF探针并发: ${P2B_PROBE_OUT} put=$(cat "${TMP}/p2b-probe-put.json" 2>/dev/null)"
+fi
+
+# 7) WARP 手动导入逐字段 + READY 一致性
+WARP_KP3="$(gen_wg_keypair /nonexistent)"
+p2b_wg_conf() {
+    cat > "${TMP}/p2b-wg.conf" <<EOF
+[Interface]
+PrivateKey = ${WARP_KP3% *}
+Address = $1
+MTU = $2
+[Peer]
+PublicKey = bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=
+AllowedIPs = $3
+Endpoint = $4
+PersistentKeepalive = $5
+Reserved = $6
+EOF
+}
+p2b_wg_conf "999.1.1.1/32" 1280 "0.0.0.0/0, ::/0" \
+    "engage.cloudflareclient.com:2408" 25 "4, 5, 6"
+warp_parse_wg_quick "${TMP}/p2b-wg.conf" "${TMP}/p2b-wg.json" >/dev/null 2>&1 \
+    && bad "P2 wg Address非法应拒绝" || ok "P2 wg Address逐字段校验"
+p2b_wg_conf "172.16.0.3/32" 99999 "0.0.0.0/0, ::/0" \
+    "engage.cloudflareclient.com:2408" 25 "4, 5, 6"
+warp_parse_wg_quick "${TMP}/p2b-wg.conf" "${TMP}/p2b-wg.json" >/dev/null 2>&1 \
+    && bad "P2 wg MTU超范围应拒绝" || ok "P2 wg MTU范围校验"
+p2b_wg_conf "172.16.0.3/32" 1280 "10.0.0.0/8" \
+    "engage.cloudflareclient.com:2408" 25 "4, 5, 6"
+warp_parse_wg_quick "${TMP}/p2b-wg.conf" "${TMP}/p2b-wg.json" >/dev/null 2>&1 \
+    && bad "P2 wg AllowedIPs窄段应拒绝" || ok "P2 wg AllowedIPs全量校验"
+p2b_wg_conf "172.16.0.3/32" 1280 "0.0.0.0/0, ::/0" \
+    "192.168.1.1:2408" 25 "4, 5, 6"
+warp_parse_wg_quick "${TMP}/p2b-wg.conf" "${TMP}/p2b-wg.json" >/dev/null 2>&1 \
+    && bad "P2 wg私网Endpoint应拒绝" || ok "P2 wg Endpoint私网拒绝"
+p2b_wg_conf "172.16.0.3/32" 1280 "0.0.0.0/0, ::/0" \
+    "engage.cloudflareclient.com:2408" abc "4, 999, 6"
+warp_parse_wg_quick "${TMP}/p2b-wg.conf" "${TMP}/p2b-wg.json" >/dev/null 2>&1 \
+    && bad "P2 wg Keepalive/Reserved非法应拒绝" \
+    || ok "P2 wg Keepalive/Reserved校验"
+p2b_wg_conf "172.16.0.3/32" 1280 "0.0.0.0/0, ::/0" \
+    "engage.cloudflareclient.com:2408" 25 "4, 5, 6"
+printf 'PostUp = echo hi\n' >> "${TMP}/p2b-wg.conf"
+# PostUp 在 [Peer] 段后属未知字段；移到 Interface 段同样拒绝
+warp_parse_wg_quick "${TMP}/p2b-wg.conf" "${TMP}/p2b-wg.json" >/dev/null 2>&1 \
+    && bad "P2 wg脚本钩子应拒绝" || ok "P2 wg脚本钩子拒绝"
+# READY=1 但凭据模式不符：status/doctor 如实
+CFG_WARP_ENABLED=1; CFG_WARP_READY=1; CFG_WARP_MODE="free"
+CFG_WARP_DOMAINS="example.org"
+mkdir -p "${ETC_DIR}"
+jq -n --arg priv "${WARP_KP3% *}" \
+    '{mode:"manual",org:"",private_key:$priv,
+      peer_public_key:"bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+      endpoint_address:"engage.cloudflareclient.com",endpoint_port:2408,
+      addresses:["172.16.0.3/32"],reserved:[4,5,6],mtu:1280,keepalive:25}' \
+    > "${WARP_CRED_PATH}"
+chmod 600 "${WARP_CRED_PATH}"
+P2B_WARP_STATUS="$(warp_status_text)"
+DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
+P2B_WARP_DOC="$(doctor_warp)"
+if printf '%s' "${P2B_WARP_STATUS}" | grep -q '凭据模式 manual 与当前模式 free 不符' \
+    && printf '%s' "${P2B_WARP_DOC}" | grep -q '实际未生效.*模式' \
+    && ! warp_active; then
+    ok "P2 WARP READY与实际不一致如实展示"
+else
+    bad "P2 WARP READY一致性: ${P2B_WARP_STATUS} / ${P2B_WARP_DOC}"
+fi
+CFG_WARP_ENABLED=0; CFG_WARP_READY=0
+
+# 8) 链接解析静默降级拒绝
+for vm_json in \
+    '{"add":"203.0.113.6","port":"443","id":"x","tls":true}' \
+    '{"add":"203.0.113.6","port":"443","id":"x","tls":"yes"}' \
+    '{"add":"203.0.113.6","port":"443","id":"x","aid":"abc"}' \
+    '{"add":"203.0.113.6","port":"443","id":"x","net":123}'; do
+    VM_B64_BAD="$(printf '%s' "${vm_json}" | openssl base64 -A)"
+    if parse_outbound_link "vmess://${VM_B64_BAD}" "${TMP}/p2b-vm.json" \
+            >/dev/null 2>&1; then
+        bad "P2 vmess类型错误应拒绝: ${vm_json}"
+    else
+        ok "P2 vmess类型错误明确拒绝"
+    fi
+done
+if parse_outbound_link "trojan://pw@203.0.113.7:443?security=none" \
+        "${TMP}/p2b-vm.json" >/dev/null 2>&1; then
+    bad "P2 trojan security=none应拒绝"
+else ok "P2 trojan security矛盾拒绝"; fi
+if parse_outbound_link "vless://x@203.0.113.7:443?security=tls&insecure=banana" \
+        "${TMP}/p2b-vm.json" >/dev/null 2>&1; then
+    bad "P2 insecure非法值应拒绝"
+else ok "P2 insecure非法值拒绝"; fi
+
+# 9) check-update 只读：check_nginx_latest 不跑 apt-get
+mkdir -p "${TMP}/p2b-aptbin"
+cat > "${TMP}/p2b-aptbin/apt-get" <<EOF
+#!/bin/sh
+echo "apt-get \$*" >> "${TMP}/p2b-apt.log"
+exit 0
+EOF
+cat > "${TMP}/p2b-aptbin/apt-cache" <<'EOF'
+#!/bin/sh
+printf 'nginx:\n  Installed: 1.24.0\n  Candidate: 1.26.3\n'
+EOF
+chmod +x "${TMP}/p2b-aptbin/apt-get" "${TMP}/p2b-aptbin/apt-cache"
+: > "${TMP}/p2b-apt.log"
+P2B_NGINX_LATEST="$(PATH="${TMP}/p2b-aptbin:${PATH}" check_nginx_latest)"
+if [ "${P2B_NGINX_LATEST}" = "1.26.3" ] && [ ! -s "${TMP}/p2b-apt.log" ]; then
+    ok "P2 check nginx只读不apt-get update"
+else
+    bad "P2 check只读: latest=${P2B_NGINX_LATEST} aptlog=$(cat "${TMP}/p2b-apt.log")"
+fi
+
+# 10) 卸载文案如实 + 坏证书不覆盖好备份
+if grep -q '不留痕迹' "${SCRIPT_DIR}/install.sh" \
+    || grep -q '不留痕迹' "${SCRIPT_DIR}/README.md"; then
+    bad "P2 卸载文案仍称不留痕迹"
+else ok "P2 卸载文案如实说明系统残留"; fi
+mkdir -p "${CERT_BACKUP_DIR}"
+make_test_cert "${CERT_BACKUP_DIR}/cert.pem" "${CERT_BACKUP_DIR}/key.pem" \
+    90 www.example.com
+P2B_GOOD_SHA="$(sha256sum "${CERT_BACKUP_DIR}/cert.pem" | awk '{print $1}')"
+printf 'GARBAGE' > "${TMP}/p2b-bad-cert.pem"
+printf 'GARBAGE' > "${TMP}/p2b-bad-key.pem"
+if backup_cert_pair "${TMP}/p2b-bad-cert.pem" "${TMP}/p2b-bad-key.pem" \
+        cert.pem key.pem >/dev/null 2>&1; then
+    bad "P2 坏证书备份应拒绝"
+elif [ "$(sha256sum "${CERT_BACKUP_DIR}/cert.pem" | awk '{print $1}')" \
+        = "${P2B_GOOD_SHA}" ]; then
+    ok "P2 坏证书不覆盖好备份"
+else bad "P2 坏证书覆盖了好备份"; fi
+# 自签当前证书同样不覆盖
+if backup_cert_pair "${TMP}/p2b-self-cert.pem" "${TMP}/p2b-self-key.pem" \
+        cert.pem key.pem >/dev/null 2>&1; then
+    bad "P2 自签证书备份应拒绝"
+elif [ "$(sha256sum "${CERT_BACKUP_DIR}/cert.pem" | awk '{print $1}')" \
+        = "${P2B_GOOD_SHA}" ]; then
+    ok "P2 自签证书不覆盖好备份"
+else bad "P2 自签覆盖了好备份"; fi
+
+
+# ---- P3/外部收尾回归 ----
+# P3-1 编号 08/09 不当八进制
+[ "$(normalize_number 08)" = "8" ] && [ "$(normalize_number 000)" = "0" ] \
+    && [ "$(parse_update_selection '08 09 8' 10)" = "8 9" ] \
+    && ok "P3 编号08/09规范化不八进制报错" || bad "P3 编号规范化"
+CF_ZONES_JSON='[{"name":"z1.example"},{"name":"z2.example"},{"name":"z3.example"},{"name":"z4.example"},{"name":"z5.example"},{"name":"z6.example"},{"name":"z7.example"},{"name":"z8.example"},{"name":"z9.example"}]'
+P3_ZONE="$(printf '09\n' | choose_zone '' '' 2>/dev/null)"
+[ "${P3_ZONE}" = "z9.example" ] \
+    && ok "P3 choose_zone 输入09选第9个" || bad "P3 choose_zone 09: ${P3_ZONE}"
+
+# P3-3 service_state inactive 不拼裸未知行
+systemctl() { printf 'inactive\n'; return 3; }
+[ "$(service_state singbox-lite.service)" = "inactive" ] \
+    && ok "P3 service_state inactive单行" || bad "P3 service_state: $(service_state x)"
+DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
+P3_DOC_SVC="$(doctor_service singbox-lite.service sing-box服务 1)"
+if printf '%s' "${P3_DOC_SVC}" | grep -q '状态 inactive' \
+    && ! printf '%s' "${P3_DOC_SVC}" | grep -qx '未知'; then
+    ok "P3 doctor服务inactive无裸未知行"
+else bad "P3 doctor服务状态: ${P3_DOC_SVC}"; fi
+
+# P3-2 状态摘要 IP 变化真探测（手动 IP 不比）
+CFG_FEATURES="ss2022"; CFG_SS_PORT=23457; CFG_PORT=443
+CFG_PUBLIC_IPV4="203.0.113.10"; CFG_PUBLIC_IPV6=""
+CFG_PUBLIC_IPV4_SOURCE="auto"; CFG_PUBLIC_IPV6_SOURCE="manual"
+CFG_NODE_NAME_PREFIX=""; CFG_WARP_ENABLED=0
+curl() { printf '203.0.113.20'; }
+P3_STATUS="$(status_summary 2>&1)"
+printf '%s' "${P3_STATUS}" | grep -q '公网 IP 已变化.*203.0.113.20' \
+    && ok "P3 状态摘要IP变化提示真探测" || bad "P3 IP变化提示: ${P3_STATUS}"
+CFG_PUBLIC_IPV4_SOURCE="manual"
+P3_STATUS="$(status_summary 2>&1)"
+if printf '%s' "${P3_STATUS}" | grep -q '公网 IP 已变化'; then
+    bad "P3 手动IP不应报变化"
+else ok "P3 手动IP不比对探测值"; fi
+curl() { return 1; }
+
+# P3-4 存量状态大小写/端口/布尔规范化
+cat > "${ENV_PATH}" <<'EOF'
+STATE_VERSION=2
+CLOUDFLARE_TOKEN=test-token
+ZONE_NAME=Example.COM.
+CAMO_ZONE_NAME=EXAMPLE.com
+CAMO_PREFIX=WWW
+CDN_PREFIX=CDN
+CAMO_DOMAIN=WWW.Example.COM.
+CDN_DOMAIN=CDN.example.com
+FEATURES=HY2, REALITY
+SINGBOX_PORT=0443
+ANYTLS_PORT=08443
+CDN_ORIGIN_PORT=023456
+CDN_PREFERRED_DOMAIN=CF.Example.NET.
+REALITY_DOMAIN=WWW.Debian.ORG.
+HY2_OBFS=01
+SS_PORT=023457
+PUBLIC_IPV4=203.0.113.10
+DDNS_MISS_IPV4=08
+DDNS_MISS_IPV6=00
+WARP_ENABLED=00
+WARP_MODE=FREE
+SSL_ORIGINAL=Flexible
+EOF
+read_env_file
+if [ "${CFG_ZONE}" = "example.com" ] && [ "${CFG_CAMO_DOMAIN}" = "www.example.com" ] \
+    && [ "${CFG_FEATURES}" = "reality,hy2,camo" ] && [ "${CFG_PORT}" = "443" ] \
+    && [ "${CFG_CDN_ORIGIN_PORT}" = "23456" ] && [ "${CFG_SS_PORT}" = "23457" ] \
+    && [ "${CFG_DDNS_MISS_IPV4}" = "8" ] && [ "${CFG_HY2_OBFS}" = "1" ] \
+    && [ "${CFG_WARP_MODE}" = "free" ] && [ "${CFG_SSL_ORIGINAL}" = "flexible" ] \
+    && [ "${CFG_CDN_PREFERRED_DOMAIN}" = "cf.example.net" ]; then
+    ok "P3 存量状态大小写端口规范化"
+else
+    bad "P3 存量规范化: zone=${CFG_ZONE} feat=${CFG_FEATURES} port=${CFG_PORT} miss=${CFG_DDNS_MISS_IPV4}"
+fi
+
+# P3-5 lockdir: 活属主竞争失败 / pid复用判残留 / 空pid残留 / release不删后继
+rm -rf "${LOCK_PATH}.d"; mkdir -p "${LOCK_PATH}.d"
+printf '%s %s othertoken\n' "$$" "$(proc_start_time $$)" > "${LOCK_PATH}.d/pid"
+if ( PATH="${TMP}/p2-nolock-bin"; acquire_lock return ) >/dev/null 2>&1; then
+    bad "P3 lockdir活属主应竞争失败"
+elif [ -d "${LOCK_PATH}.d" ]; then
+    ok "P3 lockdir活属主竞争失败且锁保留"
+else bad "P3 lockdir活属主锁被删"; fi
+printf '%s 1 othertoken\n' "$$" > "${LOCK_PATH}.d/pid"
+( PATH="${TMP}/p2-nolock-bin"; install_traps; acquire_lock )
+[ ! -d "${LOCK_PATH}.d" ] \
+    && ok "P3 lockdir pid复用(启动时刻不符)判残留回收" || { bad "P3 lockdir pid复用"; rm -rf "${LOCK_PATH}.d"; }
+mkdir -p "${LOCK_PATH}.d"
+( PATH="${TMP}/p2-nolock-bin"; SINGBOX_LITE_LOCK_GRACE_TRIES=2; install_traps; acquire_lock )
+[ ! -d "${LOCK_PATH}.d" ] \
+    && ok "P3 lockdir空pid残留回收" || { bad "P3 lockdir空pid残留"; rm -rf "${LOCK_PATH}.d"; }
+( PATH="${TMP}/p2-nolock-bin"; acquire_lock; \
+  printf '999999 1 successor\n' > "${LOCK_PATH}.d/pid"; release_lock )
+if [ -d "${LOCK_PATH}.d" ] && grep -q successor "${LOCK_PATH}.d/pid"; then
+    ok "P3 lockdir release不删后继者锁"
+else bad "P3 lockdir release误删后继锁"; fi
+rm -rf "${LOCK_PATH}.d"
+
+# P3-6 菜单子shell trap不删共享TMP
+P3_TMP_SAVE="${TMP_DIR}"; TMP_DIR=""; TMP_OWNER_PID=""
+make_tmp; : > "${TMP_DIR}/shared-marker"
+( install_traps; true )
+[ -f "${TMP_DIR}/shared-marker" ] \
+    && ok "P3 子shell trap不删父进程共享TMP" || bad "P3 子shell删共享TMP"
+cleanup_tmp
+P3_OWN_TMP="$( ( TMP_DIR=""; TMP_OWNER_PID=""; make_tmp; printf '%s' "${TMP_DIR}" > "${TMP}/p3-own-tmp-path"; install_traps ) ; cat "${TMP}/p3-own-tmp-path" )"
+[ -n "${P3_OWN_TMP}" ] && [ ! -d "${P3_OWN_TMP}" ] \
+    && ok "P3 子shell自建TMP退出清理" || bad "P3 子shell自建TMP残留: ${P3_OWN_TMP}"
+TMP_DIR="${P3_TMP_SAVE}"
+
+# P3-7 只装CDN不对外服务伪装站
+CFG_FEATURES="cdn"; CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.com"
+CFG_SEPARATE_CAMO_ZONE=0; CFG_CAMO_DOMAIN="www.example.com"
+CFG_CDN_DOMAIN="cdn.example.com"; CFG_CDN_PATH="/test-secret-path"
+CFG_PORT=443; CFG_CDN_ORIGIN_PORT=23456
+write_nginx_config "${TMP}/nginx-cdn-only.conf"
+if grep -q 'location / { return 404; }' "${TMP}/nginx-cdn-only.conf" \
+    && ! grep -q "root ${WEB_ROOT}" "${TMP}/nginx-cdn-only.conf" \
+    && ! grep -q 'server_name www.example.com' "${TMP}/nginx-cdn-only.conf"; then
+    ok "P3 只装CDN非秘密路径404不服务伪装站"
+else bad "P3 只装CDN仍服务伪装站"; fi
+CFG_FEATURES="cdn,camo"
+write_nginx_config "${TMP}/nginx-cdn-camo.conf"
+grep -q "root ${WEB_ROOT}" "${TMP}/nginx-cdn-camo.conf" \
+    && ok "P3 CDN+伪装时其余路径伪装站" || bad "P3 CDN+伪装root缺失"
+
+# P3-8 临时客户端清理超时（忽略TERM也限时KILL）
+bash -c 'trap "" TERM; sleep 30' &
+P3_STUBBORN_PID=$!
+P3_T0="$(date +%s)"
+SINGBOX_LITE_KILL_TRIES=5 kill_wait_timeout "${P3_STUBBORN_PID}"
+P3_T1="$(date +%s)"
+if ! kill -0 "${P3_STUBBORN_PID}" 2>/dev/null && [ $((P3_T1 - P3_T0)) -lt 10 ]; then
+    ok "P3 kill_wait_timeout忽略TERM限时清理"
+else bad "P3 kill超时清理 pid=${P3_STUBBORN_PID} elapsed=$((P3_T1 - P3_T0))"; kill -9 "${P3_STUBBORN_PID}" 2>/dev/null; fi
+
+# P3-9 --version
+P3_VER="$(bash "${SCRIPT_DIR}/install.sh" --version)"
+[ "${P3_VER}" = "singbox-lite ${SCRIPT_VERSION}" ] \
+    && ok "P3 --version输出版本" || bad "P3 --version: ${P3_VER}"
+if bash "${SCRIPT_DIR}/install.sh" --version --yes >/dev/null 2>&1; then
+    bad "P3 --version带无关参数应拒绝"
+else ok "P3 --version无关参数拒绝"; fi
+
+# P3-11 DDNS quiet SSL失败只警告一次/成功只报一次/Strict清标记
+CFG_ZONE="example.com"; CFG_SSL_CHANGED=0; CFG_SSL_ORIGINAL=""
+rm -f "$(cf_ssl_quiet_marker main)"
+cf_get_ssl_mode() { return 1; }
+cf_api_raw() { return 1; }
+P3_SSL1="$(cf_set_ssl_strict zone1 example.com main quiet 2>&1)"
+P3_SSL2="$(cf_set_ssl_strict zone1 example.com main quiet 2>&1)"
+if printf '%s' "${P3_SSL1}" | grep -q '只提示这一次' && [ -z "${P3_SSL2}" ]; then
+    ok "P3 DDNS SSL quiet失败只警告一次"
+else bad "P3 DDNS SSL降噪: 1=${P3_SSL1} 2=${P3_SSL2}"; fi
+cf_api_raw() { printf '{"success":true}'; }
+P3_SSL1="$(cf_set_ssl_strict zone1 example.com main quiet 2>&1)"
+P3_SSL2="$(cf_set_ssl_strict zone1 example.com main quiet 2>&1)"
+if printf '%s' "${P3_SSL1}" | grep -q '已确保为 Full' && [ -z "${P3_SSL2}" ]; then
+    ok "P3 DDNS SSL quiet成功只报一次"
+else bad "P3 DDNS SSL成功降噪: 1=${P3_SSL1} 2=${P3_SSL2}"; fi
+cf_get_ssl_mode() { printf 'strict'; }
+cf_set_ssl_strict zone1 example.com main quiet >/dev/null 2>&1
+[ ! -f "$(cf_ssl_quiet_marker main)" ] \
+    && ok "P3 DDNS SSL确认Strict清降噪标记" || bad "P3 SSL标记未清"
+
+# 外部3 doctor时钟校验
+timedatectl() {
+    case "$1" in
+        show) printf 'no\n' ;;
+        timesync-status) printf '       Offset: +1.234s\n' ;;
+    esac
+}
+DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
+P3_CLOCK="$(doctor_clock)"
+if printf '%s' "${P3_CLOCK}" | grep -q '⚠ 时钟同步：NTP 未同步' \
+    && printf '%s' "${P3_CLOCK}" | grep -q 'Offset +1.234s'; then
+    ok "外部 doctor时钟未同步警告带偏差"
+else bad "外部 doctor时钟: ${P3_CLOCK}"; fi
+timedatectl() {
+    case "$1" in
+        show) printf 'yes\n' ;;
+        timesync-status) printf '       Offset: +0.012s\n' ;;
+    esac
+}
+DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
+doctor_clock | grep -q '✓ 时钟同步：NTP 已同步' \
+    && ok "外部 doctor时钟已同步通过" || bad "外部 doctor时钟已同步"
+
+# 外部4 doctor CDN回源暴露警告
+CFG_FEATURES="cdn"; CFG_PORT=443; CFG_CDN_ORIGIN_PORT=23456
+DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
+doctor_cdn_origin_exposure | grep -q '⚠ CDN 回源暴露.*Cloudflare 回源 IP 段' \
+    && ok "外部 doctor CDN回源全网警告" || bad "外部 doctor CDN回源警告"
+CFG_CDN_ORIGIN_PORT=443
+DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
+doctor_cdn_origin_exposure | grep -q '✓ CDN 回源暴露.*共用' \
+    && ok "外部 doctor CDN回源共用主端口说明" || bad "外部 doctor CDN回源共用"
+
+# 外部5 ZT HTML解析失效明确提示备选
+CFG_WARP_ORG="testorg"
+curl() {
+    local out="" prev=""
+    for a in "$@"; do
+        [ "${prev}" = "-o" ] && out="${a}"
+        prev="${a}"
+    done
+    [ -n "${out}" ] && printf '<html><body>login</body></html>' > "${out}"
+    printf 'https://testorg.cloudflareaccess.com/warp'
+}
+P3_ZT_OUT="$(unset SINGBOX_WARP_ACCESS_BASE; warp_zt_otp_jwt user@example.com 2>&1)"; P3_ZT_RC=$?
+if [ "${P3_ZT_RC}" -eq 2 ] \
+    && printf '%s' "${P3_ZT_OUT}" | grep -q 'HTML 解析失效' \
+    && printf '%s' "${P3_ZT_OUT}" | grep -q '粘贴 enrollment token'; then
+    ok "外部 ZT解析失效提示粘贴token备选"
+else bad "外部 ZT提示 rc=${P3_ZT_RC}: ${P3_ZT_OUT}"; fi
+curl() { return 1; }
+
+# 外部6 旧节点域名: 非交互不删 / 交互确认才删 / 交互默认不删
+CFG_ZONE="example.com"; CFG_CAMO_DOMAIN="www.example.com"
+CFG_CDN_DOMAIN="cdn.example.com"; CFG_ANYTLS_PORT=8443
+CFG_TOKEN="test-token"; ASSUME_YES=0
+rm -f "${TMP}/p3-legacy-deleted"
+cf_delete_domain_records() { : > "${TMP}/p3-legacy-deleted"; }
+CFG_LEGACY_NODE_DOMAIN="node.example.com"
+migrate_legacy_node_domain </dev/null >/dev/null 2>&1
+[ ! -f "${TMP}/p3-legacy-deleted" ] \
+    && ok "外部 旧节点域名非交互不删" || bad "外部 旧节点域名非交互误删"
+cat > "${TMP}/p3-legacy-inner.sh" <<EOF
+source "${SCRIPT_DIR}/install.sh"
+cf_zone_id_for() { printf 'zone1'; }
+cf_delete_domain_records() { : > "${TMP}/p3-legacy-deleted"; }
+CFG_ZONE="example.com"; CFG_CAMO_DOMAIN="www.example.com"
+CFG_CDN_DOMAIN="cdn.example.com"; CFG_ANYTLS_PORT=8443
+CFG_TOKEN="test-token"; ASSUME_YES=0
+CFG_LEGACY_NODE_DOMAIN="node.example.com"
+migrate_legacy_node_domain
+EOF
+printf 'y\n' | script -qec "bash ${TMP}/p3-legacy-inner.sh" /dev/null >/dev/null 2>&1
+[ -f "${TMP}/p3-legacy-deleted" ] \
+    && ok "外部 旧节点域名交互确认删除" || bad "外部 旧节点域名交互确认未删"
+rm -f "${TMP}/p3-legacy-deleted"
+printf '\n' | script -qec "bash ${TMP}/p3-legacy-inner.sh" /dev/null >/dev/null 2>&1
+[ ! -f "${TMP}/p3-legacy-deleted" ] \
+    && ok "外部 旧节点域名交互默认不删" || bad "外部 旧节点域名默认误删"
 
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"

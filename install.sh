@@ -26,8 +26,14 @@
 # Token/凭据只存本机 0600 文件，不回显、不进日志。
 
 set -euo pipefail
+# 全局关闭 pathname expansion（glob）：脚本多处对用户输入做未引用
+# 分词（协议/绑定/WARP 域名/query 参数等），输入含 * ? [ 时绝不能
+# 被当前目录文件名展开改写（如 *.example.com）。意向 glob（列
+# outbounds/*.json、证书备份、删除已知条目等）只在子 shell 里
+# 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
+set -f
 
-SCRIPT_VERSION="2.5.0"
+SCRIPT_VERSION="2.5.1"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -75,6 +81,9 @@ ACME_VERSION="3.1.8"
 ACME_SHA256="86aaff8ad8b4fd1c93a3fd376d2f7a90640d904fd84ccb28fdb60bdd72a1a3a7"
 ACME_TARBALL_URL="https://github.com/acmesh-official/acme.sh/archive/refs/tags/${ACME_VERSION}.tar.gz"
 DEFAULT_CDN_PREFERRED_DOMAIN="cf.877774.xyz"
+# DDNS 单地址族探测失败不立即当消失删 DNS：连续失败达到此
+# 次数（定时器 5 分钟一轮，约 10-15 分钟）才确认地址族消失。
+DDNS_MISS_THRESHOLD=3
 
 DEFAULT_PORT=443
 DEFAULT_ANYTLS_PORT=8443
@@ -104,10 +113,14 @@ FIREWALL_AUTO_CLI=""
 INSTALL_ARMED=0
 INSTALL_OK=0
 TMP_DIR=""
+TMP_OWNER_PID=""
 DL_TMP=""
+DL_TMP_OWNER_PID=""
 CREATED_USER=0
 DOWNLOADED_VERSION=""
 CHANGE_BACKUP=""
+INSTALL_BACKUP=""
+READ_ENV_WARNED_KEYS=" "
 CF_HTTP_CODE=""
 CF_ZONES_JSON="[]"
 CF_MISSING_PERMISSIONS=""
@@ -134,6 +147,7 @@ LOCK_HELD=0
 LOCK_MODE=""
 LOCK_OWNER_PID=""
 LOCK_DIR_PATH=""
+LOCK_TOKEN=""
 DANGER_CONFIRMED_HASHES=" "
 
 reset_cfg() {
@@ -151,6 +165,7 @@ reset_cfg() {
     CFG_SS_PORT="" CFG_SS_SERVER_PSK="" CFG_SS_ALLOW_IP=""
     CFG_PUBLIC_IPV4="" CFG_PUBLIC_IPV6="" CFG_NODE_NAME_PREFIX=""
     CFG_PUBLIC_IPV4_SOURCE="" CFG_PUBLIC_IPV6_SOURCE=""
+    CFG_DDNS_MISS_IPV4=0 CFG_DDNS_MISS_IPV6=0
     CFG_ZONE_ID="" CFG_CAMO_ZONE_ID=""
     CFG_NODE_NAME_PREFIX_SET=0
     CFG_ACME_EMAIL="" CFG_VERSION="" CFG_USER_CREATED=0 CFG_NGINX_BY_US=0
@@ -171,16 +186,62 @@ warn() { printf '警告: %s\n' "$*" >&2; }
 die()  { printf '错误: %s\n' "$*" >&2; exit 1; }
 
 cleanup_tmp() {
-    [ -n "${TMP_DIR}" ] && [ -d "${TMP_DIR}" ] && rm -rf "${TMP_DIR}"
-    TMP_DIR=""
-    [ -n "${DL_TMP}" ] && [ -d "${DL_TMP}" ] && rm -rf "${DL_TMP}"
-    DL_TMP=""
+    # 只删自己创建的临时目录：menu_run 子 shell 继承父进程的
+    # TMP_DIR/DL_TMP 变量，其 EXIT trap 若无条件删除，会把菜单
+    # 父进程仍在用的共享临时目录（出站文件等）删掉。属主为空
+    # （外部预置）按自己处理，兼容旧调用。
+    if [ -n "${TMP_DIR}" ] \
+        && { [ -z "${TMP_OWNER_PID}" ] || [ "${TMP_OWNER_PID}" = "${BASHPID}" ]; }; then
+        [ -d "${TMP_DIR}" ] && rm -rf "${TMP_DIR}"
+        TMP_DIR=""; TMP_OWNER_PID=""
+    fi
+    if [ -n "${DL_TMP}" ] \
+        && { [ -z "${DL_TMP_OWNER_PID}" ] || [ "${DL_TMP_OWNER_PID}" = "${BASHPID}" ]; }; then
+        [ -d "${DL_TMP}" ] && rm -rf "${DL_TMP}"
+        DL_TMP=""; DL_TMP_OWNER_PID=""
+    fi
     return 0
 }
 
 make_tmp() {
     [ -n "${TMP_DIR}" ] && [ -d "${TMP_DIR}" ] && return 0
     TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/singbox-lite.XXXXXX")"
+    TMP_OWNER_PID="${BASHPID}"
+}
+
+proc_start_time() {
+    # /proc/<pid>/stat 第 22 字段（进程启动时刻），防 pid 复用
+    # 把无关新进程误认成锁持有者。comm 可含空格/括号，先剥掉
+    # 最后一个 ") " 之前的部分，之后 $1=state(字段3)，
+    # starttime(字段22) 即 $20。读不到输出空。
+    local stat
+    stat="$(cat "/proc/$1/stat" 2>/dev/null || true)"
+    [ -n "${stat}" ] || return 0
+    stat="${stat##*) }"
+    # shellcheck disable=SC2086
+    set -- ${stat}
+    printf '%s' "${20:-}"
+}
+
+lock_owner_alive() {
+    # $1 pid, $2 启动时刻（可空，旧格式 pid 文件）。pid 活着且
+    # 启动时刻一致（或无从核对）才算持有者仍在。
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    kill -0 "$1" 2>/dev/null || return 1
+    [ -n "${2:-}" ] || return 0
+    local now_start
+    now_start="$(proc_start_time "$1")"
+    [ -z "${now_start}" ] || [ "${now_start}" = "$2" ]
+}
+
+lock_contended() {
+    # $1 return|空, $2 锁路径。取不到锁：return 模式返回 1，
+    # 默认 die。
+    if [ "$1" = "return" ]; then
+        warn "另一个 singbox-lite 实例正在运行（运行锁 $2），请等它结束后再试。"
+        return 1
+    fi
+    die "另一个 singbox-lite 实例正在运行（运行锁 $2），请等它结束后再试。"
 }
 
 acquire_lock() {
@@ -189,43 +250,85 @@ acquire_lock() {
     # 默认 die（CLI 用）。无 flock 时 lockdir fallback，清理
     # 走统一 on_exit_trap，不再单独设 EXIT trap 被覆盖残留。
     [ "${LOCK_HELD}" -eq 1 ] && return 0
+    local lock_arg="${1:-}"
     mkdir -p "$(dirname "${LOCK_PATH}")"
     if command -v flock >/dev/null 2>&1; then
         exec 9>>"${LOCK_PATH}"
         if ! flock -w 30 9; then
             exec 9>&-
-            if [ "${1:-}" = "return" ]; then
-                warn "另一个 singbox-lite 实例正在运行（运行锁 ${LOCK_PATH}），请等它结束后再试。"
-                return 1
-            fi
-            die "另一个 singbox-lite 实例正在运行（运行锁 ${LOCK_PATH}），请等它结束后再试。"
+            lock_contended "${lock_arg}" "${LOCK_PATH}" || return 1
         fi
         LOCK_MODE="flock"
     else
+        # lockdir fallback。竞态处理：
+        # - mkdir 成功到写 pid 文件之间有窗口，竞争者看到空 pid
+        #   先等一小段时间再判残留，不误抢刚建的锁；
+        # - 残留回收不用 rm -rf 后 mkdir（两个回收者会互删对方
+        #   刚拿到的锁、双双持有），改原子 rename 抢占：只有一个
+        #   mv 成功，抢到的目录核对属主确为已死/空才删；若抢到
+        #   的是别人刚建的新锁（属主活着且与观察不符）则还原；
+        # - pid 文件带启动时刻+随机令牌，防 pid 复用误判，
+        #   release 只删令牌匹配的自己的锁。
         LOCK_DIR_PATH="${LOCK_PATH}.d"
-        if ! mkdir "${LOCK_DIR_PATH}" 2>/dev/null; then
-            # 残留锁回收：持有者 pid 已死才清（kill -9 残留），
-            # mkdir 原子性保证只有一个回收者拿到锁。
-            local owner_pid=""
-            owner_pid="$(cat "${LOCK_DIR_PATH}/pid" 2>/dev/null || true)"
+        LOCK_TOKEN="${BASHPID}-${RANDOM}-${RANDOM}"
+        local attempt=0 empty_waits=0
+        local grace="${SINGBOX_LITE_LOCK_GRACE_TRIES:-20}"
+        case "${grace}" in ''|*[!0-9]*) grace=20 ;; esac
+        grace="$(normalize_number "${grace}")"
+        while [ "${attempt}" -lt 50 ]; do
+            attempt=$((attempt + 1))
+            if mkdir "${LOCK_DIR_PATH}" 2>/dev/null; then
+                printf '%s %s %s\n' "${BASHPID}" \
+                    "$(proc_start_time "${BASHPID}")" "${LOCK_TOKEN}" \
+                    > "${LOCK_DIR_PATH}/pid.tmp.${BASHPID}"
+                mv "${LOCK_DIR_PATH}/pid.tmp.${BASHPID}" \
+                    "${LOCK_DIR_PATH}/pid"
+                LOCK_MODE="lockdir"
+                break
+            fi
+            local owner_line="" owner_pid="" owner_start="" owner_token=""
+            owner_line="$(cat "${LOCK_DIR_PATH}/pid" 2>/dev/null || true)"
+            # shellcheck disable=SC2086
+            set -- ${owner_line}
+            owner_pid="${1:-}"; owner_start="${2:-}"; owner_token="${3:-}"
+            if lock_owner_alive "${owner_pid}" "${owner_start}"; then
+                lock_contended "${lock_arg}" "${LOCK_DIR_PATH}" || return 1
+            fi
             case "${owner_pid}" in
-                ''|*[!0-9]*) ;;
-                *)
-                    if ! kill -0 "${owner_pid}" 2>/dev/null; then
-                        rm -rf "${LOCK_DIR_PATH}"
+                ''|*[!0-9]*)
+                    # 空/坏 pid：可能是持有者刚 mkdir 还没写完，
+                    # 等 grace 次（每次 0.1s）仍为空才按残留回收。
+                    if [ "${empty_waits}" -lt "${grace}" ]; then
+                        empty_waits=$((empty_waits + 1))
+                        sleep 0.1
+                        continue
                     fi
                     ;;
             esac
-            if ! mkdir "${LOCK_DIR_PATH}" 2>/dev/null; then
-                if [ "${1:-}" = "return" ]; then
-                    warn "另一个 singbox-lite 实例正在运行（运行锁 ${LOCK_DIR_PATH}），请等它结束后再试。"
-                    return 1
-                fi
-                die "另一个 singbox-lite 实例正在运行（运行锁 ${LOCK_DIR_PATH}），请等它结束后再试。"
+            # 残留锁：原子 rename 抢占，只有一个回收者成功。
+            local trash="${LOCK_DIR_PATH}.stale.${BASHPID}.${RANDOM}"
+            if ! mv "${LOCK_DIR_PATH}" "${trash}" 2>/dev/null; then
+                continue
             fi
-        fi
-        printf '%s\n' "${BASHPID}" > "${LOCK_DIR_PATH}/pid"
-        LOCK_MODE="lockdir"
+            local stolen_line="" stolen_pid="" stolen_start=""
+            stolen_line="$(cat "${trash}/pid" 2>/dev/null || true)"
+            # shellcheck disable=SC2086
+            set -- ${stolen_line}
+            stolen_pid="${1:-}"; stolen_start="${2:-}"
+            if lock_owner_alive "${stolen_pid}" "${stolen_start}"; then
+                # 抢到的是别人刚建的新锁：尽量还原后按竞争失败。
+                if [ ! -e "${LOCK_DIR_PATH}" ]; then
+                    mv "${trash}" "${LOCK_DIR_PATH}" 2>/dev/null || true
+                else
+                    rm -rf "${trash}"
+                fi
+                lock_contended "${lock_arg}" "${LOCK_DIR_PATH}" || return 1
+            fi
+            rm -rf "${trash}"
+            empty_waits=0
+        done
+        [ "${LOCK_MODE}" = "lockdir" ] \
+            || { lock_contended "${lock_arg}" "${LOCK_DIR_PATH}" || return 1; }
     fi
     LOCK_HELD=1
     LOCK_OWNER_PID="${BASHPID}"
@@ -241,12 +344,37 @@ release_lock() {
         flock -u 9 2>/dev/null || true
         exec 9>&- 2>/dev/null || true
     elif [ "${LOCK_MODE}" = "lockdir" ] && [ -n "${LOCK_DIR_PATH}" ]; then
-        rm -f "${LOCK_DIR_PATH}/pid" 2>/dev/null || true
-        rmdir "${LOCK_DIR_PATH}" 2>/dev/null || true
+        # 只删令牌匹配的锁目录：若锁已被当残留回收、原地是
+        # 后继者的新锁，绝不能顺手删掉。rename 到唯一垃圾名
+        # 后再核对令牌，删的确定是自己那份。
+        local owner_line="" owner_token=""
+        owner_line="$(cat "${LOCK_DIR_PATH}/pid" 2>/dev/null || true)"
+        # shellcheck disable=SC2086
+        set -- ${owner_line}
+        owner_token="${3:-}"
+        if [ -z "${LOCK_TOKEN}" ] || [ "${owner_token}" = "${LOCK_TOKEN}" ]; then
+            local trash="${LOCK_DIR_PATH}.rel.${BASHPID}.${RANDOM}"
+            if mv "${LOCK_DIR_PATH}" "${trash}" 2>/dev/null; then
+                local trash_line="" trash_token=""
+                trash_line="$(cat "${trash}/pid" 2>/dev/null || true)"
+                # shellcheck disable=SC2086
+                set -- ${trash_line}
+                trash_token="${3:-}"
+                if [ -z "${LOCK_TOKEN}" ] \
+                    || [ "${trash_token}" = "${LOCK_TOKEN}" ]; then
+                    rm -rf "${trash}"
+                elif [ ! -e "${LOCK_DIR_PATH}" ]; then
+                    mv "${trash}" "${LOCK_DIR_PATH}" 2>/dev/null || true
+                else
+                    rm -rf "${trash}"
+                fi
+            fi
+        fi
     fi
     LOCK_HELD=0
     LOCK_MODE=""
     LOCK_OWNER_PID=""
+    LOCK_TOKEN=""
     return 0
 }
 
@@ -286,6 +414,18 @@ require_systemd() {
     if [ -z "${PREFIX}" ] && [ ! -d /run/systemd/system ]; then
         die "systemd 没有在运行（/run/systemd/system 不存在），本脚本需要 systemd，已停止。"
     fi
+}
+
+normalize_number() {
+    # 去前导零规范化十进制编号（08 -> 8）：用户输入的编号直接进
+    # $(( )) 会被 bash 当八进制，08/09 直接算术错误。非法输入
+    # 原样输出，由调用方校验拒绝。
+    local n="$1"
+    case "${n}" in ''|*[!0-9]*) printf '%s' "${n}"; return 0 ;; esac
+    while [ "${#n}" -gt 1 ]; do
+        case "${n}" in 0*) n="${n#0}" ;; *) break ;; esac
+    done
+    printf '%s' "${n}"
 }
 
 normalize_port() {
@@ -621,26 +761,32 @@ ask_yes_no() {
     done
 }
 
+SS_MISSING_WARNED=0
+warn_ss_missing() {
+    # ss 是基础依赖（preflight/apt 都会装 iproute2）；缺失时
+    # 不用 /dev/tcp 回退（只探 127.0.0.1、会误判绑外部 IP 的
+    # 监听且会真连目标服务），明示无法准确查占用。
+    [ "${SS_MISSING_WARNED}" -eq 1 ] && return 0
+    SS_MISSING_WARNED=1
+    warn "缺少 ss（iproute2），无法准确检查端口占用；请先 apt-get install -y iproute2。"
+}
+
 port_in_use() {
     local port="$1"
-    if command -v ss >/dev/null 2>&1; then
-        ss -tlnH 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]${port}\$"
-        return $?
+    if ! command -v ss >/dev/null 2>&1; then
+        warn_ss_missing
+        return 1
     fi
-    if (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
-        exec 3>&- 3<&-
-        return 0
-    fi
-    return 1
+    ss -tlnH 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]${port}\$"
 }
 
 udp_port_in_use() {
     local port="$1"
-    if command -v ss >/dev/null 2>&1; then
-        ss -ulnH 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]${port}\$"
-        return $?
+    if ! command -v ss >/dev/null 2>&1; then
+        warn_ss_missing
+        return 1
     fi
-    return 1
+    ss -ulnH 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]${port}\$"
 }
 
 port_occupant() {
@@ -858,12 +1004,12 @@ validate_outbound_name() {
 }
 
 outbound_names() {
-    local f
     [ -d "${OUTBOUNDS_DIR}" ] || return 0
-    for f in "${OUTBOUNDS_DIR}"/*.json; do
-        [ -e "${f}" ] || continue
-        basename "${f}" .json
-    done | sort
+    ( set +f
+      for f in "${OUTBOUNDS_DIR}"/*.json; do
+          [ -e "${f}" ] || continue
+          basename "${f}" .json
+      done ) | sort
 }
 
 all_outbound_names() {
@@ -1120,52 +1266,211 @@ reset_credential_fields() {
     gen_credentials "${name}"
 }
 
+ipv6_expand_groups() {
+    # 输出展开后的 8 组十进制数（空格分隔）；非法返回 1。
+    # ::ffff:7f00:1、0:0:0:0:0:ffff:127.0.0.1 等展开/十六进制
+    # 形式都先规范化再判段，字符串前缀匹配会被这些形式绕过。
+    local addr="$1" left="" right="" part
+    validate_ipv6 "${addr}" || return 1
+    addr="$(printf '%s' "${addr}" | tr 'A-Z' 'a-z')"
+    case "${addr}" in
+        *.*)
+            local v4="${addr##*:}" o1 o2 o3 o4
+            IFS=. read -r o1 o2 o3 o4 <<EOF_V4
+${v4}
+EOF_V4
+            addr="$(printf '%s:%x:%x' "${addr%:*}" \
+                $((o1 * 256 + o2)) $((o3 * 256 + o4)))"
+            ;;
+    esac
+    local groups=() left_groups=() right_groups=()
+    case "${addr}" in
+        *::*)
+            left="${addr%%::*}"; right="${addr##*::}"
+            if [ -n "${left}" ]; then
+                local IFS=':'
+                for part in ${left}; do left_groups+=("${part}"); done
+                unset IFS
+            fi
+            if [ -n "${right}" ]; then
+                local IFS=':'
+                for part in ${right}; do right_groups+=("${part}"); done
+                unset IFS
+            fi
+            local fill=$((8 - ${#left_groups[@]} - ${#right_groups[@]})) i
+            [ "${fill}" -ge 1 ] || return 1
+            groups=("${left_groups[@]:-}")
+            [ "${#left_groups[@]}" -eq 0 ] && groups=()
+            for ((i = 0; i < fill; i++)); do groups+=("0"); done
+            groups+=("${right_groups[@]:-}")
+            [ "${#right_groups[@]}" -eq 0 ] && groups=("${groups[@]:0:8}")
+            ;;
+        *)
+            local IFS=':'
+            for part in ${addr}; do groups+=("${part}"); done
+            unset IFS
+            ;;
+    esac
+    [ "${#groups[@]}" -eq 8 ] || return 1
+    local out="" g
+    for g in "${groups[@]}"; do
+        [ -n "${g}" ] || g="0"
+        out="${out:+${out} }$((16#${g}))"
+    done
+    printf '%s' "${out}"
+}
+
+is_private_ipv4_octets() {
+    # $1..$4 十进制八位组。私网/环回/链路本地/CGNAT/保留
+    # （不含 TEST-NET 文档段，示例与测试夹具常用，不误报）。
+    local o1="$1" o2="$2"
+    case "${o1}" in
+        0|10|127) return 0 ;;
+        100) [ "${o2}" -ge 64 ] && [ "${o2}" -le 127 ] && return 0 ;;
+        169) [ "${o2}" -eq 254 ] && return 0 ;;
+        172) [ "${o2}" -ge 16 ] && [ "${o2}" -le 31 ] && return 0 ;;
+        192)
+            [ "${o2}" -eq 168 ] && return 0
+            [ "${o2}" -eq 0 ] && return 0
+            ;;
+        # 198.18/15 是基准段兼常见 fake-ip 池，域名解析常落
+        # 这里，不算私网误报（直连目的地仍被路由拦截）
+        224|225|226|227|228|229|230|231|232|233|234|235|236|237|238|239|240|241|242|243|244|245|246|247|248|249|250|251|252|253|254|255)
+            return 0 ;;
+    esac
+    return 1
+}
+
 is_private_ip() {
-    # 私网/环回/链路本地/CGNAT/保留（不含 TEST-NET 文档段，
-    # 示例与测试夹具常用 203.0.113.x，不误报）。IPv4 + IPv6。
+    # 私网/环回/链路本地/CGNAT/保留。IPv4 + IPv6（规范化后
+    # 判段，含 mapped/compatible/translated/6to4 内嵌 IPv4）。
     local ip="$1"
     case "${ip}" in
         *:*)
-            local low
-            low="$(printf '%s' "${ip}" | tr 'A-Z' 'a-z')"
-            case "${low}" in
-                ::1|::|fe8*:*|fe9*:*|fea*:*|feb*:*|fc*:*|fd*:*|ff*:*) return 0 ;;
-                ::ffff:*)
-                    local v4="${low##*:}"
-                    # ::ffff:127.0.0.1 形式；十六进制形式粗判私网段
-                    case "${v4}" in
-                        *.*.*.*) is_private_ip "${v4}" && return 0 ;;
-                        7f*|a00:*|a9fe:*|ac1[0-9a-f]:*|c0a8:*|644[0-9a-f]:*) return 0 ;;
-                    esac
-                    ;;
-                64:ff9b:*) return 0 ;;
-            esac
+            local groups g1 g2 g3 g4 g5 g6 g7 g8
+            groups="$(ipv6_expand_groups "${ip}")" || return 1
+            read -r g1 g2 g3 g4 g5 g6 g7 g8 <<EOF_G
+${groups}
+EOF_G
+            # :: / ::1 / ::a.b.c.d compatible 形式内嵌 IPv4
+            if [ "${g1}${g2}${g3}${g4}${g5}${g6}" = "000000" ]; then
+                if [ "${g7}" -eq 0 ] && [ "${g8}" -le 1 ]; then
+                    return 0
+                fi
+                is_private_ipv4_octets $((g7 / 256)) $((g7 % 256)) \
+                    $((g8 / 256)) $((g8 % 256)) && return 0
+                [ "${g7}" -eq 0 ] && return 0
+            fi
+            # ::ffff:a.b.c.d mapped（含 ::ffff:7f00:1 十六进制）
+            if [ "${g1}${g2}${g3}${g4}${g5}" = "00000" ] \
+                && [ "${g6}" -eq 65535 ]; then
+                is_private_ipv4_octets $((g7 / 256)) $((g7 % 256)) \
+                    $((g8 / 256)) $((g8 % 256))
+                return $?
+            fi
+            # ::ffff:0:a.b.c.d IPv4-translated (SIIT)
+            if [ "${g1}${g2}${g3}${g4}" = "0000" ] \
+                && [ "${g5}" -eq 65535 ] && [ "${g6}" -eq 0 ]; then
+                is_private_ipv4_octets $((g7 / 256)) $((g7 % 256)) \
+                    $((g8 / 256)) $((g8 % 256))
+                return $?
+            fi
+            # fe80::/10 链路本地、fc00::/7 ULA、ff00::/8 组播
+            [ $((g1 & 65472)) -eq 65152 ] && return 0
+            [ $((g1 & 65024)) -eq 64512 ] && return 0
+            [ $((g1 / 256)) -eq 255 ] && return 0
+            # 100::/64 discard-only
+            if [ "${g1}" -eq 256 ] && [ "${g2}${g3}${g4}" = "000" ]; then
+                return 0
+            fi
+            # 64:ff9b::/96 NAT64、64:ff9b:1::/48 本地 NAT64：
+            # 内嵌地址可指向私网，保守按危险处理
+            if [ "${g1}" -eq 100 ] && [ "${g2}" -eq 65435 ]; then
+                if [ "${g3}${g4}${g5}${g6}" = "0000" ] \
+                    || [ "${g3}" -eq 1 ]; then
+                    return 0
+                fi
+            fi
+            # 2002::/16 6to4：内嵌 IPv4 在第 2/3 组
+            if [ "${g1}" -eq 8194 ]; then
+                is_private_ipv4_octets $((g2 / 256)) $((g2 % 256)) \
+                    $((g3 / 256)) $((g3 % 256)) && return 0
+            fi
+            # 2001:0000::/32 Teredo：服务器/映射地址可指向内网
+            if [ "${g1}" -eq 8193 ] && [ "${g2}" -eq 0 ]; then
+                return 0
+            fi
             return 1
             ;;
         *.*.*.*)
+            validate_ipv4 "${ip}" || return 1
             local o1 o2 o3 o4
             IFS=. read -r o1 o2 o3 o4 <<EOF_IP
 ${ip}
 EOF_IP
-            case "${o1}${o2}${o3}${o4}" in *[!0-9]*|'') return 1 ;; esac
-            case "${o1}" in
-                0|10|127) return 0 ;;
-                100) [ "${o2}" -ge 64 ] && [ "${o2}" -le 127 ] && return 0 ;;
-                169) [ "${o2}" -eq 254 ] && return 0 ;;
-                172) [ "${o2}" -ge 16 ] && [ "${o2}" -le 31 ] && return 0 ;;
-                192)
-                    [ "${o2}" -eq 168 ] && return 0
-                    [ "${o2}" -eq 0 ] && return 0
-                    ;;
-                # 198.18/15 是基准段兼常见 fake-ip 池，域名解析
-                # 常落这里，不算私网误报（直连目的地仍被路由拦截）
-                224|225|226|227|228|229|230|231|232|233|234|235|236|237|238|239|240|241|242|243|244|245|246|247|248|249|250|251|252|253|254|255)
-                    return 0 ;;
-            esac
-            return 1
+            is_private_ipv4_octets "${o1}" "${o2}" "${o3}" "${o4}"
+            return $?
             ;;
     esac
     return 1
+}
+
+nonstandard_ipv4_private() {
+    # inet_aton 式非标准 IPv4 字面量（127.1、2130706433、
+    # 0x7f000001、0177.0.0.1）：部分解析器会当 IP 用。
+    # 能解出且为私网返回 0；非此形式/公网返回 1。
+    local host="$1" part val
+    case "${host}" in
+        ''|*[!0-9a-fA-FxX.]*) return 1 ;;
+        *[a-zA-Z]*)
+            case "${host}" in
+                0[xX]*|*.0[xX]*) ;;
+                *) return 1 ;;
+            esac
+            ;;
+    esac
+    local parts=() vals=()
+    local IFS='.'
+    for part in ${host}; do parts+=("${part}"); done
+    unset IFS
+    [ "${#parts[@]}" -ge 1 ] && [ "${#parts[@]}" -le 4 ] || return 1
+    for part in "${parts[@]}"; do
+        case "${part}" in
+            0[xX]*)
+                case "${part#0[xX]}" in ''|*[!0-9a-fA-F]*) return 1 ;; esac
+                val=$((16#${part#0[xX]})) ;;
+            0?*)
+                case "${part}" in *[!0-7]*) return 1 ;; esac
+                val=$((8#${part})) ;;
+            ''|*[!0-9]*) return 1 ;;
+            *) val=$((10#${part})) ;;
+        esac
+        vals+=("${val}")
+    done
+    local o1 o2 o3 o4 n="${#vals[@]}"
+    case "${n}" in
+        1)
+            [ "${vals[0]}" -le 4294967295 ] || return 1
+            o1=$((vals[0] / 16777216)); o2=$(((vals[0] / 65536) % 256))
+            o3=$(((vals[0] / 256) % 256)); o4=$((vals[0] % 256)) ;;
+        2)
+            [ "${vals[0]}" -le 255 ] && [ "${vals[1]}" -le 16777215 ] || return 1
+            o1="${vals[0]}"; o2=$((vals[1] / 65536))
+            o3=$(((vals[1] / 256) % 256)); o4=$((vals[1] % 256)) ;;
+        3)
+            [ "${vals[0]}" -le 255 ] && [ "${vals[1]}" -le 255 ] \
+                && [ "${vals[2]}" -le 65535 ] || return 1
+            o1="${vals[0]}"; o2="${vals[1]}"
+            o3=$((vals[2] / 256)); o4=$((vals[2] % 256)) ;;
+        4)
+            for val in "${vals[@]}"; do [ "${val}" -le 255 ] || return 1; done
+            o1="${vals[0]}"; o2="${vals[1]}"; o3="${vals[2]}"; o4="${vals[3]}" ;;
+    esac
+    # 标准四段十进制已由 is_private_ip 处理，这里只补非标准形式
+    if [ "${n}" -eq 4 ] && validate_ipv4 "${host}"; then
+        return 1
+    fi
+    is_private_ipv4_octets "${o1}" "${o2}" "${o3}" "${o4}"
 }
 
 outbound_json_dangers() {
@@ -1204,11 +1509,80 @@ outbound_json_dangers() {
            or . == "inet6_bind_address" or . == "routing_mark"
            or . == "domain_resolver" or . == "fallback_address")
          | "\(.)（本机网络/解析字段）"),
+        (if (.system_interface // false) == true
+         then "system_interface=true（创建系统 TUN 接口并改本机路由）" else empty end),
+        (if ((.interface_name // "") | type == "string" and length > 0)
+         then "interface_name（指定本机网络接口名）" else empty end),
+        (if has("listen_port")
+         then "listen_port（在本机监听端口，如 WireGuard endpoint）" else empty end),
+        (if ((.plugin // "") | type == "string" and length > 0)
+         then "plugin（Shadowsocks 插件会执行本机外部程序）" else empty end),
+        (if has("plugin_opts") and ((.plugin // "") == "")
+         then "plugin_opts（插件参数，配合 plugin 执行外部程序）" else empty end),
+        (if ((.tls.key // "") | type == "string" and length > 0)
+         then "tls.key（内嵌客户端私钥）" else empty end),
+        (if ((.private_key // "") | type == "string" and length > 0)
+            and .type == "ssh"
+         then "private_key（SSH 内嵌私钥）" else empty end),
+        # WireGuard peers.allowed_ips 含私网段（全量 0.0.0.0/0 与
+        # ::/0 是 WG 出站本义，不报）：经 peer 可达对方内网
+        ((.peers // [])[]? | (.allowed_ips // [])[]?
+         | select(type == "string")
+         | select(. != "0.0.0.0/0" and . != "::/0")
+         | select(test("^(10\\.|127\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|169\\.254\\.|100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\.|::1(/|$)|fe[89ab][0-9a-f]:|f[cd][0-9a-f]{2}:)"; "i"))
+         | "peers.allowed_ips=\(.)（经 WireGuard peer 可达私网段）"),
         (keys[] | select(. as $k | known_top | index($k) | not)
          | "未知顶层字段 \(.)（不默默透传进配置）"),
         ((.tls // {}) | if type == "object" then
            (keys[] | select(. as $k | known_tls | index($k) | not)
             | "未知 tls 字段 tls.\(.)")
+         else empty end),
+        # 嵌套对象未知字段同样不默默透传（transport/obfs/
+        # multiplex/handshake/peers/tls.reality/tls.utls/tls.ech）
+        ((.transport // {}) | if type == "object" then
+           (keys[] | select(. as $k |
+              ["type","path","host","headers","service_name",
+               "idle_timeout","ping_timeout","permit_without_stream",
+               "max_early_data","early_data_header_name"] | index($k) | not)
+            | "未知 transport 字段 transport.\(.)")
+         else empty end),
+        ((.obfs // {}) | if type == "object" then
+           (keys[] | select(. as $k | ["type","password"] | index($k) | not)
+            | "未知 obfs 字段 obfs.\(.)")
+         else empty end),
+        ((.multiplex // {}) | if type == "object" then
+           (keys[] | select(. as $k |
+              ["enabled","protocol","max_connections","min_streams",
+               "max_streams","padding","brutal"] | index($k) | not)
+            | "未知 multiplex 字段 multiplex.\(.)")
+         else empty end),
+        ((.handshake // {}) | if type == "object" then
+           (keys[] | select(. as $k |
+              ["server","server_port","version"] | index($k) | not)
+            | "未知 handshake 字段 handshake.\(.)")
+         else empty end),
+        ((.peers // [])[]? | if type == "object" then
+           (keys[] | select(. as $k |
+              ["address","port","public_key","pre_shared_key",
+               "allowed_ips","persistent_keepalive_interval","reserved"]
+              | index($k) | not)
+            | "未知 peers 字段 peers.\(.)")
+         else empty end),
+        ((.tls.reality // {}) | if type == "object" then
+           (keys[] | select(. as $k |
+              ["enabled","public_key","short_id"] | index($k) | not)
+            | "未知 tls.reality 字段 tls.reality.\(.)")
+         else empty end),
+        ((.tls.utls // {}) | if type == "object" then
+           (keys[] | select(. as $k |
+              ["enabled","fingerprint"] | index($k) | not)
+            | "未知 tls.utls 字段 tls.utls.\(.)")
+         else empty end),
+        ((.tls.ech // {}) | if type == "object" then
+           (keys[] | select(. as $k |
+              ["enabled","config","config_path","query_server_name"]
+              | index($k) | not)
+            | "未知 tls.ech 字段 tls.ech.\(.)")
          else empty end)
     ' "${file}" 2>/dev/null | sort -u
     local server
@@ -1220,7 +1594,9 @@ outbound_json_dangers() {
             localhost|*.localhost|*.local|*.internal|*.lan|*.home.arpa)
                 printf 'server=%s（内网域名）\n' "${host}" ;;
             *)
-                if is_private_ip "${host}"; then
+                host="${host#[}"; host="${host%]}"
+                if is_private_ip "${host}" \
+                    || nonstandard_ipv4_private "${host}"; then
                     printf 'server=%s（私网/保留 IP）\n' "${host}"
                 elif validate_hostname "${host}" 2>/dev/null; then
                     local resolved
@@ -1257,47 +1633,99 @@ confirm_outbound_dangers() {
     elif [ -t 0 ]; then
         local yn=0
         ask_yes_no "确认仍要使用这条出站（含上述危险字段）？" n >&2 || yn=$?
-        [ "${yn}" -eq 0 ] || die "已取消：outbound JSON 危险字段未确认。"
+        if [ "${yn}" -ne 0 ]; then
+            printf '错误: 已取消：outbound JSON 危险字段未确认。\n' >&2
+            return 1
+        fi
     else
-        die "outbound JSON 含危险字段（见上），非交互运行须加 --yes 明示确认，或改用不含危险字段的 JSON。"
+        printf '错误: outbound JSON 含危险字段（见上），非交互运行须加 --yes 明示确认，或改用不含危险字段的 JSON。\n' >&2
+        return 1
     fi
     [ -n "${hash}" ] && DANGER_CONFIRMED_HASHES="${DANGER_CONFIRMED_HASHES}${hash} "
     return 0
 }
 
+VALIDATED_OUTBOUND_TYPE=""
 validate_outbound_json() {
+    # 成功输出 type 到 stdout（命令替换调用方用），同时写
+    # VALIDATED_OUTBOUND_TYPE：交互调用方直接调用（不捕获）时
+    # 危险清单/y-n 确认走 stderr 直达终端，且确认记录
+    # DANGER_CONFIRMED_HASHES 留在本进程不重复问。
+    # 失败只报错返回 1 不 die：交互调用方要重输/跳过而非退出
+    # 整个安装；非交互调用方须显式 || die（set -e 在菜单子
+    # shell 里被抑制，不能靠它兜底）。
     local file="$1"
-    command -v jq >/dev/null 2>&1 || die "缺少 jq，无法校验 JSON。"
+    command -v jq >/dev/null 2>&1 \
+        || { printf '错误: 缺少 jq，无法校验 JSON。\n' >&2; return 1; }
     jq -e 'type == "object"' "${file}" >/dev/null 2>&1 \
-        || die "${file} 不是合法的 JSON 对象。应提供单个 sing-box outbound 对象，如 {\"type\":\"shadowsocks\",\"server\":\"203.0.113.1\",\"server_port\":23456,\"method\":\"2022-blake3-aes-128-gcm\",\"password\":\"...\"}。"
+        || { printf '错误: %s 不是合法的 JSON 对象。应提供单个 sing-box outbound 对象，如 {"type":"shadowsocks","server":"203.0.113.1","server_port":23456,"method":"2022-blake3-aes-128-gcm","password":"..."}。\n' "${file}" >&2; return 1; }
+    # 字段类型严格校验：数字/布尔/对象不静默转字符串降级
+    # （如 server_port:"443"、uuid:123、tls:"yes" 进 sing-box
+    # 只会启动失败或语义被改，必须当场明确报错）。
+    local type_err
+    type_err="$(jq -r '
+      [ (if has("type") and (.type | type != "string")
+         then "type 应为字符串" else empty end),
+        (if has("server") and (.server | type != "string")
+         then "server 应为字符串" else empty end),
+        (if has("server_port") and ((.server_port | type != "number")
+             or (.server_port != (.server_port | floor)))
+         then "server_port 应为整数数字（不要加引号）" else empty end),
+        (if has("tls") and (.tls | type != "object")
+         then "tls 应为对象" else empty end),
+        (if has("transport") and (.transport | type != "object")
+         then "transport 应为对象" else empty end),
+        (if has("detour") and (.detour | type != "string")
+         then "detour 应为字符串" else empty end),
+        (["uuid","password","method","username","flow","plugin",
+          "system_interface","interface_name"][] as $k
+         | if has($k) and $k != "system_interface"
+              and (.[$k] | type != "string")
+           then "\($k) 应为字符串" else empty end),
+        (if has("system_interface")
+            and (.system_interface | type != "boolean")
+         then "system_interface 应为布尔值" else empty end),
+        (if has("listen_port") and ((.listen_port | type != "number")
+             or (.listen_port != (.listen_port | floor)))
+         then "listen_port 应为整数数字" else empty end),
+        (if has("peers") and (.peers | type != "array")
+         then "peers 应为数组" else empty end)
+      ] | .[0] // ""' "${file}" 2>/dev/null)"
+    if [ -n "${type_err}" ]; then
+        printf '错误: outbound JSON 字段类型不合法: %s。\n' "${type_err}" >&2
+        return 1
+    fi
     local otype server server_port
     otype="$(jq -r '.type // ""' "${file}")"
     case "${otype}" in
         shadowsocks|anytls|vless|vmess|trojan|hysteria2|hysteria|tuic|socks|http|wireguard|ssh|naive|shadowtls) ;;
-        '') die "outbound JSON 缺少 type 字段。" ;;
-        *) die "不支持的 outbound type: ${otype}。" ;;
+        '') printf '错误: outbound JSON 缺少 type 字段。\n' >&2; return 1 ;;
+        *) printf '错误: 不支持的 outbound type: %s。\n' "${otype}" >&2; return 1 ;;
     esac
     server="$(jq -r '.server // ""' "${file}")"
     server_port="$(jq -r '.server_port // ""' "${file}")"
     if [ "${otype}" != "wireguard" ]; then
-        [ -n "${server}" ] || die "outbound JSON 缺少 server 字段。"
+        [ -n "${server}" ] \
+            || { printf '错误: outbound JSON 缺少 server 字段。\n' >&2; return 1; }
         validate_port "${server_port}" \
-            || die "outbound JSON 的 server_port 不合法: ${server_port:-空}。"
+            || { printf '错误: outbound JSON 的 server_port 不合法: %s。\n' "${server_port:-空}" >&2; return 1; }
     fi
     case "${otype}" in
         shadowsocks)
-            jq -e '.method and .password' "${file}" >/dev/null \
-                || die "shadowsocks outbound 需要 method 与 password 字段。" ;;
+            jq -e '(.method|type=="string" and length>0) and (.password|type=="string" and length>0)' "${file}" >/dev/null \
+                || { printf '错误: shadowsocks outbound 需要 method 与 password 字段。\n' >&2; return 1; } ;;
         vless|vmess)
-            jq -e '.uuid' "${file}" >/dev/null \
-                || die "${otype} outbound 需要 uuid 字段。" ;;
+            jq -e '(.uuid|type=="string" and length>0)' "${file}" >/dev/null \
+                || { printf '错误: %s outbound 需要 uuid 字段。\n' "${otype}" >&2; return 1; } ;;
         anytls|trojan|hysteria2|tuic)
-            jq -e '.password' "${file}" >/dev/null \
-                || die "${otype} outbound 需要 password 字段。" ;;
+            jq -e '(.password|type=="string" and length>0)' "${file}" >/dev/null \
+                || { printf '错误: %s outbound 需要 password 字段。\n' "${otype}" >&2; return 1; } ;;
     esac
     local dangers
     dangers="$(outbound_json_dangers "${file}")"
-    [ -z "${dangers}" ] || confirm_outbound_dangers "${file}" "${dangers}"
+    [ -z "${dangers}" ] || confirm_outbound_dangers "${file}" "${dangers}" \
+        || return 1
+    VALIDATED_OUTBOUND_TYPE="${otype}"
     printf '%s' "${otype}"
 }
 
@@ -1442,6 +1870,29 @@ parse_vmess_link() {
     if [ -z "${json}" ] || ! printf '%s' "${json}" | jq -e 'type == "object"' >/dev/null 2>&1; then
         printf 'vmess:// 链接不是合法的 base64 JSON。\n' >&2; return 1
     fi
+    # 字段类型严格校验：tls:true / tls:1 / net:123 等非字符串
+    # 绝不静默按无 TLS/默认传输降级（降级会把加密连接变明文），
+    # 当场明确报错拒绝。port/aid 允许字符串或整数数字（常见）。
+    local type_err
+    type_err="$(printf '%s' "${json}" | jq -r '
+      [ (["add","id","net","host","path","tls","sni","fp","alpn",
+          "scy","ps","type"][] as $k
+         | if has($k) and (.[$k] | type != "string")
+           then "\($k) 应为字符串（实际 \(.[$k] | type)）" else empty end),
+        (["port","aid"][] as $k
+         | if has($k) and ((.[$k] | type) != "string"
+               and ((.[$k] | type) != "number"
+                    or .[$k] != (.[$k] | floor)))
+           then "\($k) 应为字符串或整数" else empty end),
+        (if has("v") and ((.v | type) != "string"
+               and (.v | type) != "number")
+         then "v 应为字符串或数字" else empty end)
+      ] | .[0] // ""' 2>/dev/null)"
+    if [ -n "${type_err}" ]; then
+        printf 'vmess:// 链接字段类型不合法: %s，已拒绝（不静默降级）。\n' \
+            "${type_err}" >&2
+        return 1
+    fi
     local add port id aid net host path tls sni fp alpn scy ps
     add="$(printf '%s' "${json}" | jq -r '.add // ""')"
     port="$(printf '%s' "${json}" | jq -r '.port // ""')"
@@ -1464,7 +1915,29 @@ parse_vmess_link() {
         printf 'vmess:// 链接端口不合法: %s。\n' "${port}" >&2; return 1
     fi
     port="$(normalize_port "${port}")"
-    case "${aid}" in ''|*[!0-9]*) aid=0 ;; esac
+    case "${aid}" in
+        ''|*[!0-9]*)
+            printf 'vmess:// 链接 aid 不合法: %s（应为非负整数）。\n' "${aid}" >&2
+            return 1 ;;
+    esac
+    aid="$(normalize_port "${aid}")"
+    case "${tls}" in
+        ''|none|tls) ;;
+        *)
+            printf 'vmess:// 链接 tls 不合法: %s（只允许 tls/none/空，不静默按无 TLS 处理）。\n' "${tls}" >&2
+            return 1 ;;
+    esac
+    case "${scy}" in
+        auto|aes-128-gcm|chacha20-poly1305|none|zero) ;;
+        *)
+            printf 'vmess:// 链接 scy 不合法: %s（可选 auto/aes-128-gcm/chacha20-poly1305/none/zero）。\n' "${scy}" >&2
+            return 1 ;;
+    esac
+    if ! validate_ipv4 "${add}" && ! validate_ipv6 "${add}" \
+        && ! validate_hostname "${add}"; then
+        printf 'vmess:// 链接服务器地址不合法: %s。\n' "${add}" >&2
+        return 1
+    fi
     local transport=""
     case "${net}" in
         tcp|ws|grpc|httpupgrade|http|h2)
@@ -1691,9 +2164,34 @@ parse_outbound_link() {
             q_sid="$(query_param "${query}" sid shortId)"
             q_enc="$(query_param "${query}" encryption | tr 'A-Z' 'a-z')"
             q_insecure=0
-            if link_truthy "$(query_param "${query}" insecure allowInsecure allow_insecure)"; then
-                q_insecure=1
+            local insecure_raw
+            insecure_raw="$(query_param "${query}" insecure allowInsecure allow_insecure)"
+            if [ -n "${insecure_raw}" ]; then
+                if link_truthy "${insecure_raw}"; then
+                    q_insecure=1
+                else
+                    case "$(printf '%s' "${insecure_raw}" | tr 'A-Z' 'a-z')" in
+                        0|false|no) ;;
+                        *)
+                            printf '%s:// insecure 参数不合法: %s（只允许 1/0/true/false，不静默忽略）。\n' \
+                                "${scheme}" "${insecure_raw}" >&2
+                            return 1 ;;
+                    esac
+                fi
             fi
+            # trojan/hy2/tuic/anytls 本身即 TLS：security=none 等
+            # 与协议矛盾的值不静默忽略（会误以为明文或降级）。
+            case "${scheme}" in
+                trojan|hysteria2|hy2|tuic|anytls)
+                    case "${q_security}" in
+                        ''|tls) ;;
+                        *)
+                            printf '%s:// 不支持的 security: %s（该协议固定 TLS）。\n' \
+                                "${scheme}" "${q_security}" >&2
+                            return 1 ;;
+                    esac
+                    ;;
+            esac
             [ -n "${q_sni}" ] || q_sni="${q_host}"
             local transport="" tls_json="null"
             case "${scheme}" in
@@ -1721,6 +2219,12 @@ parse_outbound_link() {
                             tls_json="$(build_tls_json "${q_sni}" "${q_fp:-chrome}" "${q_alpn}" 0 "${q_pbk}" "${q_sid}")" ;;
                         *)
                             printf 'vless:// 不支持的 security: %s。\n' "${q_security}" >&2
+                            return 1 ;;
+                    esac
+                    case "${q_flow}" in
+                        ''|xtls-rprx-vision) ;;
+                        *)
+                            printf 'vless:// 不支持的 flow: %s（仅 xtls-rprx-vision）。\n' "${q_flow}" >&2
                             return 1 ;;
                     esac
                     local uuid
@@ -1764,6 +2268,10 @@ parse_outbound_link() {
                     fi
                     obfs="$(query_param "${query}" obfs | tr 'A-Z' 'a-z')"
                     obfs_pw="$(query_param "${query}" obfs-password obfs_password obfsPassword)"
+                    if [ -n "${obfs}" ] && [ -z "${obfs_pw}" ]; then
+                        printf 'hysteria2:// obfs=%s 缺少 obfs-password。\n' "${obfs}" >&2
+                        return 1
+                    fi
                     if [ -n "${obfs}" ] && [ "${obfs}" != "salamander" ]; then
                         printf 'hysteria2:// 不支持的 obfs: %s（仅 salamander）。\n' "${obfs}" >&2
                         return 1
@@ -1794,6 +2302,14 @@ parse_outbound_link() {
                         || { printf 'tuic:// 链接缺少 uuid 或密码。\n' >&2; return 1; }
                     cc="$(query_param "${query}" congestion_control congestion-control congestionControl)"
                     urm="$(query_param "${query}" udp_relay_mode udp-relay-mode udpRelayMode)"
+                    case "${cc}" in
+                        ''|cubic|new_reno|bbr) ;;
+                        *) printf 'tuic:// congestion_control 不合法: %s。\n' "${cc}" >&2; return 1 ;;
+                    esac
+                    case "${urm}" in
+                        ''|native|quic) ;;
+                        *) printf 'tuic:// udp_relay_mode 不合法: %s。\n' "${urm}" >&2; return 1 ;;
+                    esac
                     tls_json="$(build_tls_json "${q_sni}" "" "${q_alpn:-h3}" "${q_insecure}" "" "")"
                     LINK_OUTBOUND_TYPE="tuic"
                     SB_LINK_UUID="${uuid}" SB_LINK_PASSWORD="${password}" \
@@ -2134,21 +2650,31 @@ remove_managed_dir() {
     # 有外来文件则保留并警告（预存目录不被整体 rm -rf）。
     local dir="$1"; shift
     [ -d "${dir}" ] || return 0
-    case "${dir}" in */singbox-lite|*/singbox-lite-cert-backup|*/bin|*/acme) ;;
+    # 白名单须含全部受管目录：etc/opt/web/log/cache 以 singbox-lite
+    # 结尾，另有 bin、acme、outbounds、credentials 子目录与证书
+    # 备份目录。漏一个（如 outbounds）卸载/回滚就会中途失败留残留。
+    case "${dir}" in
+        */singbox-lite|*/singbox-lite-cert-backup|*/bin|*/acme|\
+        */outbounds|*/credentials) ;;
         *) warn "路径异常，拒绝删除: ${dir}"; return 1 ;;
     esac
     if [ -e "${dir}/${MANAGED_MARKER}" ]; then
         rm -rf "${dir}"
         return 0
     fi
-    local entry f
+    local entry
     for entry in "$@"; do
-        case "${entry}" in /*|*..*) continue ;; esac
+        # 已知条目只允许单层相对名：含 / 或 .. 的一律跳过，
+        # 防条目本身把删除范围扩到目录外。
+        case "${entry}" in /*|*/*|*..*) continue ;; esac
         case "${entry}" in
-            *'*'*)
-                for f in "${dir}"/${entry}; do
-                    [ -e "${f}" ] && rm -rf "${f}"
-                done ;;
+            *'*'*|*'?'*|*'['*)
+                # 意向 glob：子 shell 局部开 glob（全局 set -f）。
+                ( set +f
+                  for f in "${dir}"/${entry}; do
+                      [ -e "${f}" ] || [ -L "${f}" ] || continue
+                      rm -rf "${f}"
+                  done ) ;;
             *) rm -rf "${dir:?}/${entry}" ;;
         esac
     done
@@ -2162,19 +2688,40 @@ remove_managed_dir() {
 
 remove_install_dirs() {
     # 回滚/卸载共用：逐目录按标记删除；子目录先按各自标记删，
-    # 预存父目录里的外来子目录不被连带整体删。
-    remove_managed_dir "${OPT_DIR}/bin" sing-box
-    remove_managed_dir "${ACME_HOME}" acme.sh account.conf ca
-    remove_managed_dir "${OPT_DIR}" install.sh bin acme
-    remove_managed_dir "${OUTBOUNDS_DIR}" '*.json'
-    remove_managed_dir "${CREDENTIALS_DIR}" '*.json' 
-    remove_managed_dir "${ETC_DIR}" env config.json nginx.conf \
+    # 预存父目录里的外来子目录不被连带整体删。单个目录失败不
+    # 中断其余目录（否则中途 abort 留凭据/服务用户残留且重试
+    # 死循环）：全部尝试完汇总失败并返回 1，调用方继续收尾
+    # （删服务用户等）后明示。
+    local failures=""
+    remove_managed_dir "${OPT_DIR}/bin" sing-box \
+        || failures="${failures} ${OPT_DIR}/bin"
+    remove_managed_dir "${ACME_HOME}" acme.sh account.conf ca \
+        dnsapi deploy notify \
+        || failures="${failures} ${ACME_HOME}"
+    remove_managed_dir "${OPT_DIR}" install.sh bin acme \
+        || failures="${failures} ${OPT_DIR}"
+    remove_managed_dir "${OUTBOUNDS_DIR}" '*.json' \
+        || failures="${failures} ${OUTBOUNDS_DIR}"
+    remove_managed_dir "${CREDENTIALS_DIR}" '*.json' \
+        || failures="${failures} ${CREDENTIALS_DIR}"
+    remove_managed_dir "${ETC_DIR}" env env.tmp config.json nginx.conf \
         cert.pem key.pem camo-cert.pem camo-key.pem nodes.txt \
-        ddns-status renew-status warp.json outbounds credentials
-    remove_managed_dir "${WEB_ROOT}" index.html login.html \
-        announcements.html systems.html help.html 404.html
-    remove_managed_dir "${LOG_DIR}" nginx-access.log nginx-error.log
-    remove_managed_dir "${CACHE_DIR}" client_body proxy fastcgi uwsgi scgi
+        nodes.txt.tmp ddns-status renew-status warp.json warp.json.tmp \
+        outbounds credentials \
+        || failures="${failures} ${ETC_DIR}"
+    remove_managed_dir "${WEB_ROOT}" index.html notice.html \
+        systems.html help.html 404.html login.html announcements.html \
+        || failures="${failures} ${WEB_ROOT}"
+    remove_managed_dir "${LOG_DIR}" 'nginx-*.log*' \
+        nginx-access.log nginx-error.log \
+        || failures="${failures} ${LOG_DIR}"
+    remove_managed_dir "${CACHE_DIR}" client_body proxy fastcgi uwsgi scgi \
+        || failures="${failures} ${CACHE_DIR}"
+    if [ -n "${failures}" ]; then
+        warn "以下受管目录未能删除:${failures}。请手动检查后删除（其中可能含凭据）。"
+        return 1
+    fi
+    return 0
 }
 
 key_needs_service_user() {
@@ -2216,9 +2763,10 @@ ensure_dir_perms() {
              "${DDNS_STATUS_PATH}" "${RENEW_STATUS_PATH}"; do
         [ -f "${f}" ] && chmod 600 "${f}" 2>/dev/null || true
     done
-    for f in "${OUTBOUNDS_DIR}"/*.json "${CREDENTIALS_DIR}"/*.json; do
-        [ -e "${f}" ] && chmod 600 "${f}" 2>/dev/null || true
-    done
+    ( set +f
+      for f in "${OUTBOUNDS_DIR}"/*.json "${CREDENTIALS_DIR}"/*.json; do
+          [ -e "${f}" ] && chmod 600 "${f}" 2>/dev/null || true
+      done )
     [ -f "${CONFIG_PATH}" ] && chmod 600 "${CONFIG_PATH}" 2>/dev/null || true
     [ -f "${OPT_DIR}/install.sh" ] && chmod 700 "${OPT_DIR}/install.sh" 2>/dev/null || true
     ensure_singbox_key_perms
@@ -2260,14 +2808,14 @@ ensure_log_perms() {
     if getent group www-data >/dev/null 2>&1; then
         chgrp www-data "${LOG_DIR}" 2>/dev/null || true
     fi
-    local f
-    for f in "${LOG_DIR}"/*.log; do
-        [ -e "${f}" ] || continue
-        chmod 640 "${f}" 2>/dev/null || true
-        if getent group www-data >/dev/null 2>&1; then
-            chgrp www-data "${f}" 2>/dev/null || true
-        fi
-    done
+    ( set +f
+      for f in "${LOG_DIR}"/*.log; do
+          [ -e "${f}" ] || continue
+          chmod 640 "${f}" 2>/dev/null || true
+          if getent group www-data >/dev/null 2>&1; then
+              chgrp www-data "${f}" 2>/dev/null || true
+          fi
+      done )
     return 0
 }
 
@@ -2322,6 +2870,7 @@ write_env_file() {
         CFG_CDN_PATH CFG_REALITY_TARGET CFG_REALITY_PUBLIC_KEY \
         CFG_REALITY_SHORT_ID CFG_SS_ALLOW_IP CFG_PUBLIC_IPV4 CFG_PUBLIC_IPV6 \
         CFG_PUBLIC_IPV4_SOURCE CFG_PUBLIC_IPV6_SOURCE CFG_NODE_NAME_PREFIX \
+        CFG_DDNS_MISS_IPV4 CFG_DDNS_MISS_IPV6 \
         CFG_ACME_EMAIL CFG_VERSION CFG_SSL_ORIGINAL CFG_CAMO_SSL_ORIGINAL \
         CFG_CAMO_COMPANY CFG_CAMO_THEME CFG_CAMO_NEWS_DAYS CFG_CAMO_UPTIME \
         CFG_CAMO_EMPLOYEES CFG_CAMO_OFFICES CFG_CAMO_EXT CFG_FIREWALL_RULES \
@@ -2362,6 +2911,8 @@ PUBLIC_IPV4=${CFG_PUBLIC_IPV4}
 PUBLIC_IPV6=${CFG_PUBLIC_IPV6}
 PUBLIC_IPV4_SOURCE=${CFG_PUBLIC_IPV4_SOURCE}
 PUBLIC_IPV6_SOURCE=${CFG_PUBLIC_IPV6_SOURCE}
+DDNS_MISS_IPV4=${CFG_DDNS_MISS_IPV4}
+DDNS_MISS_IPV6=${CFG_DDNS_MISS_IPV6}
 NODE_NAME_PREFIX=${CFG_NODE_NAME_PREFIX}
 ACME_EMAIL=${CFG_ACME_EMAIL}
 VERSION=${CFG_VERSION}
@@ -2400,7 +2951,20 @@ read_env_file() {
     reset_cfg
     local line key value
     while IFS= read -r line || [ -n "${line}" ]; do
-        case "${line}" in *=*) ;; *) continue ;; esac
+        case "${line}" in
+            *=*) ;;
+            ''|'#'*) continue ;;
+            *)
+                # 无法解析的行告警一次后忽略，不让存量状态读不了
+                case "${READ_ENV_WARNED_KEYS}" in
+                    *" __malformed__ "*) ;;
+                    *)
+                        READ_ENV_WARNED_KEYS="${READ_ENV_WARNED_KEYS}__malformed__ "
+                        warn "状态文件 ${ENV_PATH} 含无法解析的行（无 =），已忽略该行；如状态异常请检查该文件。"
+                        ;;
+                esac
+                continue ;;
+        esac
         key="${line%%=*}"; value="${line#*=}"
         case "${key}" in
             STATE_VERSION) CFG_STATE_VERSION="${value}" ;;
@@ -2435,6 +2999,8 @@ read_env_file() {
             PUBLIC_IPV6) CFG_PUBLIC_IPV6="${value}" ;;
             PUBLIC_IPV4_SOURCE) CFG_PUBLIC_IPV4_SOURCE="${value}" ;;
             PUBLIC_IPV6_SOURCE) CFG_PUBLIC_IPV6_SOURCE="${value}" ;;
+            DDNS_MISS_IPV4) CFG_DDNS_MISS_IPV4="${value}" ;;
+            DDNS_MISS_IPV6) CFG_DDNS_MISS_IPV6="${value}" ;;
             NODE_NAME_PREFIX) CFG_NODE_NAME_PREFIX="${value}" ;;
             ACME_EMAIL) CFG_ACME_EMAIL="${value}" ;;
             VERSION) CFG_VERSION="${value}" ;;
@@ -2459,6 +3025,19 @@ read_env_file() {
             WARP_DOMAINS) CFG_WARP_DOMAINS="${value}" ;;
             WARP_READY) CFG_WARP_READY="${value}" ;;
             WARP_CLIENT) CFG_WARP_CLIENT="${value}" ;;
+            *)
+                # 未知键告警后忽略（兼容旧/新状态字段，不拒绝读取；
+                # 每键每进程只告警一次，菜单重读不刷屏）。写入时
+                # 未知键会被丢弃，check_state_writable 已拦更新
+                # 版本脚本写的状态。
+                case "${READ_ENV_WARNED_KEYS}" in
+                    *" ${key} "*) ;;
+                    *)
+                        READ_ENV_WARNED_KEYS="${READ_ENV_WARNED_KEYS}${key} "
+                        warn "状态文件含未知字段 ${key}，已忽略（可能来自更新版本脚本或手工编辑；下次写入状态时该字段会被丢弃）。"
+                        ;;
+                esac
+                ;;
         esac
     done < "${ENV_PATH}"
     case "${CFG_STATE_VERSION}" in
@@ -2488,25 +3067,85 @@ read_env_file() {
     fi
     case "${CFG_PUBLIC_IPV4_SOURCE}" in manual|auto) ;; *) CFG_PUBLIC_IPV4_SOURCE="" ;; esac
     case "${CFG_PUBLIC_IPV6_SOURCE}" in manual|auto) ;; *) CFG_PUBLIC_IPV6_SOURCE="" ;; esac
+    case "${CFG_DDNS_MISS_IPV4}" in ''|*[!0-9]*) CFG_DDNS_MISS_IPV4=0 ;; esac
+    case "${CFG_DDNS_MISS_IPV6}" in ''|*[!0-9]*) CFG_DDNS_MISS_IPV6=0 ;; esac
+    # 存量状态规范化（手改/旧版本写入的大小写与前导零不能让
+    # 后续比较、算术、SNI 匹配失效）：域名类小写去末尾点，
+    # 端口去前导零，布尔/计数去前导零（08 进 $(( )) 是八进制
+    # 错误），模式类小写。只规范化格式，不改语义值。
+    local _nv
+    for _nv in CFG_ZONE CFG_CAMO_ZONE CFG_CAMO_PREFIX CFG_CDN_PREFIX \
+        CFG_CAMO_DOMAIN CFG_CDN_DOMAIN CFG_LEGACY_NODE_DOMAIN \
+        CFG_CDN_PREFERRED_DOMAIN CFG_REALITY_TARGET; do
+        [ -n "${!_nv}" ] \
+            && printf -v "${_nv}" '%s' "$(normalize_domain "${!_nv}")"
+    done
+    for _nv in CFG_DDNS_MISS_IPV4 CFG_DDNS_MISS_IPV6 CFG_HY2_OBFS \
+        CFG_SEPARATE_CAMO_ZONE CFG_USER_CREATED CFG_NGINX_BY_US \
+        CFG_SSL_CHANGED CFG_CAMO_SSL_CHANGED CFG_WARP_ENABLED \
+        CFG_WARP_READY; do
+        case "${!_nv}" in
+            ''|*[!0-9]*) ;;
+            *) printf -v "${_nv}" '%s' "$(normalize_number "${!_nv}")" ;;
+        esac
+    done
+    CFG_WARP_MODE="$(printf '%s' "${CFG_WARP_MODE}" | tr 'A-Z' 'a-z')"
+    CFG_SSL_ORIGINAL="$(printf '%s' "${CFG_SSL_ORIGINAL}" | tr 'A-Z' 'a-z')"
+    CFG_CAMO_SSL_ORIGINAL="$(printf '%s' "${CFG_CAMO_SSL_ORIGINAL}" | tr 'A-Z' 'a-z')"
     [ -n "${CFG_CDN_PREFERRED_DOMAIN}" ] \
         || CFG_CDN_PREFERRED_DOMAIN="${DEFAULT_CDN_PREFERRED_DOMAIN}"
     [ -n "${CFG_ANYTLS_PORT}" ] || CFG_ANYTLS_PORT="${DEFAULT_ANYTLS_PORT}"
+    normalize_cfg_ports
     [ -n "${CFG_ZONE}" ] || CFG_ZONE="${CFG_CAMO_ZONE}"
     [ -n "${CFG_CAMO_ZONE}" ] || CFG_CAMO_ZONE="${CFG_ZONE}"
-    # 存量状态可能没带 camo 但有 anytls/hy2：补上（TLS 用伪装域名）。
-    if { case ",${CFG_FEATURES}," in *",anytls,"*|*",hy2,"*) true ;; *) false ;; esac; } \
-        && [ -n "${CFG_FEATURES}" ]; then
-        CFG_FEATURES="$(normalize_features "${CFG_FEATURES}")"
+    # 功能列表规范化（大小写/空格/顺序，anytls/hy2 自动带 camo）：
+    # 能规范化就规范化；含未知功能等非法存量不 die（soft 读也
+    # 不能把菜单打死），保留小写原样让后续校验明确报错。
+    if [ -n "${CFG_FEATURES}" ]; then
+        local _nf=""
+        if _nf="$(normalize_features "${CFG_FEATURES}" 2>/dev/null)"; then
+            CFG_FEATURES="${_nf}"
+        else
+            CFG_FEATURES="$(printf '%s' "${CFG_FEATURES}" \
+                | tr 'A-Z' 'a-z' | tr -d '[:space:]')"
+        fi
     fi
 }
 
 migrate_legacy_node_domain() {
     # v2.3.0 起取消节点域名：旧状态里的 NODE_DOMAIN 废弃并提示。
     # 调用方在 repair/变更落盘前调用；提示后清掉，避免重复提示。
-    if [ -n "${CFG_LEGACY_NODE_DOMAIN}" ]; then
-        warn "旧节点域名 ${CFG_LEGACY_NODE_DOMAIN} 已废弃（v2.3.0 起 AnyTLS/Hy2 的 TLS 改用伪装域名 ${CFG_CAMO_DOMAIN:-未定}，AnyTLS 改独立端口 ${CFG_ANYTLS_PORT}）。旧 DNS 记录未自动删除，如不需要请到 Cloudflare 手动删除；AnyTLS/Hy2 节点 SNI 与 AnyTLS 端口已变化，须重新导入节点。"
-        CFG_LEGACY_NODE_DOMAIN=""
+    # 旧 DNS 记录默认不删；仅交互终端（非 --yes）且有 Token、
+    # 旧域名确属主 zone 且不与现用伪装/CDN 域名重合时，询问
+    # 是否现在删除（默认否）。非交互/无 Token 一律不删，只提示
+    # 手动清理。删除走 cf_delete_domain_records，事务内会记
+    # 补偿日志（回滚时恢复），失败只警告不阻断迁移。
+    [ -n "${CFG_LEGACY_NODE_DOMAIN}" ] || return 0
+    local legacy="${CFG_LEGACY_NODE_DOMAIN}"
+    warn "旧节点域名 ${legacy} 已废弃（v2.3.0 起 AnyTLS/Hy2 的 TLS 改用伪装域名 ${CFG_CAMO_DOMAIN:-未定}，AnyTLS 改独立端口 ${CFG_ANYTLS_PORT}）。AnyTLS/Hy2 节点 SNI 与 AnyTLS 端口已变化，须重新导入节点。"
+    CFG_LEGACY_NODE_DOMAIN=""
+    if [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ] && [ -n "${CFG_TOKEN:-}" ] \
+        && [ -n "${CFG_ZONE:-}" ] \
+        && [ "${legacy}" != "${CFG_CAMO_DOMAIN:-}" ] \
+        && [ "${legacy}" != "${CFG_CDN_DOMAIN:-}" ] \
+        && domain_in_zone "${legacy}" "${CFG_ZONE}"; then
+        local yn=0
+        ask_yes_no "现在删除旧节点域名 ${legacy} 的 DNS 记录（A/AAAA）？（默认不删，之后需到 Cloudflare 手动清理）" n || yn=$?
+        if [ "${yn}" -eq 0 ]; then
+            local zone_id=""
+            zone_id="$( (cf_zone_id_for "${CFG_ZONE}") 2>/dev/null )" || zone_id=""
+            if [ -n "${zone_id}" ] \
+                && ( cf_delete_domain_records "${zone_id}" "${legacy}" ); then
+                log "Cloudflare: 旧节点域名 ${legacy} 的 DNS 记录已删除。"
+            else
+                warn "删除旧节点域名 ${legacy} 的 DNS 记录失败（Token 权限/网络），请到 Cloudflare 手动删除。"
+            fi
+            return 0
+        fi
+        log "旧节点域名 ${legacy} 的 DNS 记录保留，如不需要请到 Cloudflare 手动删除。"
+        return 0
     fi
+    warn "旧节点域名 ${legacy} 的 DNS 记录未自动删除，如不需要请到 Cloudflare 手动删除。"
 }
 
 is_installed() {
@@ -2692,14 +3331,40 @@ needed_firewall_rules() {
     fi
 }
 
+ufw_rule_action() {
+    # $1 rule(port/proto)。输出该端口首条匹配规则的动作
+    # ALLOW/DENY/REJECT/LIMIT（无匹配输出空）。ufw 按顺序
+    # 首条命中生效：DENY 在前时后面再加 ALLOW 也不通，
+    # 绝不能把 DENY 行误判为已放行。
+    local rule="$1"
+    ufw status 2>/dev/null | awk -v rule="${rule}" '
+        $1 == rule && $2 == "(v6)" { print $3; exit }
+        $1 == rule { print $2; exit }'
+}
+
+firewalld_rule_in() {
+    # $1 runtime|permanent, $2 rule。firewalld 两套配置独立：
+    # permanent 重启后生效、runtime 当前生效，只看一套会误判
+    # （permanent 有而 runtime 无 = 当前不通；反之重启后丢）。
+    if [ "$1" = "permanent" ]; then
+        firewall-cmd --permanent --list-ports 2>/dev/null \
+            | tr ' ' '\n' | grep -qx "$2"
+    else
+        firewall-cmd --list-ports 2>/dev/null \
+            | tr ' ' '\n' | grep -qx "$2"
+    fi
+}
+
 firewall_rule_exists() {
-    # $1 backend, $2 rule(port/proto)。本机防火墙已有该放行规则？
+    # $1 backend, $2 rule(port/proto)。当前真正放行？
+    # ufw 首条动作须为 ALLOW；firewalld 须 runtime 与
+    # permanent 都有（当前通且重启后还在）。
     local backend="$1" rule="$2"
     if [ "${backend}" = "ufw" ]; then
-        ufw status 2>/dev/null | grep -Eq "^${rule}([[:space:]]| \(v6\))"
+        [ "$(ufw_rule_action "${rule}")" = "ALLOW" ]
     else
-        firewall-cmd --permanent --list-ports 2>/dev/null \
-            | tr ' ' '\n' | grep -qx "${rule}"
+        firewalld_rule_in runtime "${rule}" \
+            && firewalld_rule_in permanent "${rule}"
     fi
 }
 
@@ -2726,25 +3391,60 @@ firewall_record_remove() {
 }
 
 firewall_add_one() {
-    # $1 backend, $2 rule。只在规则原本不存在时添加并记录为
-    # 「脚本新增」；用户原有规则不记录，卸载/禁用时绝不误删。
+    # $1 backend, $2 rule。只在规则原本完全不存在时添加并记录为
+    # 「脚本新增」；用户原有规则（含 firewalld 只在一套配置里
+    # 的半成品）补齐但不记录，卸载/禁用时绝不误删。
     local backend="$1" rule="$2" port proto
     port="${rule%/*}"; proto="${rule#*/}"
-    if firewall_rule_exists "${backend}" "${rule}"; then
-        if ! firewall_recorded_has "${backend}" "${rule}"; then
-            log "防火墙: ${backend} 已有 ${rule} 放行规则（非脚本添加，不记录、不会删除）。"
+    if [ "${backend}" = "ufw" ]; then
+        local action
+        action="$(ufw_rule_action "${rule}")"
+        case "${action}" in
+            ALLOW)
+                firewall_recorded_has "${backend}" "${rule}" \
+                    || log "防火墙: ufw 已有 ${rule} ALLOW 规则（非脚本添加，不记录、不会删除）。"
+                return 0 ;;
+            DENY|REJECT|LIMIT)
+                # 首条命中即拒绝/限速，追加 ALLOW 无效；不擅自
+                # 删改用户拒绝规则，明示手动处理且不记录。
+                warn "防火墙: ufw 已有 ${rule} ${action} 规则（首条命中），追加 ALLOW 不会生效。未改动它；请手动删除该 ${action} 规则或改放行后重试（sudo ufw status numbered 查看编号）。"
+                return 1 ;;
+        esac
+        ufw allow "${port}/${proto}" comment 'singbox-lite' >/dev/null 2>&1 \
+            || { warn "ufw 放行 ${rule} 失败，请手动放行。"; return 1; }
+        firewall_record_add "${backend}" "${rule}"
+        log "防火墙: ufw 已放行 ${rule}（脚本新增，已记录）"
+        return 0
+    fi
+    # firewalld：runtime 与 permanent 两套都要有才算放行；
+    # 同步写两套，不用 --reload（reload 会冲掉用户 runtime-only
+    # 规则）。原本一套已有的视为用户规则：补齐另一套不记录。
+    local in_runtime=0 in_permanent=0
+    firewalld_rule_in runtime "${rule}" && in_runtime=1
+    firewalld_rule_in permanent "${rule}" && in_permanent=1
+    if [ "${in_runtime}" -eq 1 ] && [ "${in_permanent}" -eq 1 ]; then
+        firewall_recorded_has "${backend}" "${rule}" \
+            || log "防火墙: firewalld 已有 ${rule} 放行规则（runtime+permanent，非脚本添加，不记录、不会删除）。"
+        return 0
+    fi
+    if [ "${in_permanent}" -eq 0 ]; then
+        firewall-cmd --permanent --add-port="${port}/${proto}" >/dev/null 2>&1 \
+            || { warn "firewalld 放行 ${rule}（permanent）失败，请手动放行。"; return 1; }
+    fi
+    if [ "${in_runtime}" -eq 0 ]; then
+        firewall-cmd --add-port="${port}/${proto}" >/dev/null 2>&1 \
+            || { warn "firewalld 放行 ${rule}（runtime）失败，请手动放行。"; return 1; }
+    fi
+    if [ "${in_runtime}" -eq 1 ] || [ "${in_permanent}" -eq 1 ]; then
+        if firewall_recorded_has "${backend}" "${rule}"; then
+            log "防火墙: firewalld 已补齐脚本规则 ${rule} 的 runtime/permanent。"
+        else
+            log "防火墙: firewalld 原有 ${rule} 只在一套配置中，已补齐另一套（非脚本新增，不记录、不会删除）。"
         fi
         return 0
     fi
-    if [ "${backend}" = "ufw" ]; then
-        ufw allow "${port}/${proto}" comment 'singbox-lite' >/dev/null 2>&1 \
-            || { warn "ufw 放行 ${rule} 失败，请手动放行。"; return 1; }
-    else
-        firewall-cmd --permanent --add-port="${port}/${proto}" >/dev/null 2>&1 \
-            || { warn "firewalld 放行 ${rule} 失败，请手动放行。"; return 1; }
-    fi
     firewall_record_add "${backend}" "${rule}"
-    log "防火墙: ${backend} 已放行 ${rule}（脚本新增，已记录）"
+    log "防火墙: firewalld 已放行 ${rule}（runtime+permanent，脚本新增，已记录）"
     return 0
 }
 
@@ -2752,20 +3452,35 @@ firewall_remove_one() {
     # $1 backend, $2 rule。只删脚本记录新增的规则。
     local backend="$1" rule="$2" port proto
     firewall_recorded_has "${backend}" "${rule}" || return 0
-    if ! firewall_rule_exists "${backend}" "${rule}"; then
-        firewall_record_remove "${backend}" "${rule}"
-        return 0
-    fi
     port="${rule%/*}"; proto="${rule#*/}"
     if [ "${backend}" = "ufw" ] && command -v ufw >/dev/null 2>&1; then
-        ufw delete allow "${port}/${proto}" >/dev/null 2>&1 \
-            || { warn "删除 ufw 规则 ${rule} 失败，请手动删除。"; return 1; }
+        # 只删 ALLOW：用户已把脚本规则改成 DENY/REJECT 时
+        # 那是用户现行策略，不删、只清记录并明示。
+        local action
+        action="$(ufw_rule_action "${rule}")"
+        case "${action}" in
+            ALLOW)
+                ufw delete allow "${port}/${proto}" >/dev/null 2>&1 \
+                    || { warn "删除 ufw 规则 ${rule} 失败，请手动删除。"; return 1; }
+                log "防火墙: ufw 已删除脚本添加的 ${rule} ALLOW 规则。" ;;
+            '')
+                log "防火墙: ufw 脚本规则 ${rule} 已不存在，清记录。" ;;
+            *)
+                warn "防火墙: ufw ${rule} 现为 ${action}（非脚本 ALLOW），不删除，只清脚本记录。" ;;
+        esac
     elif [ "${backend}" = "firewalld" ] && command -v firewall-cmd >/dev/null 2>&1; then
-        firewall-cmd --permanent --remove-port="${port}/${proto}" >/dev/null 2>&1 \
-            || { warn "删除 firewalld 规则 ${rule} 失败，请手动删除。"; return 1; }
+        # 两套都删（只删存在的），不用 --reload 冲用户规则
+        if firewalld_rule_in permanent "${rule}"; then
+            firewall-cmd --permanent --remove-port="${port}/${proto}" >/dev/null 2>&1 \
+                || { warn "删除 firewalld 规则 ${rule}（permanent）失败，请手动删除。"; return 1; }
+        fi
+        if firewalld_rule_in runtime "${rule}"; then
+            firewall-cmd --remove-port="${port}/${proto}" >/dev/null 2>&1 \
+                || { warn "删除 firewalld 规则 ${rule}（runtime）失败，请手动删除。"; return 1; }
+        fi
+        log "防火墙: firewalld 已删除脚本添加的 ${rule} 规则（runtime+permanent）。"
     fi
     firewall_record_remove "${backend}" "${rule}"
-    log "防火墙: ${backend} 已删除脚本添加的 ${rule} 规则。"
     return 0
 }
 
@@ -2781,8 +3496,7 @@ sync_firewall_rules() {
     needed="$(needed_firewall_rules | sort -u)"
     while IFS= read -r rule; do
         [ -n "${rule}" ] || continue
-        if ! firewall_recorded_has "${backend}" "${rule}" \
-            && ! firewall_rule_exists "${backend}" "${rule}"; then
+        if ! firewall_rule_exists "${backend}" "${rule}"; then
             to_add="${to_add:+${to_add} }${rule}"
         fi
     done <<EOF
@@ -2821,9 +3535,9 @@ EOF
     for rule in ${to_remove}; do
         firewall_remove_one "${backend}" "${rule}" && changed=1
     done
-    if [ "${backend}" = "firewalld" ] && [ "${changed}" -eq 1 ]; then
-        firewall-cmd --reload >/dev/null 2>&1 || true
-    fi
+    # firewalld 已双写 runtime+permanent，不 --reload
+    # （reload 会冲掉用户 runtime-only 规则）。
+    : "${changed}"
     return 0
 }
 
@@ -2842,9 +3556,6 @@ remove_firewall_rules() {
         firewall_remove_one "${backend}" "${rule}" || true
     done
     unset IFS
-    if command -v firewall-cmd >/dev/null 2>&1; then
-        firewall-cmd --reload >/dev/null 2>&1 || true
-    fi
     CFG_FIREWALL_RULES=""
 }
 
@@ -2913,10 +3624,22 @@ cf_journal_rollback() {
                         --arg c "${content}" --argjson p "${proxied}" \
                         --argjson ttl "${ttl}" \
                         '{type:$t,name:$n,content:$c,ttl:$ttl,proxied:$p}')"
-                    if [ -n "${rid}" ] && cf_api_raw PUT \
+                    # 先查原记录是否还在：在则 PUT 恢复原值，
+                    # 已被删则 POST 重建（多条被删记录逐条重建）。
+                    # 不能无条件 PUT 失败就 POST：PUT 因权限失败
+                    # 时原记录还在，POST 会造出重复记录。
+                    local cur_recs still_exists=0
+                    cur_recs="$(cf_api_raw GET "/zones/${zone_id}/dns_records?type=${rtype}&name=$(url_encode "${name}")&per_page=100" \
+                        | jq -c '.result // []' 2>/dev/null || printf '[]')"
+                    if [ -n "${rid}" ] && printf '%s' "${cur_recs}" \
+                        | jq -e --arg id "${rid}" \
+                            'any(.[]; .id == $id)' >/dev/null 2>&1; then
+                        still_exists=1
+                    fi
+                    if [ "${still_exists}" -eq 1 ] && cf_api_raw PUT \
                         "/zones/${zone_id}/dns_records/${rid}" "${body}" >/dev/null; then
                         log "Cloudflare 回滚: ${rtype} ${name} 已恢复为 ${content}。"
-                    elif cf_api_raw POST "/zones/${zone_id}/dns_records" \
+                    elif [ "${still_exists}" -eq 0 ] && cf_api_raw POST "/zones/${zone_id}/dns_records" \
                         "${body}" >/dev/null; then
                         log "Cloudflare 回滚: ${rtype} ${name} 已重建为 ${content}。"
                     else
@@ -3090,6 +3813,62 @@ cf_zone_id_for() {
 
 cf_zone_id() { cf_zone_id_for "${CFG_ZONE}"; }
 
+cf_cleanup_probe_records() {
+    # $1 zone_id。清理探针 TXT 残留（固定名 + 旧版随机名，
+    # 只删 content 为探针标记的记录，不碰用户同名 TXT）。
+    # 探针进程在 POST 与 DELETE 之间被杀时残留靠下次探针清。
+    local zone_id="$1" page=1 resp count ids id
+    while :; do
+        resp="$(cf_api_raw GET \
+            "/zones/${zone_id}/dns_records?type=TXT&per_page=100&page=${page}")" \
+            || return 1
+        count="$(printf '%s' "${resp}" | jq '.result | length' 2>/dev/null || printf '0')"
+        # 只清 1 小时前的残留（无 created_on 的旧记录也清）：
+        # 并发探针刚建的记录不删，避免互相破坏对方探针。
+        ids="$(printf '%s' "${resp}" | jq -r \
+            '.result[]? | select(.content == "singbox-lite-probe"
+                and (.name | test("^_singbox-lite-probe(-[0-9a-f]+)?(\\.|$)"))
+                and (((.created_on // "") == "")
+                     or (try ((.created_on | fromdateiso8601)
+                               < (now - 3600)) catch true)))
+             | .id' 2>/dev/null)"
+        for id in ${ids}; do
+            cf_api_raw DELETE "/zones/${zone_id}/dns_records/${id}" \
+                >/dev/null 2>&1 || true
+        done
+        [ "${count}" -lt 100 ] && break
+        page=$((page + 1))
+        [ "${page}" -gt 20 ] && break
+    done
+    return 0
+}
+
+cf_probe_ruleset_edit() {
+    # $1 zone_id, $2 ruleset_id。无副作用验证 Edit：读规则后
+    # 原样 PUT 回。PUT 前重读比对：期间规则被并发改动则用
+    # 新快照重试（最多 3 次），绝不拿旧快照覆盖他人新规则；
+    # 持续变动返回 2（无法核实），PUT 被拒返回 1，成功 0。
+    local zone_id="$1" rs_id="$2" attempt=1 resp rules fresh
+    while [ "${attempt}" -le 3 ]; do
+        resp="$(cf_api_raw GET "/zones/${zone_id}/rulesets/${rs_id}")" \
+            || return 2
+        rules="$(printf '%s' "${resp}" | jq -c '.result.rules // []')"
+        resp="$(cf_api_raw GET "/zones/${zone_id}/rulesets/${rs_id}")" \
+            || return 2
+        fresh="$(printf '%s' "${resp}" | jq -c '.result.rules // []')"
+        if [ "${fresh}" != "${rules}" ]; then
+            attempt=$((attempt + 1))
+            continue
+        fi
+        if cf_api_raw PUT "/zones/${zone_id}/rulesets/${rs_id}" \
+                "$(jq -cn --argjson r "${rules}" '{rules:$r}')" >/dev/null; then
+            return 0
+        fi
+        return 1
+    done
+    return 2
+}
+
 cf_probe_zone() {
     # $1 zone_id, $2 是否需要 Origin Rules（1/0）。
     # 分层探针：读 DNS -> 写测试 TXT 再删 -> 规则集列表（分页）->
@@ -3107,15 +3886,20 @@ cf_probe_zone() {
         CF_MISSING_PERMISSIONS="Zone DNS Read（读 DNS 记录）"
         return 1
     fi
+    # 随机探针名（并发探针互不删除）+ 先清 1 小时前残留：
+    # 进程被杀留下的探针 TXT 下次探针统一清理，不累积。
+    cf_cleanup_probe_records "${zone_id}" || true
     local probe_name
-    probe_name="_singbox-lite-probe-$(openssl rand -hex 4)"
+    probe_name="_singbox-lite-probe-$(openssl rand -hex 4 2>/dev/null || printf '%s' "$$")"
     local body resp record_id
     body="$(jq -cn --arg name "${probe_name}" \
         '{type:"TXT",name:$name,content:"singbox-lite-probe",ttl:60}')"
     if resp="$(cf_api_raw POST "/zones/${zone_id}/dns_records" "${body}")"; then
         record_id="$(printf '%s' "${resp}" | jq -r '.result.id // empty')"
-        [ -n "${record_id}" ] \
-            && cf_api_raw DELETE "/zones/${zone_id}/dns_records/${record_id}" >/dev/null || true
+        if [ -n "${record_id}" ] \
+            && ! cf_api_raw DELETE "/zones/${zone_id}/dns_records/${record_id}" >/dev/null 2>&1; then
+            warn "Cloudflare 探针 TXT 记录删除失败（${probe_name}），下次探针会自动清理残留。"
+        fi
     else
         CF_MISSING_PERMISSIONS="Zone DNS Edit（写 DNS 记录，建记录/DDNS/证书 DNS-01 都需要）"
         return 1
@@ -3127,16 +3911,17 @@ cf_probe_zone() {
             return 1
         fi
         # Origin Edit 验证：已有 origin ruleset 时原样 PUT 回去。
-        local origin_id cache_id rules
+        local origin_id cache_id
         origin_id="$(cf_ruleset_id_for_phase "${all_rulesets}" "http_request_origin")"
         if [ -n "${origin_id}" ]; then
-            if resp="$(cf_api_raw GET "/zones/${zone_id}/rulesets/${origin_id}")"; then
-                rules="$(printf '%s' "${resp}" | jq -c '.result.rules // []')"
-                if ! cf_api_raw PUT "/zones/${zone_id}/rulesets/${origin_id}" \
-                        "$(jq -cn --argjson r "${rules}" '{rules:$r}')" >/dev/null; then
-                    CF_MISSING_PERMISSIONS="Origin Rules Edit（CDN 回源端口改写需要）"
-                    return 1
-                fi
+            local probe_rc=0
+            cf_probe_ruleset_edit "${zone_id}" "${origin_id}" || probe_rc=$?
+            if [ "${probe_rc}" -eq 1 ]; then
+                CF_MISSING_PERMISSIONS="Origin Rules Edit（CDN 回源端口改写需要）"
+                return 1
+            elif [ "${probe_rc}" -eq 2 ]; then
+                CF_MISSING_PERMISSIONS="Origin Rules Edit 无法核实（规则集正被并发修改或读取失败，请稍后重试）"
+                return 1
             fi
         else
             CF_OPTIONAL_MISSING="${CF_OPTIONAL_MISSING}Origin Rules Edit 未核实（zone 尚无 Origin ruleset 可无副作用验证；设置 Origin Rule 失败时会明确报错）;"
@@ -3144,12 +3929,12 @@ cf_probe_zone() {
         # Cache Edit 验证（可选）：已有 cache ruleset 时原样 PUT。
         cache_id="$(cf_ruleset_id_for_phase "${all_rulesets}" "http_request_cache_settings")"
         if [ -n "${cache_id}" ]; then
-            if resp="$(cf_api_raw GET "/zones/${zone_id}/rulesets/${cache_id}")"; then
-                rules="$(printf '%s' "${resp}" | jq -c '.result.rules // []')"
-                if ! cf_api_raw PUT "/zones/${zone_id}/rulesets/${cache_id}" \
-                        "$(jq -cn --argjson r "${rules}" '{rules:$r}')" >/dev/null; then
-                    CF_OPTIONAL_MISSING="${CF_OPTIONAL_MISSING}Cache Rules Edit（CDN 秘密路径绕过缓存需要，可手动设置 Bypass）;"
-                fi
+            local cache_rc=0
+            cf_probe_ruleset_edit "${zone_id}" "${cache_id}" || cache_rc=$?
+            if [ "${cache_rc}" -eq 1 ]; then
+                CF_OPTIONAL_MISSING="${CF_OPTIONAL_MISSING}Cache Rules Edit（CDN 秘密路径绕过缓存需要，可手动设置 Bypass）;"
+            elif [ "${cache_rc}" -eq 2 ]; then
+                CF_OPTIONAL_MISSING="${CF_OPTIONAL_MISSING}Cache Rules Edit 未核实（规则集正被并发修改或读取失败）；"
             fi
         else
             CF_OPTIONAL_MISSING="${CF_OPTIONAL_MISSING}Cache Rules Edit 未核实（zone 尚无 Cache ruleset 可无副作用验证；设置失败会提示手动 Bypass）;"
@@ -3157,14 +3942,31 @@ cf_probe_zone() {
     fi
     # Zone Settings Edit 验证（可选）：读当前 SSL 模式后原值 PATCH
     # 回去（语义无变化），只读权限会在 PATCH 时暴露。
-    local ssl_resp ssl_value
+    local ssl_resp ssl_value ssl_fresh ssl_attempt=1 ssl_done=0
     if ssl_resp="$(cf_api_raw GET "/zones/${zone_id}/settings/ssl")"; then
         ssl_value="$(printf '%s' "${ssl_resp}" | jq -r '.result.value // empty')"
-        if [ -n "${ssl_value}" ]; then
-            if ! cf_api_raw PATCH "/zones/${zone_id}/settings/ssl" \
-                    "$(jq -cn --arg v "${ssl_value}" '{value:$v}')" >/dev/null; then
-                CF_OPTIONAL_MISSING="${CF_OPTIONAL_MISSING}Zone Settings Edit（自动设 Full Strict 需要，可手动设置）;"
+        while [ -n "${ssl_value}" ] && [ "${ssl_attempt}" -le 3 ]; do
+            # PATCH 前重读：值已被并发改动则以新值为准重试，
+            # 绝不把旧值写回去覆盖他人改动
+            ssl_resp="$(cf_api_raw GET "/zones/${zone_id}/settings/ssl")" \
+                || break
+            ssl_fresh="$(printf '%s' "${ssl_resp}" | jq -r '.result.value // empty')"
+            if [ "${ssl_fresh}" != "${ssl_value}" ]; then
+                ssl_value="${ssl_fresh}"
+                ssl_attempt=$((ssl_attempt + 1))
+                continue
             fi
+            if cf_api_raw PATCH "/zones/${zone_id}/settings/ssl" \
+                    "$(jq -cn --arg v "${ssl_value}" '{value:$v}')" >/dev/null; then
+                ssl_done=1
+            else
+                CF_OPTIONAL_MISSING="${CF_OPTIONAL_MISSING}Zone Settings Edit（自动设 Full Strict 需要，可手动设置）;"
+                ssl_done=1
+            fi
+            break
+        done
+        if [ -n "${ssl_value}" ] && [ "${ssl_done}" -eq 0 ]; then
+            CF_OPTIONAL_MISSING="${CF_OPTIONAL_MISSING}Zone Settings Edit 未核实（SSL 设置正被并发修改）；"
         fi
     else
         CF_OPTIONAL_MISSING="${CF_OPTIONAL_MISSING}Zone Settings Read/Edit 未核实（读 SSL 设置失败，自动设 Full Strict 可能需要手动设置）;"
@@ -3252,7 +4054,9 @@ cf_delete_record_type() {
     local zone_id="$1" rtype="$2" name="$3" records id
     records="$(cf_find_records "${zone_id}" "${rtype}" "${name}")"
     for id in $(printf '%s' "${records}" | jq -r '.[].id'); do
-        cf_journal_record "dns:${zone_id}:${rtype}:${name}" \
+        # key 带记录 id：同名同类型多条记录逐条记补偿，
+        # 只记第一条会让回滚只恢复一条、其余被删记录丢失。
+        cf_journal_record "dns:${zone_id}:${rtype}:${name}:${id}" \
             "$(printf '%s' "${records}" | jq -c --arg z "${zone_id}" --arg id "${id}" \
                 '.[] | select(.id == $id) |
                  {kind:"dns",zone_id:$z,type:.type,name:.name,existed:true,
@@ -3270,20 +4074,24 @@ cf_delete_domain_records() {
 }
 
 cf_sync_domain_ips() {
-    # $1 zone_id, $2 域名, $3 proxied。DDNS 用：有地址族建/更新，
-    # 地址族消失（CFG_PUBLIC_IPv4/v6 为空）删对应旧记录，
-    # 不留指向旧 IP 的残留记录。
+    # $1 zone_id, $2 域名, $3 proxied, $4 IPv4 动作, $5 IPv6 动作。
+    # 动作 upsert=建/更新，delete=删旧记录（地址族确认消失），
+    # keep=探测失败保留期不动该族记录（不删也不重建）。
+    # 不给动作时按 CFG_PUBLIC_IPv4/v6 是否为空推导（兼容旧调用）。
     local zone_id="$1" name="$2" proxied="${3:-false}"
-    if [ -n "${CFG_PUBLIC_IPV4}" ]; then
-        cf_upsert_record "${zone_id}" A "${name}" "${CFG_PUBLIC_IPV4}" "${proxied}"
-    else
-        cf_delete_record_type "${zone_id}" A "${name}"
-    fi
-    if [ -n "${CFG_PUBLIC_IPV6}" ]; then
-        cf_upsert_record "${zone_id}" AAAA "${name}" "${CFG_PUBLIC_IPV6}" "${proxied}"
-    else
-        cf_delete_record_type "${zone_id}" AAAA "${name}"
-    fi
+    local act4="${4:-}" act6="${5:-}"
+    [ -n "${act4}" ] || { [ -n "${CFG_PUBLIC_IPV4}" ] && act4=upsert || act4=delete; }
+    [ -n "${act6}" ] || { [ -n "${CFG_PUBLIC_IPV6}" ] && act6=upsert || act6=delete; }
+    case "${act4}" in
+        upsert) cf_upsert_record "${zone_id}" A "${name}" "${CFG_PUBLIC_IPV4}" "${proxied}" ;;
+        delete) cf_delete_record_type "${zone_id}" A "${name}" ;;
+        keep) ;;
+    esac
+    case "${act6}" in
+        upsert) cf_upsert_record "${zone_id}" AAAA "${name}" "${CFG_PUBLIC_IPV6}" "${proxied}" ;;
+        delete) cf_delete_record_type "${zone_id}" AAAA "${name}" ;;
+        keep) ;;
+    esac
 }
 
 cf_get_ssl_mode() {
@@ -3304,15 +4112,28 @@ domain_proxied() {
     fi
 }
 
+cf_ssl_quiet_marker() {
+    # DDNS 定时 quiet 模式的降噪标记：同一 zone 同一结果只提示
+    # 一次（权限不足时每 5 分钟刷一条「未知->Strict」警告没有
+    # 信息量）。标记存状态目录，卸载随目录删除；确认已是
+    # Strict 时清除，之后再出问题会重新提示一次。
+    printf '%s/ssl-quiet-%s' "${ETC_DIR}" "$1"
+}
+
 cf_set_ssl_strict() {
     # $1 zone_id, $2 zone 名（提示文案）, $3 main|camo（原值记录到对应变量，
-    # 卸载分别恢复）, $4=quiet 时已是 Strict 不打日志（DDNS 定时用）。
+    # 卸载分别恢复）, $4=quiet 时降噪（DDNS 定时用：已 Strict
+    # 静默；读不到当前值/设置失败只警告一次，见标记文件）。
     # 尽力设 Full (Strict)：橙云域名需要它，
     # 否则 Flexible 回源走 HTTP 会和源站 80->443 跳转打架。
     local zone_id="$1" zone_name="${2:-${CFG_ZONE}}" kind="${3:-main}" current=""
+    local quiet=0 marker="" marker_val=""
+    [ "${4:-}" = "quiet" ] && quiet=1
+    marker="$(cf_ssl_quiet_marker "${kind}")"
     current="$(cf_get_ssl_mode "${zone_id}" || true)"
     if [ "${current}" = "strict" ]; then
-        [ "${4:-}" = "quiet" ] \
+        rm -f "${marker}" 2>/dev/null || true
+        [ "${quiet}" -eq 1 ] \
             || log "Cloudflare: zone ${zone_name} SSL 模式已是 Full (Strict)。"
         return 0
     fi
@@ -3326,14 +4147,37 @@ cf_set_ssl_strict() {
             [ -n "${CFG_SSL_ORIGINAL}" ] || CFG_SSL_ORIGINAL="${current}"
         fi
     fi
-    warn "将把 zone ${zone_name} 的 SSL 模式从 ${current:-未知} 改为 Full (Strict)。这是 Zone 级设置，会影响该域名下其他子域名。"
+    if [ "${quiet}" -ne 1 ]; then
+        warn "将把 zone ${zone_name} 的 SSL 模式从 ${current:-未知} 改为 Full (Strict)。这是 Zone 级设置，会影响该域名下其他子域名。"
+    fi
     if cf_api_raw PATCH "/zones/${zone_id}/settings/ssl" '{"value":"strict"}' >/dev/null; then
         if [ "${kind}" = "camo" ]; then
             CFG_CAMO_SSL_CHANGED=1
-            log "Cloudflare: zone ${zone_name} SSL 模式已设为 Full (Strict)（原值 ${CFG_CAMO_SSL_ORIGINAL:-未知} 已记录，卸载时可恢复）。"
         else
             CFG_SSL_CHANGED=1
+        fi
+        if [ "${quiet}" -eq 1 ]; then
+            # quiet 成功降为信息且同 zone 只报一次（当前值读不到
+            # 时每轮都会走到这里，不能每 5 分钟刷一条）。
+            marker_val="$(cat "${marker}" 2>/dev/null || true)"
+            if [ "${marker_val}" != "${zone_id} ok" ]; then
+                log "Cloudflare: zone ${zone_name} SSL 模式已确保为 Full (Strict)（DDNS 同步；同状态不再重复提示）。"
+                mkdir -p "${ETC_DIR}" 2>/dev/null || true
+                printf '%s ok\n' "${zone_id}" > "${marker}" 2>/dev/null || true
+                chmod 600 "${marker}" 2>/dev/null || true
+            fi
+        elif [ "${kind}" = "camo" ]; then
+            log "Cloudflare: zone ${zone_name} SSL 模式已设为 Full (Strict)（原值 ${CFG_CAMO_SSL_ORIGINAL:-未知} 已记录，卸载时可恢复）。"
+        else
             log "Cloudflare: zone ${zone_name} SSL 模式已设为 Full (Strict)（原值 ${CFG_SSL_ORIGINAL:-未知} 已记录，卸载时可恢复）。"
+        fi
+    elif [ "${quiet}" -eq 1 ]; then
+        marker_val="$(cat "${marker}" 2>/dev/null || true)"
+        if [ "${marker_val}" != "${zone_id} fail" ]; then
+            warn "未能自动设置 Cloudflare SSL 模式（Token 可能缺 Zone Settings 权限，当前模式${current:-未知}）。请手动到 Cloudflare 面板 SSL/TLS -> 概述，把 zone ${zone_name} 加密模式设为 Full (Strict)，否则橙云域名回源会失败。（DDNS 定时同步同状态只提示这一次）"
+            mkdir -p "${ETC_DIR}" 2>/dev/null || true
+            printf '%s fail\n' "${zone_id}" > "${marker}" 2>/dev/null || true
+            chmod 600 "${marker}" 2>/dev/null || true
         fi
     else
         warn "未能自动设置 Cloudflare SSL 模式（Token 可能缺 Zone Settings Edit 权限）。请手动到 Cloudflare 面板 SSL/TLS -> 概述，把 zone ${zone_name} 加密模式设为 Full (Strict)，否则橙云域名回源会失败。"
@@ -3428,59 +4272,105 @@ cf_ruleset_id_for_phase() {
 }
 
 # Rulesets 通用增删：只动自己 ref 的规则，保留他人规则。
+# read-modify-write 并发防护：PUT 前重读比对快照，期间被
+# 并发改动则基于新快照重试（最多 3 次），不拿旧快照覆盖
+# 他人新规则；PUT 后重读核对自有规则与他人规则都在。
+# 自有规则插到最前：Origin/Cache 规则按序首条命中，用户
+# 的宽泛规则排在前面会遮蔽 CDN 主机规则使其不生效；
+# 自有规则表达式只匹配 CDN 域名（Cache 还限定秘密路径），
+# 置前不影响其它域名，用户规则相对顺序保持不变。
+cf_ruleset_get_rules() {
+    # $1 zone_id, $2 ruleset_id。输出 rules JSON 数组。
+    local resp
+    resp="$(cf_api GET "/zones/$1/rulesets/$2")"
+    printf '%s' "${resp}" | jq -c '.result.rules // []'
+}
+
 cf_ruleset_upsert_rule() {
     # $1 zone_id, $2 phase, $3 rule JSON（含 ref）
     local zone_id="$1" phase="$2" rule="$3"
-    local resp ruleset_id rules new_rules body all_rulesets
-    all_rulesets="$(cf_list_rulesets "${zone_id}")" \
-        || die "Cloudflare API 错误: 列出 rulesets 失败（Token 可能缺 Origin/Cache Rules Read 权限）。"
-    ruleset_id="$(cf_ruleset_id_for_phase "${all_rulesets}" "${phase}")"
-    if [ -n "${ruleset_id}" ]; then
-        : # 走下面已有 ruleset 分支
-    fi
-    if [ -z "${ruleset_id}" ]; then
+    local ruleset_id rules new_rules body all_rulesets attempt=1 fresh
+    while [ "${attempt}" -le 3 ]; do
+        all_rulesets="$(cf_list_rulesets "${zone_id}")" \
+            || die "Cloudflare API 错误: 列出 rulesets 失败（Token 可能缺 Origin/Cache Rules Read 权限）。"
+        ruleset_id="$(cf_ruleset_id_for_phase "${all_rulesets}" "${phase}")"
+        if [ -z "${ruleset_id}" ]; then
+            cf_journal_record "ruleset:${zone_id}:${phase}" \
+                "$(jq -cn --arg z "${zone_id}" --arg ph "${phase}" \
+                    '{kind:"ruleset",zone_id:$z,phase:$ph,ruleset_id:"",old_rules:[]}')"
+            body="$(jq -cn --arg phase "${phase}" --argjson rule "${rule}" \
+                '{name:"singbox-lite",kind:"zone",phase:$phase,rules:[$rule]}')"
+            cf_api POST "/zones/${zone_id}/rulesets" "${body}" >/dev/null
+            return 0
+        fi
+        rules="$(cf_ruleset_get_rules "${zone_id}" "${ruleset_id}")"
         cf_journal_record "ruleset:${zone_id}:${phase}" \
             "$(jq -cn --arg z "${zone_id}" --arg ph "${phase}" \
-                '{kind:"ruleset",zone_id:$z,phase:$ph,ruleset_id:"",old_rules:[]}')"
-        body="$(jq -cn --arg phase "${phase}" --argjson rule "${rule}" \
-            '{name:"singbox-lite",kind:"zone",phase:$phase,rules:[$rule]}')"
-        cf_api POST "/zones/${zone_id}/rulesets" "${body}" >/dev/null
-        return 0
-    fi
-    resp="$(cf_api GET "/zones/${zone_id}/rulesets/${ruleset_id}")"
-    rules="$(printf '%s' "${resp}" | jq -c '.result.rules // []')"
-    cf_journal_record "ruleset:${zone_id}:${phase}" \
-        "$(jq -cn --arg z "${zone_id}" --arg ph "${phase}" \
-            --arg id "${ruleset_id}" --argjson old "${rules}" \
-            '{kind:"ruleset",zone_id:$z,phase:$ph,ruleset_id:$id,old_rules:$old}')"
-    new_rules="$(printf '%s' "${rules}" | jq -c --argjson rule "${rule}" \
-        '[.[] | select(.ref != $rule.ref)] + [$rule]')"
-    body="$(jq -cn --argjson rules "${new_rules}" '{rules:$rules}')"
-    cf_api PUT "/zones/${zone_id}/rulesets/${ruleset_id}" "${body}" >/dev/null
+                --arg id "${ruleset_id}" --argjson old "${rules}" \
+                '{kind:"ruleset",zone_id:$z,phase:$ph,ruleset_id:$id,old_rules:$old}')"
+        # 自有规则置前，其余规则原序保留
+        new_rules="$(printf '%s' "${rules}" | jq -c --argjson rule "${rule}" \
+            '[$rule] + [.[] | select(.ref != $rule.ref)]')"
+        # PUT 前重读：快照已变则重试，不覆盖并发改动
+        fresh="$(cf_ruleset_get_rules "${zone_id}" "${ruleset_id}")"
+        if [ "${fresh}" != "${rules}" ]; then
+            attempt=$((attempt + 1))
+            continue
+        fi
+        body="$(jq -cn --argjson rules "${new_rules}" '{rules:$rules}')"
+        cf_api PUT "/zones/${zone_id}/rulesets/${ruleset_id}" "${body}" >/dev/null
+        # PUT 后核对：自有规则在首位且他人规则一条不少；
+        # 不符（并发写入交错）基于最新状态重试修复
+        fresh="$(cf_ruleset_get_rules "${zone_id}" "${ruleset_id}")"
+        if printf '%s' "${fresh}" | jq -e --argjson rule "${rule}" \
+                --argjson old "${rules}" \
+                '.[0].ref == $rule.ref
+                 and ([.[] | select(.ref != $rule.ref)]
+                      == [$old[] | select(.ref != $rule.ref)])' \
+                >/dev/null 2>&1; then
+            return 0
+        fi
+        attempt=$((attempt + 1))
+    done
+    die "Cloudflare ${phase} 规则集正被并发修改，3 次重试仍冲突，已停止（未覆盖他人规则）。稍后重试，或手动确认 singbox-lite 规则。"
 }
 
 cf_ruleset_remove_rule() {
     # $1 zone_id, $2 phase, $3 ref
     local zone_id="$1" phase="$2" ref="$3"
-    local resp ruleset_id rules new_rules body all_rulesets
-    all_rulesets="$(cf_list_rulesets "${zone_id}")" || return 0
-    ruleset_id="$(cf_ruleset_id_for_phase "${all_rulesets}" "${phase}")"
-    [ -n "${ruleset_id}" ] || return 0
-    resp="$(cf_api GET "/zones/${zone_id}/rulesets/${ruleset_id}")"
-    rules="$(printf '%s' "${resp}" | jq -c '.result.rules // []')"
-    new_rules="$(printf '%s' "${rules}" | jq -c --arg ref "${ref}" \
-        '[.[] | select(.ref != $ref)]')"
-    if [ "$(printf '%s' "${rules}" | jq 'length')" = \
-         "$(printf '%s' "${new_rules}" | jq 'length')" ]; then
-        return 0
-    fi
-    cf_journal_record "ruleset:${zone_id}:${phase}" \
-        "$(jq -cn --arg z "${zone_id}" --arg ph "${phase}" \
-            --arg id "${ruleset_id}" --argjson old "${rules}" \
-            '{kind:"ruleset",zone_id:$z,phase:$ph,ruleset_id:$id,old_rules:$old}')"
-    body="$(jq -cn --argjson rules "${new_rules}" '{rules:$rules}')"
-    cf_api PUT "/zones/${zone_id}/rulesets/${ruleset_id}" "${body}" >/dev/null
-    log "Cloudflare: 已删除 singbox-lite 的 ${phase} 规则 (${ref})，其他规则保留。"
+    local ruleset_id rules new_rules body all_rulesets attempt=1 fresh
+    while [ "${attempt}" -le 3 ]; do
+        all_rulesets="$(cf_list_rulesets "${zone_id}")" || return 0
+        ruleset_id="$(cf_ruleset_id_for_phase "${all_rulesets}" "${phase}")"
+        [ -n "${ruleset_id}" ] || return 0
+        rules="$(cf_ruleset_get_rules "${zone_id}" "${ruleset_id}")"
+        new_rules="$(printf '%s' "${rules}" | jq -c --arg ref "${ref}" \
+            '[.[] | select(.ref != $ref)]')"
+        if [ "$(printf '%s' "${rules}" | jq 'length')" = \
+             "$(printf '%s' "${new_rules}" | jq 'length')" ]; then
+            return 0
+        fi
+        cf_journal_record "ruleset:${zone_id}:${phase}" \
+            "$(jq -cn --arg z "${zone_id}" --arg ph "${phase}" \
+                --arg id "${ruleset_id}" --argjson old "${rules}" \
+                '{kind:"ruleset",zone_id:$z,phase:$ph,ruleset_id:$id,old_rules:$old}')"
+        fresh="$(cf_ruleset_get_rules "${zone_id}" "${ruleset_id}")"
+        if [ "${fresh}" != "${rules}" ]; then
+            attempt=$((attempt + 1))
+            continue
+        fi
+        body="$(jq -cn --argjson rules "${new_rules}" '{rules:$rules}')"
+        cf_api PUT "/zones/${zone_id}/rulesets/${ruleset_id}" "${body}" >/dev/null
+        fresh="$(cf_ruleset_get_rules "${zone_id}" "${ruleset_id}")"
+        if printf '%s' "${fresh}" | jq -e --arg ref "${ref}" \
+                --argjson want "${new_rules}" \
+                '. == $want' >/dev/null 2>&1; then
+            log "Cloudflare: 已删除 singbox-lite 的 ${phase} 规则 (${ref})，其他规则保留。"
+            return 0
+        fi
+        attempt=$((attempt + 1))
+    done
+    die "Cloudflare ${phase} 规则集正被并发修改，3 次重试仍冲突，已停止（未覆盖他人规则）。稍后重试。"
 }
 
 cf_set_cdn_rules() {
@@ -3495,7 +4385,7 @@ cf_set_cdn_rules() {
           action:"route",
           action_parameters:{origin:{port:$port}}}')"
     cf_ruleset_upsert_rule "${zone_id}" "http_request_origin" "${origin_rule}"
-    log "Cloudflare: Origin Rule 已设置（${CFG_CDN_DOMAIN} 回源端口 ${CFG_CDN_ORIGIN_PORT}，他人规则保留）。"
+    log "Cloudflare: Origin Rule 已设置（${CFG_CDN_DOMAIN} 回源端口 ${CFG_CDN_ORIGIN_PORT}，自有规则置前确保生效，他人规则保留原序）。"
     cache_rule="$(jq -cn --arg host "${CFG_CDN_DOMAIN}" --arg path "${CFG_CDN_PATH}" \
         --arg ref "$(cf_rule_ref cache)" \
         '{ref:$ref,
@@ -3548,7 +4438,7 @@ normalize_warp_domains() {
         item="${item%.}"
         case "${item}" in
             '*.'*) base="${item#\*.}" ;;
-            '.'*)  base="${item#.}"; item="*.${base}" ;;
+            '.'*)  die "WARP 分流域名不合法: ${item}（以 . 开头不会自动当通配；通配子域请写 *.${item#.}，精确域名请写 ${item#.}）。" ;;
             *)     base="${item}" ;;
         esac
         case "${base}" in
@@ -3581,10 +4471,13 @@ warp_wg_key_valid() {
     [ "$(printf '%s' "$1" | openssl base64 -d -A 2>/dev/null | wc -c)" -eq 32 ]
 }
 
-warp_cred_valid() {
-    # 凭据字段级校验：类型/密钥格式/端点/端口/地址 CIDR/MTU/
-    # reserved 都合法才算就绪，损坏凭据不进 sing-box 配置。
-    [ -f "${WARP_CRED_PATH}" ] || return 1
+warp_cred_valid_file() {
+    # $1 凭据文件。字段级校验：类型/密钥格式/端点/端口/地址
+    # CIDR/MTU/reserved/keepalive/mode 都合法才算就绪，
+    # 损坏凭据不进 sing-box 配置。写入前先验临时文件，
+    # 坏凭据不覆盖旧的好凭据。
+    local cred_file="$1"
+    [ -f "${cred_file}" ] || return 1
     jq -e '(.private_key | type == "string")
            and (.peer_public_key | type == "string")
            and (.endpoint_address | type == "string" and length > 0)
@@ -3595,23 +4488,32 @@ warp_cred_valid() {
            and ((.mtu // 1280) | type == "number" and . == floor
                 and . >= 576 and . <= 1500)
            and ((.reserved // []) | type == "array"
+                and (length == 0 or length == 3)
                 and all(.[]; type == "number" and . == floor
                         and . >= 0 and . <= 255))
-           and ((.mode // "") | type == "string")
-           and ((.org // "") | type == "string")' \
-        "${WARP_CRED_PATH}" >/dev/null 2>&1 || return 1
+           and ((.keepalive // 25) | type == "number" and . == floor
+                and . >= 0 and . <= 3600)
+           and ((.mode // "") | IN("free","zero-trust","manual"))
+           and ((.org // "") | type == "string")
+           and ((.preshared_key // "") | type == "string")' \
+        "${cred_file}" >/dev/null 2>&1 || return 1
     local priv peer ep port addr
-    priv="$(jq -r '.private_key' "${WARP_CRED_PATH}")"
-    peer="$(jq -r '.peer_public_key' "${WARP_CRED_PATH}")"
+    priv="$(jq -r '.private_key' "${cred_file}")"
+    peer="$(jq -r '.peer_public_key' "${cred_file}")"
     warp_wg_key_valid "${priv}" || return 1
     warp_wg_key_valid "${peer}" || return 1
+    [ "${priv}" != "${peer}" ] || return 1
     local psk
-    psk="$(jq -r '.preshared_key // ""' "${WARP_CRED_PATH}")"
+    psk="$(jq -r '.preshared_key // ""' "${cred_file}")"
     [ -z "${psk}" ] || warp_wg_key_valid "${psk}" || return 1
-    ep="$(jq -r '.endpoint_address' "${WARP_CRED_PATH}")"
+    ep="$(jq -r '.endpoint_address' "${cred_file}")"
     validate_ipv4 "${ep}" || validate_ipv6 "${ep}" \
         || validate_hostname "${ep}" || return 1
-    port="$(jq -r '.endpoint_port' "${WARP_CRED_PATH}")"
+    # WARP endpoint 应为公网地址：私网 endpoint 会把分流
+    # 流量送进内网设备，按损坏/危险凭据拒绝
+    is_private_ip "${ep}" && return 1
+    nonstandard_ipv4_private "${ep}" && return 1
+    port="$(jq -r '.endpoint_port' "${cred_file}")"
     validate_port "${port}" || return 1
     local cidr ip prefix
     while IFS= read -r cidr; do
@@ -3627,21 +4529,71 @@ warp_cred_valid() {
             return 1
         fi
     done <<EOF
-$(jq -r '.addresses[]' "${WARP_CRED_PATH}" 2>/dev/null)
+$(jq -r '.addresses[]' "${cred_file}" 2>/dev/null)
 EOF
     return 0
+}
+
+warp_cred_valid() {
+    warp_cred_valid_file "${WARP_CRED_PATH}"
+}
+
+warp_ready_problem() {
+    # READY 标记与实际配置一致性：就绪输出空；不一致输出
+    # 具体原因（status/doctor 如实展示，不拿标记冒充实际）。
+    if [ "${CFG_WARP_ENABLED}" != "1" ]; then
+        printf '未启用'
+        return 0
+    fi
+    if [ "${CFG_WARP_READY}" != "1" ]; then
+        printf '未就绪（READY=0，singbox warp rebuild 重试）'
+        return 0
+    fi
+    if [ ! -f "${WARP_CRED_PATH}" ]; then
+        printf '标记就绪但凭据文件缺失（singbox warp rebuild 重建）'
+        return 0
+    fi
+    if ! warp_cred_valid; then
+        printf '标记就绪但凭据字段损坏/不合法（singbox warp rebuild 重建）'
+        return 0
+    fi
+    local cred_mode cred_org
+    cred_mode="$(jq -r '.mode // ""' "${WARP_CRED_PATH}" 2>/dev/null)"
+    if [ "${cred_mode}" != "${CFG_WARP_MODE}" ]; then
+        printf '标记就绪但凭据模式 %s 与当前模式 %s 不符（singbox warp rebuild 重建）' \
+            "${cred_mode:-未知}" "${CFG_WARP_MODE:-未定}"
+        return 0
+    fi
+    if [ "${CFG_WARP_MODE}" = "zero-trust" ]; then
+        cred_org="$(jq -r '.org // ""' "${WARP_CRED_PATH}" 2>/dev/null \
+            | tr 'A-Z' 'a-z')"
+        if [ "${cred_org}" != "$(printf '%s' "${CFG_WARP_ORG}" | tr 'A-Z' 'a-z')" ]; then
+            printf '标记就绪但凭据组织 %s 与当前组织 %s 不符（singbox warp rebuild 重建）' \
+                "${cred_org:-无}" "${CFG_WARP_ORG:-无}"
+            return 0
+        fi
+    fi
+    if [ -z "${CFG_WARP_DOMAINS}" ]; then
+        printf '标记就绪但分流域名为空（实际未生效，singbox warp set-domains 设置）'
+        return 0
+    fi
+    printf ''
 }
 
 warp_active() {
     # 启用 + 已就绪 + 凭据齐全 + 分流域名非空才生成 endpoint 与
     # 分流规则（域名为空的规则只剩 auth_user=direct，会把全部
     # direct 流量送进 WARP，绝不能生成）。
-    [ "${CFG_WARP_ENABLED}" = "1" ] && [ "${CFG_WARP_READY}" = "1" ] \
-        && [ -n "${CFG_WARP_DOMAINS}" ] && warp_cred_valid
+    [ "${CFG_WARP_ENABLED}" = "1" ] && [ -z "$(warp_ready_problem)" ]
 }
 
 warp_write_cred() {
-    # $1 凭据 JSON 文件（已校验字段）。原子写入 0600。
+    # $1 凭据 JSON 文件。写入前逐字段校验，坏凭据不覆盖
+    # 旧的好凭据；原子写入 0600。
+    warp_cred_valid_file "$1" || {
+        warn "WARP 凭据字段校验不通过，未写入（旧凭据保留）。"
+        return 1
+    }
     mkdir -p "${ETC_DIR}"
     ensure_etc_perms
     local tmp="${WARP_CRED_PATH}.tmp"
@@ -3885,7 +4837,7 @@ warp_register_api_once() {
         -K "${tmp_cfg}" -X POST -o "${tmp_out}" -w '%{http_code}'
         --data "@${tmp_body}")
     case "${base_url}" in
-        https://*) curl_args+=(--tlsv1.2 --tls-max 1.2) ;;
+        https://*) curl_args+=(--tlsv1.2) ;;  # 只设下限，不锁死 1.2（服务端升级 1.3 时仍可协商）
     esac
     http_code="$(curl "${curl_args[@]}" "${base_url}/reg" 2>/dev/null \
         || printf '000')"
@@ -4046,11 +4998,16 @@ warp_register() {
 
 warp_parse_wg_quick() {
     # $1 wg-quick 配置文件，$2 输出凭据 JSON 文件。
-    # 解析 [Interface] PrivateKey/Address/MTU 与 [Peer]
-    # PublicKey/Endpoint/PersistentKeepalive/PresharedKey/Reserved。
+    # 逐字段严格校验（不静默降级/忽略语义字段）：
+    # [Interface] PrivateKey/Address/MTU/DNS 与 [Peer]
+    # PublicKey/Endpoint/PersistentKeepalive/PresharedKey/
+    # Reserved/AllowedIPs。重复字段/多 Peer/未知字段/脚本钩子
+    # （PostUp 等）一律拒绝并指出；DNS 校验后忽略并明示
+    # （sing-box endpoint 不用它）；AllowedIPs 必须含全量段。
     local file="$1" out="$2" section="" line key value
     local priv="" peer="" endpoint="" mtu="1280" keepalive="25"
     local preshared="" reserved="[]" addresses="[]"
+    local seen=" " peer_count=0 iface_count=0 ignored=""
     [ -r "${file}" ] || { warn "读不到 wg-quick 配置文件: ${file}"; return 1; }
     while IFS= read -r line || [ -n "${line}" ]; do
         line="${line%$'\r'}"
@@ -4058,62 +5015,242 @@ warp_parse_wg_quick() {
             | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
         case "${line}" in
             ''|'#'*|';'*) continue ;;
-            '[Interface]') section="interface"; continue ;;
-            '[Peer]') section="peer"; continue ;;
-            '['*']') section="other"; continue ;;
+            '[Interface]')
+                iface_count=$((iface_count + 1))
+                [ "${iface_count}" -le 1 ] || {
+                    warn "wg-quick 配置有多个 [Interface] 段，已拒绝。"
+                    return 1
+                }
+                section="interface"; continue ;;
+            '[Peer]')
+                peer_count=$((peer_count + 1))
+                [ "${peer_count}" -le 1 ] || {
+                    warn "wg-quick 配置有多个 [Peer] 段（WARP 只支持单 peer），已拒绝。"
+                    return 1
+                }
+                section="peer"; continue ;;
+            '['*']')
+                warn "wg-quick 配置含未知段 ${line}，已拒绝。"
+                return 1 ;;
         esac
-        case "${line}" in *=*) ;; *) continue ;; esac
+        case "${line}" in
+            *=*) ;;
+            *)
+                warn "wg-quick 配置行不合法（应为 键 = 值）: ${line}"
+                return 1 ;;
+        esac
+        [ -n "${section}" ] || {
+            warn "wg-quick 配置字段出现在 [Interface]/[Peer] 段之前: ${line}"
+            return 1
+        }
         key="$(printf '%s' "${line%%=*}" | tr -d '[:space:]' \
             | tr 'A-Z' 'a-z')"
         value="$(printf '%s' "${line#*=}" \
             | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        # 行内注释：wg-quick 值后 #/; 注释剥掉（密钥/地址不含 #;）
+        value="$(printf '%s' "${value}" | sed -e 's/[[:space:]][#;].*$//')"
+        case " ${seen} " in
+            *" ${section}.${key} "*)
+                # Address/AllowedIPs/DNS 可多行累积，其余重复拒绝
+                case "${key}" in
+                    address|allowedips|dns) ;;
+                    *)
+                        warn "wg-quick 配置字段重复: ${section}.${key}，已拒绝。"
+                        return 1 ;;
+                esac
+                ;;
+            *) seen="${seen}${section}.${key} " ;;
+        esac
         if [ "${section}" = "interface" ]; then
             case "${key}" in
                 privatekey) priv="${value}" ;;
                 address)
-                    local a
+                    local a ip prefix
                     local IFS=','
                     for a in ${value}; do
                         a="$(printf '%s' "${a}" | tr -d '[:space:]')"
-                        [ -n "${a}" ] || continue
+                        [ -n "${a}" ] || {
+                            warn "wg-quick Address 含空项，已拒绝。"
+                            return 1
+                        }
                         case "${a}" in
-                            */*) ;;
-                            *:*) a="${a}/128" ;;
-                            *) a="${a}/32" ;;
+                            */*) ip="${a%/*}"; prefix="${a##*/}" ;;
+                            *:*)
+                                ip="${a}"; prefix="128"; a="${a}/128" ;;
+                            *)
+                                ip="${a}"; prefix="32"; a="${a}/32" ;;
+                        esac
+                        case "${prefix}" in
+                            ''|*[!0-9]*)
+                                warn "wg-quick Address 前缀不合法: ${a}"
+                                return 1 ;;
+                        esac
+                        if validate_ipv4 "${ip}"; then
+                            [ "${prefix}" -le 32 ] || {
+                                warn "wg-quick Address 前缀超范围: ${a}"
+                                return 1
+                            }
+                        elif validate_ipv6 "${ip}"; then
+                            [ "${prefix}" -le 128 ] || {
+                                warn "wg-quick Address 前缀超范围: ${a}"
+                                return 1
+                            }
+                        else
+                            warn "wg-quick Address 不是合法 IP/CIDR: ${a}"
+                            return 1
+                        fi
+                        case "${ip}" in
+                            0.0.0.0|::)
+                                warn "wg-quick Address 不能是未指定地址: ${a}"
+                                return 1 ;;
                         esac
                         addresses="$(printf '%s' "${addresses}" \
-                            | jq -c --arg x "${a}" '. + [$x]')"
+                            | jq -c --arg x "${a}" \
+                                'if index($x) then . else . + [$x] end')"
                     done
                     unset IFS
                     ;;
-                mtu) validate_port "${value}" && mtu="${value}" ;;
+                mtu)
+                    case "${value}" in
+                        ''|*[!0-9]*)
+                            warn "wg-quick MTU 不合法: ${value}（应为 576-1500 整数）。"
+                            return 1 ;;
+                    esac
+                    mtu="$(normalize_port "${value}")"
+                    if [ "${mtu}" -lt 576 ] || [ "${mtu}" -gt 1500 ]; then
+                        warn "wg-quick MTU 超范围: ${value}（应为 576-1500）。"
+                        return 1
+                    fi
+                    ;;
+                dns)
+                    local d
+                    local IFS=','
+                    for d in ${value}; do
+                        d="$(printf '%s' "${d}" | tr -d '[:space:]')"
+                        validate_ipv4 "${d}" || validate_ipv6 "${d}" \
+                            || validate_hostname "${d}" || {
+                            warn "wg-quick DNS 不合法: ${d}"
+                            return 1
+                        }
+                    done
+                    unset IFS
+                    ignored="${ignored} DNS"
+                    ;;
+                listenport|fwmark|table|saveconfig)
+                    ignored="${ignored} ${key}"
+                    ;;
+                preup|postup|predown|postdown)
+                    warn "wg-quick 配置含脚本钩子 ${key}，脚本绝不执行它，已拒绝导入（删掉该行再导入）。"
+                    return 1 ;;
+                *)
+                    warn "wg-quick [Interface] 未知字段 ${key}，已拒绝（不静默忽略）。"
+                    return 1 ;;
             esac
-        elif [ "${section}" = "peer" ]; then
+        else
             case "${key}" in
                 publickey) peer="${value}" ;;
                 endpoint) endpoint="${value}" ;;
                 persistentkeepalive)
-                    case "${value}" in ''|*[!0-9]*) ;; *) keepalive="${value}" ;; esac
+                    case "${value}" in
+                        ''|*[!0-9]*)
+                            warn "wg-quick PersistentKeepalive 不合法: ${value}（应为 0-3600 整数）。"
+                            return 1 ;;
+                    esac
+                    keepalive="$(normalize_port "${value}")"
+                    [ "${keepalive}" -le 3600 ] || {
+                        warn "wg-quick PersistentKeepalive 超范围: ${value}（应为 0-3600）。"
+                        return 1
+                    }
                     ;;
                 presharedkey) preshared="${value}" ;;
                 reserved)
-                    local nums
-                    nums="$(printf '%s' "${value}" | tr -dc '0-9,' \
-                        | sed -e 's/^,//' -e 's/,$//')"
-                    [ -n "${nums}" ] && reserved="[${nums}]"
+                    # 恰 3 个 0-255 整数，逗号分隔；垃圾字符不剥
+                    local r1 r2 r3 extra
+                    IFS=',' read -r r1 r2 r3 extra <<EOF_R
+${value}
+EOF_R
+                    r1="$(printf '%s' "${r1}" | tr -d '[:space:]')"
+                    r2="$(printf '%s' "${r2}" | tr -d '[:space:]')"
+                    r3="$(printf '%s' "${r3}" | tr -d '[:space:]')"
+                    if [ -n "${extra}" ] \
+                        || [ -z "${r1}" ] || [ -z "${r2}" ] || [ -z "${r3}" ]; then
+                        warn "wg-quick Reserved 不合法: ${value}（应为 3 个 0-255 整数，如 4, 5, 6）。"
+                        return 1
+                    fi
+                    local rv
+                    for rv in "${r1}" "${r2}" "${r3}"; do
+                        case "${rv}" in
+                            ''|*[!0-9]*)
+                                warn "wg-quick Reserved 不合法: ${value}（应为 3 个 0-255 整数）。"
+                                return 1 ;;
+                        esac
+                        [ "$(normalize_port "${rv}")" -le 255 ] || {
+                            warn "wg-quick Reserved 超范围: ${value}（每项 0-255）。"
+                            return 1
+                        }
+                    done
+                    reserved="[$(normalize_port "${r1}"),$(normalize_port "${r2}"),$(normalize_port "${r3}")]"
                     ;;
+                allowedips)
+                    local a has_v4=0 has_v6=0
+                    local IFS=','
+                    for a in ${value}; do
+                        a="$(printf '%s' "${a}" | tr -d '[:space:]')"
+                        case "${a}" in
+                            0.0.0.0/0) has_v4=1 ;;
+                            ::/0) has_v6=1 ;;
+                            */*)
+                                local aip="${a%/*}" aprefix="${a##*/}"
+                                case "${aprefix}" in ''|*[!0-9]*)
+                                    warn "wg-quick AllowedIPs 不合法: ${a}"
+                                    return 1 ;;
+                                esac
+                                validate_ipv4 "${aip}" \
+                                    || validate_ipv6 "${aip}" || {
+                                    warn "wg-quick AllowedIPs 不合法: ${a}"
+                                    return 1
+                                }
+                                ;;
+                            *)
+                                warn "wg-quick AllowedIPs 不合法: ${a}（应为 CIDR）。"
+                                return 1 ;;
+                        esac
+                    done
+                    unset IFS
+                    # 脚本把分流流量全量送 peer：AllowedIPs 窄于
+                    # 全量时语义不一致，明确拒绝而非静默放宽。
+                    # 只有单族全量时另一族不走 WARP，也拒绝。
+                    if [ "${has_v4}" -ne 1 ] || [ "${has_v6}" -ne 1 ]; then
+                        warn "wg-quick AllowedIPs 须同时含 0.0.0.0/0 与 ::/0（当前: ${value}），否则分流语义不一致，已拒绝。"
+                        return 1
+                    fi
+                    ;;
+                *)
+                    warn "wg-quick [Peer] 未知字段 ${key}，已拒绝（不静默忽略）。"
+                    return 1 ;;
             esac
         fi
     done < "${file}"
-    local k
-    for k in "${priv}" "${peer}"; do
-        if [ "${#k}" -ne 44 ] \
-            || [ "$(printf '%s' "${k}" | openssl base64 -d -A 2>/dev/null \
-                    | wc -c)" -ne 32 ]; then
-            warn "wg-quick 配置里的 WireGuard 密钥不合法（应为 44 位 base64）。"
-            return 1
-        fi
-    done
+    [ "${iface_count}" -eq 1 ] && [ "${peer_count}" -eq 1 ] || {
+        warn "wg-quick 配置须恰含一个 [Interface] 与一个 [Peer] 段。"
+        return 1
+    }
+    if ! warp_wg_key_valid "${priv}"; then
+        warn "wg-quick [Interface] PrivateKey 不合法（应为 44 位 base64）。"
+        return 1
+    fi
+    if ! warp_wg_key_valid "${peer}"; then
+        warn "wg-quick [Peer] PublicKey 不合法（应为 44 位 base64）。"
+        return 1
+    fi
+    [ "${priv}" != "${peer}" ] || {
+        warn "wg-quick PrivateKey 与 PublicKey 相同，已拒绝。"
+        return 1
+    }
+    if [ -n "${preshared}" ] && ! warp_wg_key_valid "${preshared}"; then
+        warn "wg-quick PresharedKey 不合法（应为 44 位 base64）。"
+        return 1
+    fi
     [ "${addresses}" != "[]" ] || {
         warn "wg-quick 配置缺少 [Interface] Address。"
         return 1
@@ -4122,11 +5259,25 @@ warp_parse_wg_quick() {
         warn "wg-quick 配置缺少 [Peer] Endpoint。"
         return 1
     }
+    # Endpoint 须显式带端口（wg-quick 语义），不默认猜 2408
+    case "${endpoint}" in
+        '['*']:'[0-9]*|*:[0-9]*) ;;
+        *)
+            warn "wg-quick Endpoint 须带端口（host:port 或 [IPv6]:port）: ${endpoint}"
+            return 1 ;;
+    esac
     local addr_port
     addr_port="$(warp_parse_endpoint "${endpoint}")" || {
         warn "wg-quick 配置 Endpoint 不合法: ${endpoint}"
         return 1
     }
+    if is_private_ip "${addr_port% *}" \
+        || nonstandard_ipv4_private "${addr_port% *}"; then
+        warn "wg-quick Endpoint 是私网地址: ${endpoint}，已拒绝（WARP endpoint 应为公网）。"
+        return 1
+    fi
+    [ -n "${ignored}" ] \
+        && warn "wg-quick 字段${ignored} 已校验但不使用（sing-box WireGuard endpoint 无对应语义）。"
     SB_WARP_PRIV="${priv}" SB_WARP_PRESHARED="${preshared}" \
     jq -cn --arg org "${CFG_WARP_ORG}" \
         --arg peer "${peer}" --arg ep "${addr_port% *}" \
@@ -4138,7 +5289,12 @@ warp_parse_wg_quick() {
           endpoint_port: $port, addresses: $addresses,
           reserved: $reserved, mtu: $mtu, keepalive: $keepalive,
           preshared_key: $ENV.SB_WARP_PRESHARED, device_id: "", access_token: ""}' \
-        > "${out}"
+        > "${out}" || return 1
+    warp_cred_valid_file "${out}" || {
+        warn "wg-quick 导入凭据字段校验不通过，已拒绝。"
+        rm -f "${out}"
+        return 1
+    }
 }
 
 warp_import_wg_quick() {
@@ -4419,22 +5575,22 @@ warp_zt_otp_jwt() {
             ;;
     esac
     if grep -qiE 'turnstile|captcha|hcaptcha' "${page}"; then
-        warn "登录页带人机验证（Turnstile/captcha），脚本无法自动过。"
+        warn "登录页带人机验证（Turnstile/captcha），脚本无法自动过。改走备选：浏览器登录后粘贴 enrollment token、服务令牌，或粘贴 wg-quick 配置（交互流程下一步会给出选项）。"
         return 2
     fi
     local form=""
     if ! form="$(warp_html_form "${page}" email)"; then
         if grep -qiE 'google|microsoft|entra|okta|github|saml|oidc|cloudflare.*sign|sign in with' "${page}"; then
-            warn "登录页没有邮箱验证码入口，组织可能用 IdP 登录（Google/Microsoft 等）或未启用 One-time PIN。"
+            warn "登录页没有邮箱验证码入口，组织可能用 IdP 登录（Google/Microsoft 等）或未启用 One-time PIN。改走备选：浏览器登录后粘贴 enrollment token、服务令牌，或粘贴 wg-quick 配置（交互流程下一步会给出选项）。"
         else
-            warn "登录页没有找到邮箱输入表单（组织可能未启用 One-time PIN，或登录页结构已变化）。"
+            warn "登录页没有找到邮箱输入表单（组织可能未启用 One-time PIN，或登录页结构已变化、HTML 解析失效）。改走备选：浏览器登录后粘贴 enrollment token、服务令牌，或粘贴 wg-quick 配置（交互流程下一步会给出选项；非交互可用 WARP_ZT_TOKEN / 服务令牌环境变量）。"
         fi
         return 2
     fi
     log "向 ${email} 发送登录验证码..." >&2
     warp_submit_form "${jar}" "${origin}" "${form}" "${email}" "${page2}" \
         >/dev/null || {
-        warn "提交邮箱失败（网络或登录页结构变化）。"
+        warn "提交邮箱失败（网络或登录页结构变化、HTML 解析失效）。可改走备选：浏览器登录后粘贴 enrollment token、服务令牌，或粘贴 wg-quick 配置。"
         return 1
     }
     if jwt="$(warp_jwt_from_page "${page2}")"; then
@@ -4443,7 +5599,7 @@ warp_zt_otp_jwt() {
     fi
     local code_form=""
     if ! code_form="$(warp_html_form "${page2}" code)"; then
-        warn "提交邮箱后没出现验证码输入表单（邮箱可能不在 WARP 登录策略内，或组织未启用 One-time PIN；不在策略内的邮箱 Cloudflare 静默不发码）。"
+        warn "提交邮箱后没出现验证码输入表单（邮箱可能不在 WARP 登录策略内，或组织未启用 One-time PIN，或登录页结构已变化、HTML 解析失效；不在策略内的邮箱 Cloudflare 静默不发码）。改走备选：浏览器登录后粘贴 enrollment token、服务令牌，或粘贴 wg-quick 配置（交互流程下一步会给出选项）。"
         return 2
     fi
     local code="" tries=0
@@ -4591,6 +5747,7 @@ warp_attempt_register() {
 EOF
                             printf '选择: ' >&2
                             prompt_read fb || break
+                            fb="$(normalize_number "${fb}")"
                             case "${fb}" in
                                 1) jwt="$(prompt_warp_zt_token)" || jwt="" ;;
                                 2)
@@ -4659,6 +5816,7 @@ EOF
         printf '  0) 返回（取消安装）\n' >&2
         printf '选择 [1]: ' >&2
         prompt_read choice || return 1
+        choice="$(normalize_number "${choice}")"
         case "${choice}" in
             ''|1)
                 CFG_WARP_ENABLED=0; CFG_WARP_MODE=""; CFG_WARP_READY=0
@@ -4682,11 +5840,12 @@ warp_status_text() {
         printf 'WARP: 未启用（singbox warp enable 开启）\n'
         return 0
     fi
-    local ready_text="未就绪（singbox warp rebuild 重试）"
-    if warp_active; then
+    local ready_text problem
+    problem="$(warp_ready_problem)"
+    if [ -z "${problem}" ]; then
         ready_text="就绪"
-    elif [ "${CFG_WARP_READY}" = "1" ]; then
-        ready_text="标记就绪但凭据缺失/损坏（singbox warp rebuild 重建）"
+    else
+        ready_text="${problem}"
     fi
     printf 'WARP: 已启用（%s%s%s），分流域名 %s 个（%s），状态: %s\n' \
         "$(warp_mode_display)" \
@@ -4725,6 +5884,7 @@ cmd_warp_enable() {
 EOF
                 printf '选择: '
                 prompt_read choice || { log "已取消，未做改动。"; return 0; }
+                choice="$(normalize_number "${choice}")"
                 case "${choice}" in
                     1) mode="free"; break ;;
                     2) mode="zero-trust"; break ;;
@@ -4912,6 +6072,7 @@ EOF
         local choice=""
         printf '选择: '
         prompt_read choice || return 0
+        choice="$(normalize_number "${choice}")"
         case "${choice}" in
             1) CLI_WARP_MODE=""; menu_run cmd_warp_enable free "" ;;
             2) CLI_WARP_MODE=""; menu_run cmd_warp_enable zero-trust "" ;;
@@ -4953,7 +6114,7 @@ cert_domains() {
 }
 
 cert_reissue_needed() {
-    # 任一证书组现有证书不可复用（SAN 不精确/未生效/临期/私钥不配）
+    # 任一证书组现有证书不可复用（SAN 不精确/自签/未生效/临期/私钥不配）
     # 且无可复用备份时返回 0（真需要重签，计入 LE 限流）。
     local group domains cert key bcert bkey
     while IFS='|' read -r group domains cert key; do
@@ -4999,6 +6160,7 @@ download_singbox() {
     local arch="$1" dest="$2"
     local api_json tag version asset parsed url digest tarball extract_dir found actual
     DL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/singbox-lite-dl.XXXXXX")"
+    DL_TMP_OWNER_PID="${BASHPID}"
     api_json="${DL_TMP}/release.json"
     log "查询 sing-box 最新版..."
     curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 60 \
@@ -5043,12 +6205,13 @@ download_singbox() {
     mkdir -p "$(dirname "${dest}")"
     cp "${found}" "${dest}"
     chmod +x "${dest}"
-    rm -rf "${DL_TMP}"; DL_TMP=""
+    rm -rf "${DL_TMP}"; DL_TMP=""; DL_TMP_OWNER_PID=""
 }
 
 download_acme() {
     local dest_dir="$1" tarball
     DL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/singbox-lite-acme.XXXXXX")"
+    DL_TMP_OWNER_PID="${BASHPID}"
     tarball="${DL_TMP}/acme.tar.gz"
     log "下载 acme.sh ${ACME_VERSION}..."
     curl -fL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 300 \
@@ -5063,7 +6226,7 @@ download_acme() {
         || die "acme.sh 压缩包结构异常，已停止。"
     [ -f "${dest_dir}/acme.sh-${ACME_VERSION}/dnsapi/dns_cf.sh" ] \
         || die "acme.sh 缺少 dns_cf 插件，已停止。"
-    rm -rf "${DL_TMP}"; DL_TMP=""
+    rm -rf "${DL_TMP}"; DL_TMP=""; DL_TMP_OWNER_PID=""
 }
 
 script_version_of() {
@@ -5369,17 +6532,26 @@ write_nginx_config() {
         local servers=""
         if separate_camo_cert; then
             # 分主域名：伪装站与 CDN 各一张证书，SNI 选 server block。
+            # 未启用伪装站时不对外服务伪装站：CDN 域名非秘密路径
+            # 返回普通 404（与 README 一致，只装 CDN 不带伪装站）。
+            local camo_root=""
+            if feature_enabled camo; then
+                camo_root="
+        root ${WEB_ROOT};
+        index index.html;
+        error_page 404 /404.html;
+        location / { try_files \$uri \$uri/ =404; }"
+            else
+                camo_root="
+        location / { return 404; }"
+            fi
             servers="
     server {
         listen 127.0.0.1:${INTERNAL_HTTPS_PORT} ssl default_server;
         server_name ${CFG_CAMO_DOMAIN};
         ssl_certificate ${CAMO_CERT_PATH};
         ssl_certificate_key ${CAMO_KEY_PATH};
-        ssl_protocols TLSv1.2 TLSv1.3;
-        root ${WEB_ROOT};
-        index index.html;
-        error_page 404 /404.html;${security_headers}
-        location / { try_files \$uri \$uri/ =404; }
+        ssl_protocols TLSv1.2 TLSv1.3;${security_headers}${camo_root}
     }"
             if feature_enabled cdn; then
                 servers="${servers}
@@ -5388,26 +6560,29 @@ write_nginx_config() {
         server_name ${CFG_CDN_DOMAIN};
         ssl_certificate ${CERT_PATH};
         ssl_certificate_key ${KEY_PATH};
-        ssl_protocols TLSv1.2 TLSv1.3;
-        root ${WEB_ROOT};
-        index index.html;
-        error_page 404 /404.html;${security_headers}
-        location / { try_files \$uri \$uri/ =404; }${cdn_location}
+        ssl_protocols TLSv1.2 TLSv1.3;${security_headers}${camo_root}${cdn_location}
     }"
             fi
         else
             local server_names="_"
-            [ -n "${CFG_CAMO_DOMAIN}" ] && server_names="${CFG_CAMO_DOMAIN} ${server_names}"
-            [ -n "${CFG_CDN_DOMAIN}" ] && server_names="${CFG_CDN_DOMAIN} ${server_names}"
+            # 只列已启用功能的域名：禁用后保留的域名不进
+            # server_name（证书 SAN 可能已不含它）。
+            if feature_enabled camo && [ -n "${CFG_CAMO_DOMAIN}" ]; then
+                server_names="${CFG_CAMO_DOMAIN} ${server_names}"
+            fi
+            if feature_enabled cdn && [ -n "${CFG_CDN_DOMAIN}" ]; then
+                server_names="${CFG_CDN_DOMAIN} ${server_names}"
+            fi
             local root_location
-            if feature_enabled camo || feature_enabled cdn; then
+            if feature_enabled camo; then
                 root_location="
         root ${WEB_ROOT};
         index index.html;
         error_page 404 /404.html;
         location / { try_files \$uri \$uri/ =404; }"
             else
-                # 无伪装站：默认 SNI 返回普通 404。
+                # 未启用伪装站（含只装 CDN）：非秘密路径普通 404，
+                # 不对外服务伪装站（与 README 一致）。
                 root_location="
         location / { return 404; }"
             fi
@@ -6267,6 +7442,7 @@ prompt_node_name_prefix_install() {
         printf '  0) 返回\n'
         printf '选择 [1]: '
         prompt_read choice || return 1
+        choice="$(normalize_number "${choice}")"
         case "${choice}" in
             ''|1) CFG_NODE_NAME_PREFIX="${suggested}"; break ;;
             2) CFG_NODE_NAME_PREFIX="$(prompt_custom_node_name_prefix)" || return 1; break ;;
@@ -6290,6 +7466,7 @@ menu_set_node_name_prefix() {
         printf '  0) 返回\n'
         printf '选择: '
         prompt_read choice || return 0
+        choice="$(normalize_number "${choice}")"
         case "${choice}" in
             1) menu_run cmd_set_node_name_prefix auto; return 0 ;;
             2) custom="$(prompt_custom_node_name_prefix)" || return 0
@@ -6587,8 +7764,19 @@ reload_or_restart_service() {
     restart_service "${svc}"
 }
 
+unit_state() {
+    # $1 is-active|is-enabled, $2 unit, $3 兜底值。systemctl 在
+    # inactive/disabled 时仍把状态打到 stdout 后以非零退出，
+    # "$(systemctl ... || printf 兜底)" 会拼出两行（状态+兜底），
+    # 显示成裸「未知」行、unit-state 快照也多出假行。先捕获
+    # stdout、忽略退出码，空输出才用兜底。
+    local out
+    out="$(systemctl "$1" "$2" 2>/dev/null || true)"
+    printf '%s' "${out:-$3}"
+}
+
 service_state() {
-    systemctl is-active "$1" 2>/dev/null || printf '未知'
+    unit_state is-active "$1" '未知'
 }
 
 status_summary() {
@@ -6625,8 +7813,7 @@ status_summary() {
     local svc
     for svc in singbox-lite.service singbox-lite-nginx.service \
                singbox-lite-ddns.timer singbox-lite-renew.timer; do
-        printf '%s: %s\n' "${svc}" \
-            "$(systemctl is-active "${svc}" 2>/dev/null || printf '未知')"
+        printf '%s: %s\n' "${svc}" "$(service_state "${svc}")"
     done
     local cert
     for cert in "${CERT_PATH}" "${CAMO_CERT_PATH}"; do
@@ -6640,13 +7827,20 @@ status_summary() {
     [ -f "${RENEW_STATUS_PATH}" ] \
         && printf '证书续期上次结果: %s\n' "$(cat "${RENEW_STATUS_PATH}")"
     printf '日志: journalctl -u singbox-lite -u singbox-lite-nginx\n'
-    # IP 变化提示（探测失败不吵）
-    local now4 now6
-    now4="$(detect_public_ipv4 2>/dev/null || true)"
-    now6="$(detect_public_ipv6 2>/dev/null || true)"
+    # IP 变化提示（探测失败不吵）。detect_public_ipv* 在 CFG 已有
+    # 值时直接回显存量值，直接调用永远测不出变化（死代码）；
+    # 必须在子 shell 里清掉存量值再真探测。手动指定的 IP 不比
+    # （节点地址以手动值为准，公网探测不同不算变化）。
+    local now4="" now6=""
+    if [ "${CFG_PUBLIC_IPV4_SOURCE}" != "manual" ]; then
+        now4="$(CFG_PUBLIC_IPV4=""; detect_public_ipv4 2>/dev/null || true)"
+    fi
+    if [ "${CFG_PUBLIC_IPV6_SOURCE}" != "manual" ]; then
+        now6="$(CFG_PUBLIC_IPV6=""; detect_public_ipv6 2>/dev/null || true)"
+    fi
     if { [ -n "${now4}" ] && [ "${now4}" != "${CFG_PUBLIC_IPV4}" ]; } \
         || { [ -n "${now6}" ] && [ "${now6}" != "${CFG_PUBLIC_IPV6}" ]; }; then
-        warn "公网 IP 已变化（现 IPv4=${now4:-无} IPv6=${now6:-无}），DDNS 会更新 DNS，节点链接地址需重新导入（查看现有节点）。"
+        warn "公网 IP 已变化（现 IPv4=${now4:-${CFG_PUBLIC_IPV4:-无}} IPv6=${now6:-${CFG_PUBLIC_IPV6:-无}}），DDNS 会更新 DNS，节点链接地址需重新导入（查看现有节点）。"
     fi
 }
 
@@ -6655,8 +7849,8 @@ status_summary() {
 KNOWN_UNITS="singbox-lite.service singbox-lite-nginx.service singbox-lite-ddns.service singbox-lite-ddns.timer singbox-lite-renew.service singbox-lite-renew.timer"
 
 snapshot_system_nginx() {
-    SYSTEM_NGINX_WAS_ACTIVE="$(systemctl is-active nginx.service 2>/dev/null || printf 'inactive')"
-    SYSTEM_NGINX_WAS_ENABLED="$(systemctl is-enabled nginx.service 2>/dev/null || printf 'not-found')"
+    SYSTEM_NGINX_WAS_ACTIVE="$(unit_state is-active nginx.service inactive)"
+    SYSTEM_NGINX_WAS_ENABLED="$(unit_state is-enabled nginx.service not-found)"
 }
 
 restore_system_nginx() {
@@ -6672,43 +7866,110 @@ restore_system_nginx() {
     fi
 }
 
+# absent/present 对称快照：每个受管路径要么存 present 副本，
+# 要么存 absent 标记；回滚只删本次新建（absent）、恢复预存
+# 原文件（present），不误删预存同名文件、不留新建残缺。
+snapshot_path() {
+    # $1 快照目录 $2 条目名 $3 路径
+    if [ -L "$3" ] || [ -e "$3" ]; then
+        cp -a "$3" "$1/$2"
+    else
+        : > "$1/$2-absent"
+    fi
+}
+
+restore_path() {
+    # $1 快照目录 $2 条目名 $3 路径
+    case "$3" in ''|/) return 1 ;; esac
+    if [ -L "$1/$2" ] || [ -e "$1/$2" ]; then
+        rm -rf "$3"
+        mkdir -p "$(dirname "$3")"
+        cp -a "$1/$2" "$3"
+    elif [ -e "$1/$2-absent" ]; then
+        rm -rf "$3"
+    fi
+    return 0
+}
+
+snapshot_existence() {
+    # 只记存在性（log/cache 内容不回滚：日志追加/缓存残留无害，
+    # 但原本不存在的目录回滚时要整删，不留残缺目录）。
+    if [ -e "$3" ] || [ -L "$3" ]; then
+        : > "$1/$2-present"
+    else
+        : > "$1/$2-absent"
+    fi
+}
+
+restore_existence() {
+    case "$3" in ''|/) return 1 ;; esac
+    if [ -e "$1/$2-absent" ]; then
+        rm -rf "$3"
+    fi
+    return 0
+}
+
+snapshot_managed_tree() {
+    # $1 快照目录。变更事务与安装回滚共用的受管文件集：
+    # etc/web/acme 内容、units、logrotate、sing-box 二进制、
+    # opt 内脚本、快捷命令、目录标记、log/cache 存在性。
+    mkdir -p "$1/units"
+    snapshot_path "$1" etc "${ETC_DIR}"
+    snapshot_path "$1" web "${WEB_ROOT}"
+    snapshot_path "$1" acme "${ACME_HOME}"
+    snapshot_path "$1" logrotate "${LOGROTATE_PATH}"
+    snapshot_path "$1" sing-box-bin "${BIN_PATH}"
+    snapshot_path "$1" opt-install.sh "${OPT_DIR}/install.sh"
+    snapshot_path "$1" shortcut "${SHORTCUT_PATH}"
+    snapshot_path "$1" opt-marker "${OPT_DIR}/${MANAGED_MARKER}"
+    snapshot_path "$1" bin-marker "${OPT_DIR}/bin/${MANAGED_MARKER}"
+    snapshot_existence "$1" log "${LOG_DIR}"
+    snapshot_existence "$1" cache "${CACHE_DIR}"
+    local u
+    for u in ${KNOWN_UNITS}; do
+        snapshot_path "$1/units" "${u}" "${UNIT_DIR}/${u}"
+    done
+}
+
+restore_managed_tree() {
+    # $1 快照目录：与 snapshot_managed_tree 对称恢复。
+    restore_path "$1" etc "${ETC_DIR}"
+    restore_path "$1" web "${WEB_ROOT}"
+    restore_path "$1" acme "${ACME_HOME}"
+    local u
+    for u in ${KNOWN_UNITS}; do
+        restore_path "$1/units" "${u}" "${UNIT_DIR}/${u}"
+    done
+    restore_path "$1" logrotate "${LOGROTATE_PATH}"
+    restore_path "$1" sing-box-bin "${BIN_PATH}"
+    restore_path "$1" opt-install.sh "${OPT_DIR}/install.sh"
+    restore_path "$1" shortcut "${SHORTCUT_PATH}"
+    restore_path "$1" opt-marker "${OPT_DIR}/${MANAGED_MARKER}"
+    restore_path "$1" bin-marker "${OPT_DIR}/bin/${MANAGED_MARKER}"
+    restore_existence "$1" log "${LOG_DIR}"
+    restore_existence "$1" cache "${CACHE_DIR}"
+    # opt/bin 目录本身：空了才删（预存外来文件在时 rmdir 失败保留）
+    rmdir "${OPT_DIR}/bin" 2>/dev/null || true
+    rmdir "${OPT_DIR}" 2>/dev/null || true
+    return 0
+}
+
 begin_change() {
-    # 事务快照：etc（含状态/配置/凭据/证书）+ web + acme 注册数据
-    # + units 文件与 enable/active 状态 + logrotate/快捷命令
-    # + 防火墙记录 + 系统 nginx 状态；CF 补偿日志在此开启。
+    # 事务快照：受管文件集（absent/present 对称）+ units
+    # enable/active 状态 + 防火墙记录 + 系统 nginx 状态；
+    # CF 补偿日志在此开启。
     make_tmp
     CHANGE_BACKUP="${TMP_DIR}/change-backup"
     rm -rf "${CHANGE_BACKUP}"
-    mkdir -p "${CHANGE_BACKUP}/units"
-    [ -d "${ETC_DIR}" ] && cp -a "${ETC_DIR}" "${CHANGE_BACKUP}/etc"
-    [ -d "${WEB_ROOT}" ] && cp -a "${WEB_ROOT}" "${CHANGE_BACKUP}/web"
-    if [ -d "${ACME_HOME}" ]; then
-        cp -a "${ACME_HOME}" "${CHANGE_BACKUP}/acme"
-    else
-        : > "${CHANGE_BACKUP}/acme-absent"
-    fi
+    mkdir -p "${CHANGE_BACKUP}"
+    snapshot_managed_tree "${CHANGE_BACKUP}"
     local u
     for u in ${KNOWN_UNITS}; do
-        [ -e "${UNIT_DIR}/${u}" ] && cp -a "${UNIT_DIR}/${u}" "${CHANGE_BACKUP}/units/"
         printf '%s %s %s\n' "${u}" \
-            "$(systemctl is-enabled "${u}" 2>/dev/null || printf 'not-found')" \
-            "$(systemctl is-active "${u}" 2>/dev/null || printf 'inactive')" \
+            "$(unit_state is-enabled "${u}" not-found)" \
+            "$(unit_state is-active "${u}" inactive)" \
             >> "${CHANGE_BACKUP}/unit-state"
     done
-    [ -e "${LOGROTATE_PATH}" ] && cp -a "${LOGROTATE_PATH}" "${CHANGE_BACKUP}/logrotate"
-    if [ -e "${BIN_PATH}" ]; then
-        cp -a "${BIN_PATH}" "${CHANGE_BACKUP}/sing-box-bin"
-    else
-        : > "${CHANGE_BACKUP}/sing-box-bin-absent"
-    fi
-    if [ -e "${OPT_DIR}/install.sh" ]; then
-        cp -a "${OPT_DIR}/install.sh" "${CHANGE_BACKUP}/opt-install.sh"
-    else
-        : > "${CHANGE_BACKUP}/opt-install-absent"
-    fi
-    if [ -L "${SHORTCUT_PATH}" ] || [ -e "${SHORTCUT_PATH}" ]; then
-        cp -a "${SHORTCUT_PATH}" "${CHANGE_BACKUP}/shortcut"
-    fi
     CHANGE_OLD_FIREWALL_RULES="${CFG_FIREWALL_RULES}"
     snapshot_system_nginx
     CF_JOURNAL_FILE="${CHANGE_BACKUP}/cf-journal.jsonl"
@@ -6741,58 +8002,10 @@ rollback_change() {
             esac
         done
         unset IFS
-        [ "${backend}" = "firewalld" ] \
-            && { firewall-cmd --reload >/dev/null 2>&1 || true; }
     fi
     CFG_FIREWALL_RULES="${CHANGE_OLD_FIREWALL_RULES}"
-    # 3) 本机文件恢复
-    if [ -d "${CHANGE_BACKUP}/etc" ]; then
-        rm -rf "${ETC_DIR}"
-        cp -a "${CHANGE_BACKUP}/etc" "${ETC_DIR}"
-    fi
-    if [ -d "${CHANGE_BACKUP}/web" ]; then
-        rm -rf "${WEB_ROOT}"
-        cp -a "${CHANGE_BACKUP}/web" "${WEB_ROOT}"
-    fi
-    if [ -d "${CHANGE_BACKUP}/acme" ]; then
-        rm -rf "${ACME_HOME}"
-        mkdir -p "$(dirname "${ACME_HOME}")"
-        cp -a "${CHANGE_BACKUP}/acme" "${ACME_HOME}"
-    elif [ -e "${CHANGE_BACKUP}/acme-absent" ]; then
-        rm -rf "${ACME_HOME}"
-    fi
-    local u
-    for u in ${KNOWN_UNITS}; do
-        if [ -e "${CHANGE_BACKUP}/units/${u}" ]; then
-            mkdir -p "${UNIT_DIR}"
-            cp -a "${CHANGE_BACKUP}/units/${u}" "${UNIT_DIR}/${u}"
-        else
-            rm -f "${UNIT_DIR}/${u}"
-        fi
-    done
-    if [ -e "${CHANGE_BACKUP}/logrotate" ]; then
-        mkdir -p "$(dirname "${LOGROTATE_PATH}")"
-        cp -a "${CHANGE_BACKUP}/logrotate" "${LOGROTATE_PATH}"
-    else
-        rm -f "${LOGROTATE_PATH}"
-    fi
-    if [ -e "${CHANGE_BACKUP}/sing-box-bin" ]; then
-        mkdir -p "$(dirname "${BIN_PATH}")"
-        cp -a "${CHANGE_BACKUP}/sing-box-bin" "${BIN_PATH}"
-    elif [ -e "${CHANGE_BACKUP}/sing-box-bin-absent" ]; then
-        rm -f "${BIN_PATH}"
-    fi
-    if [ -e "${CHANGE_BACKUP}/opt-install.sh" ]; then
-        mkdir -p "${OPT_DIR}"
-        cp -a "${CHANGE_BACKUP}/opt-install.sh" "${OPT_DIR}/install.sh"
-    elif [ -e "${CHANGE_BACKUP}/opt-install-absent" ]; then
-        rm -f "${OPT_DIR}/install.sh"
-    fi
-    if [ -e "${CHANGE_BACKUP}/shortcut" ] || [ -L "${CHANGE_BACKUP}/shortcut" ]; then
-        mkdir -p "$(dirname "${SHORTCUT_PATH}")"
-        rm -f "${SHORTCUT_PATH}"
-        cp -a "${CHANGE_BACKUP}/shortcut" "${SHORTCUT_PATH}"
-    fi
+    # 3) 本机文件恢复（absent 只删新建、present 恢复预存）
+    restore_managed_tree "${CHANGE_BACKUP}"
     # 4) units enable/active 状态恢复
     systemctl daemon-reload >/dev/null 2>&1 || true
     if [ -f "${CHANGE_BACKUP}/unit-state" ]; then
@@ -6838,7 +8051,8 @@ finish_change() {
     if [ "${ok}" -eq 1 ] && needs_nginx; then
         write_nginx_config "${NGINX_CONF}" || ok=0
         chmod 644 "${NGINX_CONF}" 2>/dev/null || true
-        if feature_enabled camo || feature_enabled cdn; then
+        # 只装 CDN 不生成/服务伪装站（与 nginx 配置一致）。
+        if feature_enabled camo; then
             write_camo_site "${WEB_ROOT}" || ok=0
         fi
     fi
@@ -6887,34 +8101,52 @@ finish_change() {
     offer_test_nodes
 }
 
+snapshot_install_preexisting() {
+    # 安装确认后、任何副作用前快照预存受管文件（absent/present
+    # 对称）：回滚只删本次新建、恢复预存同名文件（如预存的
+    # logrotate/伪装站 index.html/etc 下文件），不误删预存。
+    make_tmp
+    INSTALL_BACKUP="${TMP_DIR}/install-backup"
+    rm -rf "${INSTALL_BACKUP}"
+    mkdir -p "${INSTALL_BACKUP}"
+    snapshot_managed_tree "${INSTALL_BACKUP}"
+}
+
 rollback_install() {
     warn "安装失败，正在清理本次安装写入的本机文件..."
     # Cloudflare 侧补偿：本次新建/改动的 DNS、规则、SSL 恢复原值
     cf_journal_rollback || true
     systemctl disable --now singbox-lite.service singbox-lite-nginx.service \
         singbox-lite-ddns.timer singbox-lite-renew.timer >/dev/null 2>&1 || true
-    rm -f "${UNIT_DIR}/singbox-lite.service" "${UNIT_DIR}/singbox-lite-nginx.service" \
-        "${UNIT_DIR}/singbox-lite-ddns.service" "${UNIT_DIR}/singbox-lite-ddns.timer" \
-        "${UNIT_DIR}/singbox-lite-renew.service" "${UNIT_DIR}/singbox-lite-renew.timer" \
-        "${LOGROTATE_PATH}" "${SHORTCUT_PATH}"
-    systemctl daemon-reload >/dev/null 2>&1 || true
     remove_firewall_rules
     # 证书不随回滚删除：备份到 /root 供重装复用，免重签撞限流。
+    # 须在恢复 etc 快照前做（现证书可能正是本次新签的）。
     if [ -f "${CERT_PATH}" ] || [ -f "${CAMO_CERT_PATH}" ]; then
-        local cert_backup="${CERT_BACKUP_DIR}"
-        ensure_managed_dir "${cert_backup}"; chmod 700 "${cert_backup}"
-        [ -f "${CERT_PATH}" ] && install -m 644 "${CERT_PATH}" "${cert_backup}/cert.pem"
-        [ -f "${KEY_PATH}" ] && install -m 600 "${KEY_PATH}" "${cert_backup}/key.pem"
-        [ -f "${CAMO_CERT_PATH}" ] && install -m 644 "${CAMO_CERT_PATH}" "${cert_backup}/camo-cert.pem"
-        [ -f "${CAMO_KEY_PATH}" ] && install -m 600 "${CAMO_KEY_PATH}" "${cert_backup}/camo-key.pem"
-        warn "证书已备份到 ${cert_backup}，未删除。"
+        # 逐对校验后备份：坏证书不覆盖已有好备份
+        [ -f "${CERT_PATH}" ] \
+            && backup_cert_pair "${CERT_PATH}" "${KEY_PATH}" cert.pem key.pem || true
+        [ -f "${CAMO_CERT_PATH}" ] \
+            && backup_cert_pair "${CAMO_CERT_PATH}" "${CAMO_KEY_PATH}" \
+                camo-cert.pem camo-key.pem || true
     fi
-    remove_install_dirs
+    if [ -n "${INSTALL_BACKUP}" ] && [ -d "${INSTALL_BACKUP}" ]; then
+        # 对称恢复：absent 只删本次新建，present 恢复预存原文件
+        restore_managed_tree "${INSTALL_BACKUP}"
+        INSTALL_BACKUP=""
+    else
+        # 无快照兜底（不应发生）：按标记删受管目录，失败不中断收尾
+        rm -f "${UNIT_DIR}/singbox-lite.service" "${UNIT_DIR}/singbox-lite-nginx.service" \
+            "${UNIT_DIR}/singbox-lite-ddns.service" "${UNIT_DIR}/singbox-lite-ddns.timer" \
+            "${UNIT_DIR}/singbox-lite-renew.service" "${UNIT_DIR}/singbox-lite-renew.timer" \
+            "${LOGROTATE_PATH}" "${SHORTCUT_PATH}"
+        remove_install_dirs || true
+    fi
+    systemctl daemon-reload >/dev/null 2>&1 || true
     if [ "${CREATED_USER}" -eq 1 ] && id "${SERVICE_USER}" >/dev/null 2>&1; then
         userdel "${SERVICE_USER}" >/dev/null 2>&1 || true
     fi
     restore_system_nginx
-    warn "本机已清理。Cloudflare DNS/Origin Rule/SSL 已按补偿日志恢复原值（失败项见上方警告，需手动确认）；已签证书计入 LE 限流无法撤销，证书文件已备份保留；apt 安装的软件包不卸载（见 README 回滚边界）。"
+    warn "本机已清理（预存同名文件已恢复原样）。Cloudflare DNS/Origin Rule/SSL 已按补偿日志恢复原值（失败项见上方警告，需手动确认）；已签证书计入 LE 限流无法撤销，证书文件已备份保留；apt 安装的软件包不卸载（见 README 回滚边界）。"
 }
 
 install_traps() {
@@ -6964,6 +8196,27 @@ cert_key_matches() {
     [ -n "${cert_pub}" ] && [ "${cert_pub}" = "${key_pub}" ]
 }
 
+cert_issuer() {
+    openssl x509 -in "$1" -noout -issuer -nameopt RFC2253 2>/dev/null \
+        | sed -n 's/^issuer=//p'
+}
+
+cert_subject() {
+    openssl x509 -in "$1" -noout -subject -nameopt RFC2253 2>/dev/null \
+        | sed -n 's/^subject=//p'
+}
+
+cert_self_signed() {
+    # issuer == subject 判自签：自签证书 SAN 再对也不能复用
+    # （客户端不信任、伪装站/AnyTLS/Hy2 全会被拒），必须重签
+    # 公共 CA 证书。解析失败也按自签处理（不复用）。
+    local issuer subject
+    issuer="$(cert_issuer "$1")"
+    subject="$(cert_subject "$1")"
+    [ -n "${issuer}" ] && [ -n "${subject}" ] || return 0
+    [ "${issuer}" = "${subject}" ]
+}
+
 cert_reusable() {
     # $1 证书 $2 私钥 $3 域名逗号列表：现有证书 SAN 与所需域名
     # 精确相等（超集不复用：分主域名时伪装证书多带 CDN 域名会
@@ -6974,6 +8227,7 @@ cert_reusable() {
     [ -f "${cert}" ] && [ -f "${key}" ] || return 1
     command -v openssl >/dev/null 2>&1 || return 1
     cert_key_matches "${cert}" "${key}" || return 1
+    cert_self_signed "${cert}" && return 1
     openssl x509 -in "${cert}" -noout -checkend 2592000 >/dev/null 2>&1 || return 1
     start="$(cert_epoch "${cert}" -startdate 2>/dev/null)" || return 1
     now="$(date +%s)"
@@ -7001,6 +8255,8 @@ backup_cert_pairs() {
     # 认 cert.pem/key.pem、camo-cert.pem/camo-key.pem 及任意 *-cert.pem/*-key.pem 配对。
     [ -d "${CERT_BACKUP_DIR}" ] || return 0
     local cert key base
+    # 意向 glob 在子 shell 局部开启（全局 set -f）；输出经 stdout。
+    ( set +f
     for cert in "${CERT_BACKUP_DIR}"/*cert*.pem; do
         [ -f "${cert}" ] || continue
         base="$(basename "${cert}")"
@@ -7010,7 +8266,7 @@ backup_cert_pairs() {
             *) continue ;;
         esac
         [ -f "${key}" ] && printf '%s|%s\n' "${cert}" "${key}"
-    done
+    done )
 }
 
 find_reusable_backup_cert() {
@@ -7027,7 +8283,7 @@ find_reusable_backup_cert() {
         fi
         sans="$(cert_sans "${cert}" | tr '\n' ',' | sed 's/,$//')"
         enddate="$(cert_enddate "${cert}")"
-        warn "检测到证书备份 ${cert}（SAN: ${sans:-解析失败}，到期: ${enddate:-未知}），SAN 与所需域名 ${domains} 不精确相等、未生效或 30 天内到期，不复用，正常签发。"
+        warn "检测到证书备份 ${cert}（SAN: ${sans:-解析失败}，到期: ${enddate:-未知}），SAN 与所需域名 ${domains} 不精确相等、自签、未生效或 30 天内到期，不复用，正常签发。"
     done <<EOF
 $(backup_cert_pairs)
 EOF
@@ -7042,6 +8298,57 @@ restore_backup_cert() {
     log "已复用证书备份（SAN: $5，到期: $6），跳过 ACME 签发（随后注册 acme 续期），避免撞 Let's Encrypt 上限。"
 }
 
+
+cert_pair_backup_worthy() {
+    # $1 证书 $2 私钥：值得备份/复用的好证书对——可解析、
+    # 私钥配对、SAN 非空、非自签、已生效且未过期。
+    [ -f "$1" ] && [ -f "$2" ] || return 1
+    cert_key_matches "$1" "$2" || return 1
+    cert_self_signed "$1" && return 1
+    [ -n "$(cert_sans "$1")" ] || return 1
+    openssl x509 -in "$1" -noout -checkend 0 >/dev/null 2>&1 || return 1
+    local start now
+    start="$(cert_epoch "$1" -startdate 2>/dev/null)" || return 1
+    now="$(date +%s)"
+    [ "${start}" -le $((now + 300)) ]
+}
+
+backup_cert_pair() {
+    # $1 源证书 $2 源私钥 $3 备份证书名 $4 备份私钥名。
+    # 写入前校验：源是坏证书（损坏/不配对/自签/过期）时绝不
+    # 覆盖已有好备份；无好备份也不存坏证书误导重装复用。
+    # 同 SAN 时已有备份到期更晚也保留旧的（不拿临期换长效）。
+    local src_cert="$1" src_key="$2" dst_cert="${CERT_BACKUP_DIR}/$3" \
+        dst_key="${CERT_BACKUP_DIR}/$4"
+    if ! cert_pair_backup_worthy "${src_cert}" "${src_key}"; then
+        if cert_pair_backup_worthy "${dst_cert}" "${dst_key}"; then
+            warn "当前证书 ${src_cert} 已损坏/自签/过期/私钥不配，不覆盖已有好备份 ${dst_cert}。"
+        else
+            warn "当前证书 ${src_cert} 已损坏/自签/过期/私钥不配，不备份（重装时正常签发）。"
+        fi
+        return 1
+    fi
+    if cert_pair_backup_worthy "${dst_cert}" "${dst_key}"; then
+        local src_sans dst_sans src_end dst_end
+        src_sans="$(cert_sans "${src_cert}" | sort -u)"
+        dst_sans="$(cert_sans "${dst_cert}" | sort -u)"
+        src_end="$(cert_epoch "${src_cert}" -enddate 2>/dev/null || printf '0')"
+        dst_end="$(cert_epoch "${dst_cert}" -enddate 2>/dev/null || printf '0')"
+        if [ "${src_sans}" = "${dst_sans}" ] \
+            && [ "${dst_end}" -gt "${src_end}" ]; then
+            log "已有证书备份 ${dst_cert} 到期更晚（$(cert_enddate "${dst_cert}")），保留旧备份不覆盖。"
+            return 0
+        fi
+    fi
+    ensure_managed_dir "${CERT_BACKUP_DIR}"
+    chmod 700 "${CERT_BACKUP_DIR}"
+    install -m 644 "${src_cert}" "${dst_cert}.tmp"
+    install -m 600 "${src_key}" "${dst_key}.tmp"
+    mv "${dst_cert}.tmp" "${dst_cert}"
+    mv "${dst_key}.tmp" "${dst_key}"
+    log "证书已备份到 ${dst_cert}（SAN: $(cert_sans "${src_cert}" | tr '\n' ',' | sed 's/,$//')，到期: $(cert_enddate "${src_cert}")）。"
+    return 0
+}
 
 cert_epoch() {
     # $1 证书 $2 -enddate|-startdate，输出 epoch 秒；解析失败返回 1。
@@ -7083,13 +8390,142 @@ acme_registered() {
     [ -f "${conf}" ] && grep -q '^Le_Domain=' "${conf}"
 }
 
-acme_conf_set() {
-    # $1 conf $2 键 $3 值（域名/数字/URL，无单引号）。有则改、无则加。
-    if grep -q "^$2=" "$1" 2>/dev/null; then
-        sed -i "s|^$2=.*|$2='$3'|" "$1"
-    else
-        printf "%s='%s'\n" "$2" "$3" >> "$1"
+acme_conf_value() {
+    # $1 conf $2 键：输出值（去首尾单/双引号）；无此键输出空。
+    # 只读解析，绝不 source conf（内容不可信时不执行）。
+    [ -f "$1" ] || return 0
+    sed -n "s/^$2=//p" "$1" | head -n 1 \
+        | sed -e "s/^'//" -e "s/'$//" -e 's/^"//' -e 's/"$//'
+}
+
+sorted_domain_set() {
+    # $1 逗号域名列表 -> 小写排序后逗号列表（集合比较用）。
+    printf '%s' "$1" | tr ',' '\n' | tr 'A-Z' 'a-z' \
+        | grep -v '^$' | sort -u | paste -sd, -
+}
+
+acme_registration_matches() {
+    # $1 域名逗号列表 $2 证书路径 $3 私钥路径：注册 conf 的
+    # 首域名/alt 集合与当前证书组一致，且 install-cert 目标
+    # （若已记录）指向本组证书/私钥，才算注册健康。alt 残留旧
+    # 域名时续期会把旧 SAN 覆盖回现证书，必须判不健康。
+    local domains="$1" cert="$2" key="$3" first="${1%%,*}"
+    local conf le_domain le_alt target_cert target_key reg_set
+    conf="$(acme_domain_dir "${first}")/${first}.conf"
+    [ -f "${conf}" ] || return 1
+    le_domain="$(acme_conf_value "${conf}" Le_Domain)"
+    [ "$(printf '%s' "${le_domain}" | tr 'A-Z' 'a-z')" \
+        = "$(printf '%s' "${first}" | tr 'A-Z' 'a-z')" ] || return 1
+    le_alt="$(acme_conf_value "${conf}" Le_Alt)"
+    reg_set="$(sorted_domain_set "${le_domain}${le_alt:+,${le_alt}}")"
+    [ "${reg_set}" = "$(sorted_domain_set "${domains}")" ] || return 1
+    target_cert="$(acme_conf_value "${conf}" Le_RealFullChainPath)"
+    target_key="$(acme_conf_value "${conf}" Le_RealKeyPath)"
+    if [ -n "${target_cert}" ] && [ "${target_cert}" != "${cert}" ]; then
+        return 1
     fi
+    if [ -n "${target_key}" ] && [ "${target_key}" != "${key}" ]; then
+        return 1
+    fi
+    return 0
+}
+
+cleanup_stale_acme_registrations() {
+    # 清理不再属于当前证书组的旧 acme 注册（换域名/启停协议后
+    # 旧首域名或旧 alt 残留）：续期若全量跑会把旧 SAN 证书
+    # install-cert 覆盖回现证书路径。谨慎原则：只删脚本管理
+    # 的注册——位于 ACME_HOME、conf 格式为脚本注册（Le_Domain
+    # 与目录名一致）、且 install-cert 目标指向脚本证书/私钥
+    # 路径；目标指向别处的注册（用户其它用途）一律保留。
+    [ -d "${ACME_HOME}" ] || return 0
+    local groups group domains cert key current=""
+    groups="$(cert_groups)"
+    while IFS='|' read -r group domains cert key; do
+        [ -n "${group}" ] || continue
+        current="${current}${domains%%,*}|$(sorted_domain_set "${domains}")|${cert}|${key}
+"
+    done <<EOF_GROUPS
+${groups}
+EOF_GROUPS
+    local dirs dir base domain conf le_domain le_alt reg_set
+    local target_cert target_key belongs line c_first c_set c_cert c_key
+    dirs="$(set +f; printf '%s\n' "${ACME_HOME}"/*_ecc)"
+    while IFS= read -r dir; do
+        [ -d "${dir}" ] || continue
+        base="$(basename "${dir}")"
+        domain="${base%_ecc}"
+        validate_hostname "${domain}" || continue
+        conf="${dir}/${domain}.conf"
+        [ -f "${conf}" ] || continue
+        le_domain="$(acme_conf_value "${conf}" Le_Domain)"
+        [ "$(printf '%s' "${le_domain}" | tr 'A-Z' 'a-z')" = "${domain}" ] \
+            || continue
+        target_cert="$(acme_conf_value "${conf}" Le_RealFullChainPath)"
+        target_key="$(acme_conf_value "${conf}" Le_RealKeyPath)"
+        case "${target_cert}" in
+            "${CERT_PATH}"|"${CAMO_CERT_PATH}") ;;
+            *)
+                case "${target_key}" in
+                    "${KEY_PATH}"|"${CAMO_KEY_PATH}") ;;
+                    *) continue ;;
+                esac
+                ;;
+        esac
+        le_alt="$(acme_conf_value "${conf}" Le_Alt)"
+        reg_set="$(sorted_domain_set "${le_domain}${le_alt:+,${le_alt}}")"
+        belongs=0
+        while IFS='|' read -r c_first c_set c_cert c_key; do
+            [ -n "${c_first}" ] || continue
+            if [ "${c_first}" = "${domain}" ] \
+                && [ "${c_set}" = "${reg_set}" ] \
+                && { [ "${target_cert}" = "${c_cert}" ] \
+                     || [ "${target_key}" = "${c_key}" ]; }; then
+                belongs=1
+                break
+            fi
+        done <<EOF_CUR
+${current}
+EOF_CUR
+        if [ "${belongs}" -eq 0 ]; then
+            rm -rf "${dir}"
+            log "已清理旧 acme 注册 ${domain}（SAN: ${reg_set}，不再属于当前证书组，避免续期覆盖现证书）。"
+        fi
+    done <<EOF_DIRS
+${dirs}
+EOF_DIRS
+    return 0
+}
+
+acme_conf_set() {
+    # $1 conf $2 键 $3 值。有则改（重复键只保留一行）、无则加。
+    # 值按 shell 单引号规则转义（' -> '\''），含 & | 等字符
+    # 也不被 sed 替换语义改写；含换行的值拒绝。
+    local conf="$1" key="$2" value="$3" escaped tmp line written=0
+    case "${value}" in
+        *$'\n'*|*$'\r'*) return 1 ;;
+    esac
+    escaped="$(printf '%s' "${value}" | sed "s/'/'\\\\''/g")"
+    tmp="${conf}.tmp"
+    : > "${tmp}"
+    chmod 600 "${tmp}" 2>/dev/null || true
+    if [ -f "${conf}" ]; then
+        while IFS= read -r line || [ -n "${line}" ]; do
+            case "${line}" in
+                "${key}="*)
+                    if [ "${written}" -eq 0 ]; then
+                        printf "%s='%s'\n" "${key}" "${escaped}" >> "${tmp}"
+                        written=1
+                    fi
+                    ;;
+                *) printf '%s\n' "${line}" >> "${tmp}" ;;
+            esac
+        done < "${conf}"
+    fi
+    [ "${written}" -eq 1 ] \
+        || printf "%s='%s'\n" "${key}" "${escaped}" >> "${tmp}"
+    cat "${tmp}" > "${conf}"
+    rm -f "${tmp}"
+    chmod 600 "${conf}" 2>/dev/null || true
 }
 
 ensure_acme_registration() {
@@ -7097,7 +8533,7 @@ ensure_acme_registration() {
     # 复用证书（现有/备份恢复）时 acme 数据可能已被普通卸载删掉：
     # 把证书播种回 acme 目录并写注册 conf（DNS-01 + 域名 + 下次
     # 续期时间=到期前30天），之后 --install-cert 记录部署路径与
-    # reloadcmd，--cron 才能真正续期，而不是静默过期。
+    # reloadcmd，逐组 --renew 才能真正续期，而不是静默过期。
     # issued（刚签发）时 acme 目录里是新证书，绝不能用目标路径的
     # 旧证书覆盖它，只同步 conf 字段。
     local domains="$1" cert="$2" key="$3" mode="${4:-reuse}"
@@ -7243,6 +8679,9 @@ issue_certs() {
     done <<EOF
 $(cert_groups)
 EOF
+    # 当前组注册完成后清理旧组注册（换域名/启停协议残留），
+    # 避免旧注册续期时把旧 SAN 覆盖回现证书路径。
+    cleanup_stale_acme_registrations
 }
 
 ensure_acme() {
@@ -7395,7 +8834,8 @@ install_pending_outbounds() {
         name="${PENDING_OUTBOUND_NAMES[${i}]}"
         file="${PENDING_OUTBOUND_FILES[${i}]}"
         bindings="${PENDING_OUTBOUND_BINDINGS[${i}]}"
-        otype="$(validate_outbound_json "${file}")"
+        otype="$(validate_outbound_json "${file}")" \
+            || die "出站 ${name} 校验失败，已取消安装。"
         jq --arg tag "${name}" '.tag = $tag' "${file}" > "${TMP_DIR}/ob-${name}.json"
         install -m 0600 "${TMP_DIR}/ob-${name}.json" "${OUTBOUNDS_DIR}/${name}.json"
         local normalized_bindings
@@ -7517,6 +8957,7 @@ EOF
             printf '输入编号: ' >&2
         fi
         prompt_read choice || return 1
+        choice="$(normalize_number "${choice}")"
         case "${choice}" in
             '')
                 if [ -n "${2:-}" ]; then
@@ -7529,7 +8970,7 @@ EOF
             *)
                 if [ "${choice}" -ge 1 ] && [ "${choice}" -le "${count}" ]; then
                     printf '%s' "${CF_ZONES_JSON}" \
-                        | jq -r --argjson i "$((choice - 1))" '.[$i].name'
+                        | jq -r --argjson i "$((10#${choice} - 1))" '.[$i].name'
                     return 0
                 fi
                 printf '请输入 1-%s 的编号（0 返回）。\n' "${count}" >&2 ;;
@@ -7562,6 +9003,7 @@ prompt_zones() {
         printf '  1) 重选伪装主域名\n  2) 改为同一主域名\n  0) 返回\n选择: '
         local choice=""
         prompt_read choice || return 1
+        choice="$(normalize_number "${choice}")"
         case "${choice}" in
             1) continue ;;
             2)
@@ -7591,6 +9033,7 @@ probe_selected_zones_or_retry() {
             local choice=""
             printf '1) 已改好权限，重新判断\n2) 重新输入 Token\n0) 返回\n选择: '
             prompt_read choice || return 1
+            choice="$(normalize_number "${choice}")"
             case "${choice}" in
                 2)
                     local trc=0
@@ -7780,7 +9223,7 @@ prompt_bindings() {
                     esac ;;
                 *)
                     if [ "${token}" -ge 1 ] && [ "${token}" -le "${#protos[@]}" ]; then
-                        proto="${protos[$((token - 1))]}"
+                        proto="${protos[$((10#${token} - 1))]}"
                         case ",${picked}," in
                             *",${proto},"*) ;;
                             *) picked="${picked:+${picked},}${proto}" ;;
@@ -7855,10 +9298,14 @@ prompt_one_outbound() {
                 fi
                 ;;
         esac
-        otype="$(validate_outbound_json "${file}" 2>&1)" || {
-            printf '%s\n请重输（或回车跳过这条）。\n' "${otype}" >&2
+        # 不捕获 stderr：危险字段清单与 y/n 确认必须直达终端
+        # 让用户看清再确认；type 经全局变量回传，stdout 丢弃。
+        # 校验失败原因已由 validate_outbound_json 写 stderr。
+        if ! validate_outbound_json "${file}" >/dev/null; then
+            printf '请重输（或回车跳过这条）。\n' >&2
             continue
-        }
+        fi
+        otype="${VALIDATED_OUTBOUND_TYPE}"
         # 定出站名：固定名 > 链接 #名称清洗结果 > 自动 relay-N，均可改。
         if [ -n "${fixed_name}" ]; then
             PROMPT_OB_NAME="${fixed_name}"
@@ -8001,7 +9448,8 @@ validate_pending_outbounds() {
         validate_outbound_name "${name}" \
             || die "出站名字不合法: ${name}（不能是 direct）。"
         [ -r "${file}" ] || die "读不到出站文件: ${file}（出站 ${name}）"
-        validate_outbound_json "${file}" >/dev/null
+        validate_outbound_json "${file}" >/dev/null \
+            || die "出站 ${name} 校验失败，已取消。"
         if [ "${check_bindings}" = "1" ]; then
             normalize_bindings "${bindings}" >/dev/null \
                 || die "出站 ${name} 绑定协议不合法: ${bindings}（已启用: ${CFG_FEATURES}）。"
@@ -8298,6 +9746,7 @@ EOF
         local choice=""
         printf '选择: '
         prompt_read choice || return 1
+        choice="$(normalize_number "${choice}")"
         case "${choice}" in
             1)
                 prompt_features_interactive || continue
@@ -8341,6 +9790,7 @@ install_summary_and_confirm() {
             printf '  1) 修改端口\n  0) 取消安装\n选择: '
             local pchoice=""
             prompt_read pchoice || return 1
+            pchoice="$(normalize_number "${pchoice}")"
             if [ "${pchoice}" = "1" ]; then
                 collect_install_ports || return 1
                 continue
@@ -8354,6 +9804,7 @@ install_summary_and_confirm() {
         printf '  1) 确认安装\n  2) 返回修改\n  0) 取消安装\n选择 [1]: '
         local choice=""
         prompt_read choice || return 1
+        choice="$(normalize_number "${choice}")"
         case "${choice}" in
             ''|1) return 0 ;;
             2) install_summary_modify || true ;;
@@ -8381,10 +9832,38 @@ install_prevalidate_noninteractive() {
         features=""
     fi
     CFG_FEATURES="${features}"
+    # 与 load_input 同覆盖的字段级校验（副作用前一次性列全，
+    # 不等装到一半才逐个 die）：Token 格式/域名/前缀/IP/枚举。
+    local token_in zone_in camo_zone_in
+    token_in="$(input_value CLOUDFLARE_TOKEN)"
+    zone_in="$(normalize_domain "$(input_value ZONE_NAME)")"
+    camo_zone_in="$(normalize_domain "$(input_value CAMO_ZONE_NAME)")"
+    if [ -n "${token_in}" ] && ! validate_cf_token "${token_in}"; then
+        problems+=("CLOUDFLARE_TOKEN 含非法字符（只允许字母/数字/._~-）")
+    fi
+    if [ -n "${zone_in}" ] && ! validate_hostname "${zone_in}"; then
+        problems+=("ZONE_NAME 不合法: ${zone_in}")
+    fi
+    if [ -n "${camo_zone_in}" ] && ! validate_hostname "${camo_zone_in}"; then
+        problems+=("CAMO_ZONE_NAME 不合法: ${camo_zone_in}")
+    fi
+    local prefix_in
+    for prefix_in in "$(input_value CAMO_PREFIX)" "$(input_value CDN_PREFIX)"; do
+        [ -n "${prefix_in}" ] || continue
+        validate_prefix "$(normalize_domain "${prefix_in}")" \
+            || problems+=("子域名前缀不合法: ${prefix_in}（字母/数字/连字符/点，@ 表示主域名本身）")
+    done
+    CFG_ZONE="${zone_in}"
+    CFG_CAMO_ZONE="${camo_zone_in}"
+    CFG_CAMO_PREFIX="$(normalize_domain "$(input_value CAMO_PREFIX)")"
+    CFG_CDN_PREFIX="$(normalize_domain "$(input_value CDN_PREFIX)")"
+    CFG_CAMO_DOMAIN="$(normalize_domain "$(input_value CAMO_DOMAIN)")"
+    CFG_CDN_DOMAIN="$(normalize_domain "$(input_value CDN_DOMAIN)")"
+    derive_domains
     if [ -n "${features}" ] && needs_cf_cert; then
-        [ -n "$(input_value CLOUDFLARE_TOKEN)" ] \
+        [ -n "${token_in}" ] \
             || problems+=("缺少 CLOUDFLARE_TOKEN（所选功能需要域名证书）")
-        [ -n "$(input_value ZONE_NAME)" ] \
+        [ -n "${zone_in}" ] \
             || problems+=("缺少 ZONE_NAME（主域名，如 example.com）")
         if feature_enabled cdn \
             && [ -z "$(input_value CDN_PREFIX)" ] \
@@ -8392,12 +9871,87 @@ install_prevalidate_noninteractive() {
             problems+=("cdn 缺少 CDN_PREFIX（如 cdn）或 CDN_DOMAIN")
         fi
         # camo 前缀可默认公司名首词，不算缺失
+        if feature_enabled cdn && [ -n "${CFG_CDN_DOMAIN}" ] \
+            && [ -n "${CFG_ZONE}" ] \
+            && ! domain_in_zone "${CFG_CDN_DOMAIN}" "${CFG_ZONE}"; then
+            problems+=("CDN 域名 (${CFG_CDN_DOMAIN}) 不在主域名 (${CFG_ZONE}) 之下")
+        fi
+        if feature_enabled camo && [ -n "${CFG_CAMO_DOMAIN}" ] \
+            && [ -n "${CFG_CAMO_ZONE}" ] \
+            && ! domain_in_zone "${CFG_CAMO_DOMAIN}" "${CFG_CAMO_ZONE}"; then
+            problems+=("伪装域名 (${CFG_CAMO_DOMAIN}) 不在伪装主域名 (${CFG_CAMO_ZONE}) 之下")
+        fi
+        if [ -n "${CFG_CAMO_DOMAIN}" ] \
+            && [ "${CFG_CAMO_DOMAIN}" = "${CFG_CDN_DOMAIN}" ]; then
+            problems+=("伪装域名与 CDN 域名不能相同: ${CFG_CAMO_DOMAIN}")
+        fi
     fi
-    if [ -n "${features}" ] && feature_enabled reality \
-        && [ -z "$(input_value REALITY_DOMAIN)" ] \
-        && [ -z "$(input_value REALITY_TARGET)" ]; then
-        problems+=("reality 缺少 REALITY_DOMAIN（完整域名）")
+    local reality_in
+    reality_in="$(normalize_domain "$(input_value REALITY_DOMAIN)")"
+    [ -n "${reality_in}" ] \
+        || reality_in="$(normalize_domain "$(input_value REALITY_TARGET)")"
+    if [ -n "${features}" ] && feature_enabled reality; then
+        if [ -z "${reality_in}" ]; then
+            problems+=("reality 缺少 REALITY_DOMAIN（完整域名）")
+        elif ! validate_hostname "${reality_in}"; then
+            problems+=("REALITY_DOMAIN 不合法: ${reality_in}")
+        elif [ "${reality_in}" = "${CFG_CAMO_DOMAIN}" ] \
+            || [ "${reality_in}" = "${CFG_CDN_DOMAIN}" ]; then
+            problems+=("Reality 域名 ${reality_in} 与自有域名冲突，SNI 分流会撞")
+        fi
     fi
+    local pub4 pub6
+    pub4="$(input_value PUBLIC_IPV4)"; pub6="$(input_value PUBLIC_IPV6)"
+    if [ -n "${pub4}" ] && ! validate_ipv4 "${pub4}"; then
+        problems+=("PUBLIC_IPV4 不合法: ${pub4}")
+    fi
+    if [ -n "${pub6}" ] && ! validate_ipv6 "${pub6}"; then
+        problems+=("PUBLIC_IPV6 不合法: ${pub6}")
+    fi
+    case "$(input_value HY2_OBFS)" in
+        ''|0|1) ;;
+        *) problems+=("HY2_OBFS 只能是 0 或 1（默认 1 开混淆）") ;;
+    esac
+    if [ -n "$(input_value SS_PORT)" ] \
+        && ! validate_port "$(input_value SS_PORT)"; then
+        problems+=("SS_PORT 不合法: $(input_value SS_PORT)（应为 1-65535）")
+    fi
+    local ss_allow
+    ss_allow="$(input_value SS_ALLOW_IP)"
+    if [ -n "${ss_allow}" ] && ! validate_ipv4 "${ss_allow}" \
+        && ! validate_ipv6 "${ss_allow}"; then
+        problems+=("SS_ALLOW_IP 不合法: ${ss_allow}")
+    fi
+    local pref_in
+    pref_in="$(input_value CDN_PREFERRED_DOMAIN)"
+    if [ -n "${pref_in}" ] \
+        && ! validate_hostname "$(normalize_domain "${pref_in}")"; then
+        problems+=("CDN_PREFERRED_DOMAIN 不合法: ${pref_in}")
+    fi
+    local acme_email_in
+    acme_email_in="$(input_value ACME_EMAIL)"
+    if [ -n "${acme_email_in}" ] && ! validate_email "${acme_email_in}"; then
+        problems+=("ACME_EMAIL 不合法: ${acme_email_in}")
+    fi
+    case "$(input_value FIREWALL_AUTO)" in
+        ''|0|1) ;;
+        *) problems+=("FIREWALL_AUTO 只能是 0 或 1") ;;
+    esac
+    local node_prefix_in=""
+    if [ "${CLI_NODE_NAME_PREFIX_SET}" -eq 1 ]; then
+        node_prefix_in="${CLI_NODE_NAME_PREFIX}"
+    else
+        node_prefix_in="$(input_value NODE_NAME_PREFIX)"
+    fi
+    case "$(printf '%s' "${node_prefix_in}" | tr 'A-Z' 'a-z')" in
+        ''|none) ;;
+        *)
+            case "$(normalize_node_name_prefix "${node_prefix_in}")" in
+                *[!A-Za-z0-9_-]*|'')
+                    problems+=("NODE_NAME_PREFIX 不合法: ${node_prefix_in}（字母/数字/连字符/下划线）") ;;
+            esac
+            ;;
+    esac
     # 端口模型暂定校验
     CFG_PORT="${CLI_PORT:-$(input_value SINGBOX_PORT)}"
     [ -n "${CFG_PORT}" ] || CFG_PORT="$(input_value NODE_PORT)"
@@ -8428,12 +9982,51 @@ install_prevalidate_noninteractive() {
     case "${warp_mode}" in
         ''|off|none|0) ;;
         free|zero-trust|manual|zt|teams)
-            [ -n "${CLI_WARP_DOMAINS:-$(input_value WARP_DOMAINS)}" ] \
-                || problems+=("启用 WARP 缺少 --warp-domains / WARP_DOMAINS")
+            local warp_domains_in="${CLI_WARP_DOMAINS:-$(input_value WARP_DOMAINS)}"
+            if [ -z "${warp_domains_in}" ]; then
+                problems+=("启用 WARP 缺少 --warp-domains / WARP_DOMAINS")
+            elif ! (normalize_warp_domains "${warp_domains_in}") >/dev/null 2>&1; then
+                problems+=("WARP 分流域名不合法: ${warp_domains_in}（如 *.example.com,example.org）")
+            fi
+            local warp_email_in="${CLI_WARP_EMAIL:-$(input_value WARP_EMAIL)}"
+            if [ -n "${warp_email_in}" ] \
+                && ! validate_email "${warp_email_in}"; then
+                problems+=("WARP_EMAIL 不合法: ${warp_email_in}")
+            fi
+            case "${CLI_WARP_ZT_METHOD:-$(input_value WARP_ZT_METHOD)}" in
+                ''|otp|token|service-token) ;;
+                *) problems+=("WARP_ZT_METHOD 不合法（可选 otp/token/service-token）") ;;
+            esac
             case "${warp_mode}" in
                 zero-trust|zt|teams)
-                    [ -n "${CLI_WARP_ORG:-$(input_value WARP_ORG)}" ] \
-                        || problems+=("Zero Trust WARP 缺少 --warp-org / WARP_ORG") ;;
+                    local warp_org_in
+                    warp_org_in="$(printf '%s' "${CLI_WARP_ORG:-$(input_value WARP_ORG)}" \
+                        | tr 'A-Z' 'a-z')"
+                    warp_org_in="${warp_org_in%.cloudflareaccess.com}"
+                    case "${warp_org_in}" in
+                        '')
+                            problems+=("Zero Trust WARP 缺少 --warp-org / WARP_ORG") ;;
+                        *[!a-z0-9-]*|-*|*-)
+                            problems+=("WARP_ORG 不合法: ${warp_org_in}（小写字母/数字/连字符）") ;;
+                    esac
+                    ;;
+                manual)
+                    local wg_file_in="${CLI_WARP_WG_FILE:-$(input_value WARP_WG_FILE)}"
+                    if [ -n "${wg_file_in}" ]; then
+                        if [ ! -r "${wg_file_in}" ]; then
+                            problems+=("WARP wg-quick 文件读不到: ${wg_file_in}")
+                        else
+                            local wg_tmp
+                            wg_tmp="$(mktemp "${TMPDIR:-/tmp}/singbox-lite-wgcheck.XXXXXX")"
+                            chmod 600 "${wg_tmp}"
+                            if ! warp_parse_wg_quick "${wg_file_in}" \
+                                    "${wg_tmp}" >/dev/null 2>&1; then
+                                problems+=("WARP wg-quick 文件字段校验不通过: ${wg_file_in}（逐字段检查 PrivateKey/Address/Endpoint/Reserved 等）")
+                            fi
+                            rm -f "${wg_tmp}"
+                        fi
+                    fi
+                    ;;
             esac
             ;;
         *) problems+=("WARP_MODE 不合法: ${warp_mode}（free/zero-trust/manual/off）") ;;
@@ -8580,6 +10173,7 @@ cmd_install() {
     INSTALL_ARMED=1
     CF_JOURNAL_FILE="${TMP_DIR}/cf-journal.jsonl"
     : > "${CF_JOURNAL_FILE}"; chmod 600 "${CF_JOURNAL_FILE}"
+    snapshot_install_preexisting
     snapshot_system_nginx
     check_install_ports
     ensure_apt_deps
@@ -8646,7 +10240,7 @@ cmd_install() {
     if needs_nginx; then
         write_nginx_config "${NGINX_CONF}"
         chmod 644 "${NGINX_CONF}"
-        if feature_enabled camo || feature_enabled cdn; then
+        if feature_enabled camo; then
             write_camo_site "${WEB_ROOT}"
         fi
     fi
@@ -8759,7 +10353,7 @@ doctor_report() {
 doctor_service() {
     # $1 unit, $2 显示名, $3 是否必需（1/0）
     local state
-    state="$(systemctl is-active "$1" 2>/dev/null || printf '未知')"
+    state="$(service_state "$1")"
     if [ "${state}" = "active" ]; then
         doctor_report pass "$2" "active"
     elif [ "$3" = "1" ]; then
@@ -8773,6 +10367,8 @@ doctor_port() {
     # $1 tcp|udp, $2 端口, $3 显示名
     if [ -z "$2" ]; then
         doctor_report fail "$3" "端口未配置"
+    elif ! command -v ss >/dev/null 2>&1; then
+        doctor_report warn "$3" "缺少 ss（iproute2），无法核实端口监听"
     elif [ "$1" = "udp" ]; then
         if udp_port_in_use "$2"; then
             doctor_report pass "$3" "$2/UDP 监听中"
@@ -8787,7 +10383,9 @@ doctor_port() {
 }
 
 doctor_cert() {
-    # $1 证书路径, $2 显示名
+    # $1 证书路径, $2 显示名, $3 所需域名逗号列表（可空）。
+    # 查到期 + SAN 精确覆盖 + issuer（自签判失败：客户端
+    # 不信任；非自签报出 issuer 供核对）。
     local end epoch now days
     if [ ! -f "$1" ]; then
         doctor_report fail "$2" "证书文件不存在: $1"
@@ -8796,17 +10394,38 @@ doctor_cert() {
     end="$(cert_enddate "$1")"
     epoch="$(date -d "${end}" +%s 2>/dev/null || printf '')"
     if [ -z "${epoch}" ]; then
-        doctor_report fail "$2" "无法解析到期时间（${end:-未知}）"
+        doctor_report fail "$2" "无法解析到期时间（${end:-未知}，证书可能损坏）"
         return 0
     fi
     now="$(date +%s)"
     days=$(( (epoch - now) / 86400 ))
+    local issuer sans want problems="" level=pass
+    issuer="$(cert_issuer "$1")"
+    if cert_self_signed "$1"; then
+        problems="${problems}自签证书（issuer=subject=${issuer:-解析失败}，客户端不信任，须重签公共 CA 证书）；"
+        level=fail
+    fi
+    if [ -n "${3:-}" ]; then
+        sans="$(cert_sans "$1" | sort -u | paste -sd, -)"
+        want="$(printf '%s' "$3" | tr ',' '\n' | tr 'A-Z' 'a-z' \
+            | sort -u | paste -sd, -)"
+        if [ "${sans}" != "${want}" ]; then
+            problems="${problems}SAN 不精确覆盖（证书 ${sans:-无}，需要 ${want}）；"
+            level=fail
+        fi
+    fi
     if [ "${days}" -lt 0 ]; then
-        doctor_report fail "$2" "已过期（${end}）"
+        problems="${problems}已过期（${end}）；"
+        level=fail
     elif [ "${days}" -le 30 ]; then
-        doctor_report warn "$2" "剩余 ${days} 天（${end}），续期定时器应自动处理"
+        problems="${problems}剩余 ${days} 天（${end}），续期定时器应自动处理；"
+        [ "${level}" = "pass" ] && level=warn
+    fi
+    if [ "${level}" = "pass" ]; then
+        doctor_report pass "$2" \
+            "剩余 ${days} 天（${end}），SAN ${sans:-$(cert_sans "$1" | paste -sd, -)}，issuer ${issuer:-未知}"
     else
-        doctor_report pass "$2" "剩余 ${days} 天（${end}）"
+        doctor_report "${level}" "$2" "${problems}issuer ${issuer:-未知}"
     fi
 }
 
@@ -8907,6 +10526,40 @@ ip_query_via_socks() {
     return 1
 }
 
+kill_wait_timeout() {
+    # $1 pid：TERM 后限时等待，超时 KILL 再限时等待，绝不无限
+    # wait（临时 sing-box 若忽略 TERM，test-nodes/doctor 会挂死）。
+    # 子进程变僵尸时 kill -0 仍成功，靠 /proc 状态 Z 判定已退。
+    local pid="$1" tries="${SINGBOX_LITE_KILL_TRIES:-30}" i=0 state=""
+    case "${tries}" in ''|*[!0-9]*) tries=30 ;; esac
+    tries="$(normalize_number "${tries}")"
+    kill "${pid}" 2>/dev/null || true
+    while [ "${i}" -lt "${tries}" ]; do
+        kill -0 "${pid}" 2>/dev/null || break
+        state="$(cat "/proc/${pid}/stat" 2>/dev/null || true)"
+        state="${state##*) }"; state="${state%% *}"
+        [ "${state}" = "Z" ] && break
+        i=$((i + 1)); sleep 0.1
+    done
+    if kill -0 "${pid}" 2>/dev/null; then
+        state="$(cat "/proc/${pid}/stat" 2>/dev/null || true)"
+        state="${state##*) }"; state="${state%% *}"
+        if [ "${state}" != "Z" ]; then
+            kill -9 "${pid}" 2>/dev/null || true
+            i=0
+            while [ "${i}" -lt "${tries}" ]; do
+                kill -0 "${pid}" 2>/dev/null || break
+                state="$(cat "/proc/${pid}/stat" 2>/dev/null || true)"
+                state="${state##*) }"; state="${state%% *}"
+                [ "${state}" = "Z" ] && break
+                i=$((i + 1)); sleep 0.1
+            done
+        fi
+    fi
+    wait "${pid}" 2>/dev/null || true
+    return 0
+}
+
 run_temp_singbox_client() {
     # $1 客户端配置路径, $2 socks 端口。启动临时 sing-box 客户端，
     # 等 socks 监听后查出口 IP；输出 IP。无论成败都杀掉临时进程。
@@ -8923,8 +10576,7 @@ run_temp_singbox_client() {
     if kill -0 "${pid}" 2>/dev/null && port_in_use "${port}"; then
         ip="$(ip_query_via_socks "${port}" || true)"
     fi
-    kill "${pid}" 2>/dev/null || true
-    wait "${pid}" 2>/dev/null || true
+    kill_wait_timeout "${pid}"
     [ -n "${ip}" ] || return 1
     printf '%s' "${ip}"
 }
@@ -8960,13 +10612,40 @@ EOF
     printf '%s' "${ip}"
 }
 
+doctor_cdn_preferred() {
+    # CDN 优选域名可用性（只读探测）：解析不到或 HTTPS 连不上
+    # 只警告不报错——优选域名是第三方公共域名，失效时 CDN 节点
+    # 客户端连不上，可用 set-cdn-preferred-domain 换一个。
+    if ! feature_enabled cdn; then
+        doctor_report pass "CDN 优选域名" "未启用 CDN，不需要"
+        return 0
+    fi
+    local domain="${CFG_CDN_PREFERRED_DOMAIN:-${DEFAULT_CDN_PREFERRED_DOMAIN}}"
+    if ! getent ahosts "${domain}" >/dev/null 2>&1; then
+        doctor_report warn "CDN 优选域名" \
+            "${domain} 解析失败，CDN 节点可能连不上；可用 singbox set-cdn-preferred-domain 换优选域名"
+        return 0
+    fi
+    local code
+    code="$(curl -sS --noproxy '*' --connect-timeout 3 --max-time 8 \
+        -o /dev/null -w '%{http_code}' "https://${domain}/" 2>/dev/null \
+        || printf '000')"
+    if [ -n "${code}" ] && [ "${code}" != "000" ]; then
+        doctor_report pass "CDN 优选域名" "${domain} 解析与 HTTPS 连通（HTTP ${code}）"
+    else
+        doctor_report warn "CDN 优选域名" \
+            "${domain} HTTPS 连不上（本机网络或优选域名失效），CDN 节点可能受影响；可用 singbox set-cdn-preferred-domain 换优选域名"
+    fi
+    return 0
+}
+
 doctor_warp() {
     if [ "${CFG_WARP_ENABLED}" != "1" ]; then
         doctor_report pass "WARP" "未启用（可选功能）"
         return 0
     fi
     if ! warp_active; then
-        doctor_report fail "WARP" "已启用但未就绪（凭据缺失或注册未成功，运行 singbox warp rebuild）"
+        doctor_report fail "WARP" "已启用但实际未生效：$(warp_ready_problem)"
         return 0
     fi
     local ip
@@ -8975,6 +10654,51 @@ doctor_warp() {
         doctor_report pass "WARP" "$(warp_mode_display) 出口连通，出口 IP ${ip}，分流域名 $(warp_domain_count) 个"
     else
         doctor_report fail "WARP" "$(warp_mode_display) 出口不通（握手/出口查询失败，可运行 singbox warp rebuild 重新注册）"
+    fi
+}
+
+doctor_clock() {
+    # 时钟同步：SS2022（时间戳 PSK 校验）/Reality/证书对偏差
+    # 敏感。timedatectl 报 NTP 同步状态；systemd-timesyncd 时
+    # timesync-status 还能报 Offset 偏差，一并提示。
+    if ! command -v timedatectl >/dev/null 2>&1; then
+        doctor_report warn "时钟同步" "无 timedatectl，无法核实 NTP 同步状态（SS2022/Reality/证书对时钟偏差敏感）"
+        return 0
+    fi
+    local synced offset=""
+    synced="$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)"
+    offset="$(timedatectl timesync-status 2>/dev/null \
+        | sed -n 's/^[[:space:]]*Offset:[[:space:]]*//p' | head -n 1)"
+    case "${synced}" in
+        yes)
+            doctor_report pass "时钟同步" \
+                "NTP 已同步${offset:+，偏差 Offset ${offset}}"
+            ;;
+        no)
+            doctor_report warn "时钟同步" \
+                "NTP 未同步${offset:+，偏差 Offset ${offset}}，SS2022/Reality/证书可能异常；可运行 timedatectl set-ntp true 或检查 chrony/systemd-timesyncd"
+            ;;
+        *)
+            doctor_report warn "时钟同步" \
+                "无法确认 NTP 同步状态（timedatectl 输出 ${synced:-空}），SS2022/Reality/证书对时钟偏差敏感，请手动核对系统时间"
+            ;;
+    esac
+}
+
+doctor_cdn_origin_exposure() {
+    # CDN 回源端口独立时脚本自动放行的是全网规则：任何人可绕过
+    # CDN 直连源站回源端口（仍需秘密 WS 路径+凭据，但失去 CDN
+    # 层防护且暴露源站）。限 CF IP 段需持续维护 CF 网段表
+    # （脚本不自动维护，避免网段过期误伤回源），doctor 警告+
+    # 防火墙提醒/README 明示，由用户在安全组/防火墙手动收紧。
+    if ! feature_enabled cdn; then
+        doctor_report pass "CDN 回源暴露" "未启用 CDN，不需要"
+    elif [ "${CFG_CDN_ORIGIN_PORT}" = "${CFG_PORT}" ]; then
+        doctor_report pass "CDN 回源暴露" \
+            "回源与主端口 ${CFG_PORT} 共用（该端口本就要服务直连，无法只限 Cloudflare IP 段）"
+    else
+        doctor_report warn "CDN 回源暴露" \
+            "回源端口 ${CFG_CDN_ORIGIN_PORT}/TCP 独立于主端口，脚本自动放行的是全网规则；建议在云安全组/本机防火墙只放行 Cloudflare 回源 IP 段（https://www.cloudflare.com/ips/），不要全网放行，以免绕过 CDN 直连源站"
     fi
 }
 
@@ -9033,15 +10757,20 @@ doctor_run() {
     fi
     feature_enabled camo && doctor_port tcp "${HTTP_PORT}" "HTTP 跳转端口"
     if needs_cf_cert; then
-        if separate_camo_cert; then
-            doctor_cert "${CAMO_CERT_PATH}" "伪装证书"
-            # 分主域名且 CDN 已禁用时主证书（CDN 证书）不在用，不查。
-            if feature_enabled cdn; then
-                doctor_cert "${CERT_PATH}" "CDN 证书"
-            fi
-        else
-            doctor_cert "${CERT_PATH}" "主证书"
-        fi
+        # 按证书组逐组查（分主域名时伪装/CDN 两张，CDN 禁用
+        # 时 cert_groups 不含 CDN 组，不查不在用的证书）
+        local dc_group dc_domains dc_cert dc_key dc_label
+        while IFS='|' read -r dc_group dc_domains dc_cert dc_key; do
+            [ -n "${dc_group}" ] || continue
+            case "${dc_group}" in
+                camo) dc_label="伪装证书" ;;
+                cdn) dc_label="CDN 证书" ;;
+                *) dc_label="主证书" ;;
+            esac
+            doctor_cert "${dc_cert}" "${dc_label}" "${dc_domains}"
+        done <<EOF_DC
+$(cert_groups)
+EOF_DC
     else
         doctor_report pass "证书" "无域名功能，不需要"
     fi
@@ -9052,6 +10781,7 @@ doctor_run() {
         doctor_status_file "${DDNS_STATUS_PATH}" "DDNS 最近结果" 0
     fi
     doctor_yellow_cloud
+    doctor_cdn_preferred
     if feature_enabled camo; then
         local code
         code="$(curl -sS --noproxy '*' --connect-timeout 3 --max-time 8 \
@@ -9068,6 +10798,8 @@ doctor_run() {
         doctor_report pass "伪装站" "未启用"
     fi
     doctor_warp
+    doctor_cdn_origin_exposure
+    doctor_clock
     doctor_resources
     printf '汇总: ✓ %d 项，⚠ %d 项，✗ %d 项\n' \
         "${DOCTOR_PASS}" "${DOCTOR_WARN}" "${DOCTOR_FAIL}"
@@ -9282,6 +11014,7 @@ cmd_logs() {
         *) die "用法: $0 logs [singbox|nginx|timers] [行数]" ;;
     esac
     case "${lines}" in ''|*[!0-9]*) die "行数不合法: ${lines}（1-1000）" ;; esac
+    lines="$(normalize_number "${lines}")"
     if [ "${lines}" -lt 1 ] || [ "${lines}" -gt 1000 ]; then
         die "行数不合法: ${lines}（1-1000）"
     fi
@@ -9310,6 +11043,7 @@ menu_logs() {
 EOF
         printf '选择: '
         prompt_read choice || return 0
+        choice="$(normalize_number "${choice}")"
         case "${choice}" in
             1|2|3)
                 printf '显示最近多少行 [50]: '
@@ -9342,6 +11076,7 @@ EOF
         local choice=""
         printf '选择: '
         prompt_read choice || return 0
+        choice="$(normalize_number "${choice}")"
         case "${choice}" in
             1) print_client_info links; firewall_reminder ;;
             2) print_client_info yaml ;;
@@ -9385,7 +11120,8 @@ cmd_add_outbound() {
     [ -f "${OUTBOUNDS_DIR}/${name}.json" ] && exists=1
     file="$(resolve_outbound_source "${file}")"
     local otype
-    otype="$(validate_outbound_json "${file}")"
+    otype="$(validate_outbound_json "${file}")" \
+        || die "出站 ${name} 校验失败，已取消添加。"
     # 绑定来源：第三参数 > --bind > 交互询问（仅新出站）> 默认。
     # 覆盖已有出站时默认保留原绑定（与 edit 一致），不擅自清；
     # 显式 --bind none 才清空。调整时已禁用协议旧绑定合并保留。
@@ -9440,7 +11176,8 @@ cmd_edit_outbound() {
         || die "没有名为 ${name} 的中转出站。$0 list-outbounds 查看。"
     file="$(resolve_outbound_source "${file}")"
     local otype
-    otype="$(validate_outbound_json "${file}")"
+    otype="$(validate_outbound_json "${file}")" \
+        || die "出站 ${name} 校验失败，已取消编辑。"
     if [ $# -ge 3 ]; then
         bindings="$3"; bindings_given=1
     elif [ "${CLI_BIND_SET}" -eq 1 ]; then
@@ -9645,6 +11382,42 @@ prompt_new_feature_bindings() {
     return 0
 }
 
+enable_new_listener_checks() {
+    # $1 旧功能列表, $2 本次启用功能。只查本次新增加的监听
+    # 占用（旧监听是自家服务在占，不能误判）：含 enable camo
+    # （或 anytls/hy2 自动带 camo）时新增的 80 跳转——旧形态
+    # 已有 nginx 时 80 此前并未监听，漏查会装到一半才失败。
+    local old_features="$1" feature="$2"
+    local old_nginx=0 old_camo=0 old_hy2=0
+    case ",${old_features}," in
+        *",reality,"*|*",cdn,"*|*",camo,"*) old_nginx=1 ;;
+    esac
+    case ",${old_features}," in *",camo,"*) old_camo=1 ;; esac
+    case ",${old_features}," in *",hy2,"*) old_hy2=1 ;; esac
+    case "${feature}" in
+        anytls) check_port_free "${CFG_ANYTLS_PORT}" tcp "AnyTLS 入站" ;;
+        hy2) check_port_free "${CFG_PORT}" udp "Hysteria2" ;;
+        ss2022)
+            check_port_free "${CFG_SS_PORT}" tcp "SS2022 入站"
+            check_port_free "${CFG_SS_PORT}" udp "SS2022 入站" ;;
+        cdn)
+            [ "${CFG_CDN_ORIGIN_PORT}" = "${CFG_PORT}" ] \
+                || check_port_free "${CFG_CDN_ORIGIN_PORT}" tcp "CDN 回源" ;;
+    esac
+    if needs_nginx && [ "${old_nginx}" -eq 0 ]; then
+        check_port_free "${CFG_PORT}" tcp "nginx SNI 分流"
+        check_port_free "${INTERNAL_REALITY_PORT}" tcp "Reality 内部入站"
+        check_port_free "${INTERNAL_HTTPS_PORT}" tcp "伪装站 HTTPS 内部"
+        check_port_free "${INTERNAL_CDN_WS_PORT}" tcp "CDN WS 内部入站"
+    fi
+    if feature_enabled camo && [ "${old_camo}" -eq 0 ]; then
+        check_port_free "${HTTP_PORT}" tcp "80 跳转"
+    fi
+    if feature_enabled hy2 && [ "${old_hy2}" -eq 0 ]; then
+        check_port_free "${INTERNAL_HTTP_PORT}" tcp "Hy2 masquerade 内部伪装站"
+    fi
+}
+
 cmd_enable() {
     require_installed
     local feature="${1:-}"
@@ -9714,48 +11487,32 @@ cmd_enable() {
             || die "AnyTLS 端口不合法: ${CFG_ANYTLS_PORT}"
     fi
     if [ "${feature}" = "cdn" ]; then
-        if [ -n "${CLI_CDN_ORIGIN_PORT}" ]; then
-            CFG_CDN_ORIGIN_PORT="$(resolve_cdn_origin_port "${CLI_CDN_ORIGIN_PORT}")" \
+        local cdn_origin_spec="${CLI_CDN_ORIGIN_PORT:-$(input_value CDN_ORIGIN_PORT)}"
+        if [ -n "${cdn_origin_spec}" ]; then
+            CFG_CDN_ORIGIN_PORT="$(resolve_cdn_origin_port "${cdn_origin_spec}")" \
                 || die "CDN 回源端口不合法，已取消启用。"
         elif [ -z "${CFG_CDN_ORIGIN_PORT}" ]; then
-            CFG_CDN_ORIGIN_PORT="$(resolve_cdn_origin_port "$(input_value CDN_ORIGIN_PORT)")" \
+            CFG_CDN_ORIGIN_PORT="$(resolve_cdn_origin_port "")" \
                 || die "CDN 回源端口不合法，已取消启用。"
         fi
     fi
-    if [ "${feature}" = "ss2022" ] && [ -z "${CFG_SS_PORT}" ]; then
+    if [ "${feature}" = "ss2022" ]; then
         local ss_spec
         ss_spec="$(input_value SS_PORT)"
         if [ -n "${ss_spec}" ]; then
+            validate_port "${ss_spec}" \
+                || die "SS_PORT 不合法: ${ss_spec}（应为 1-65535）。"
             CFG_SS_PORT="$(normalize_port "${ss_spec}")"
-        else
+        elif [ -z "${CFG_SS_PORT}" ]; then
             CFG_SS_PORT="$(pick_free_ss_port)" \
                 || die "随机 SS2022 端口多次冲突，请用 SS_PORT 手动指定。"
         fi
     fi
     derive_domains
     validate_cfg_domains
-    # 确认前完成全部校验：端口模型、占用、DNS 冲突（副作用前）
-    local old_needs_nginx=0
-    case ",${old_features}," in
-        *",reality,"*|*",cdn,"*|*",camo,"*) old_needs_nginx=1 ;;
-    esac
-    case "${feature}" in
-        anytls) check_port_free "${CFG_ANYTLS_PORT}" tcp "AnyTLS 入站" ;;
-        hy2) check_port_free "${CFG_PORT}" udp "Hysteria2" ;;
-        ss2022)
-            check_port_free "${CFG_SS_PORT}" tcp "SS2022 入站"
-            check_port_free "${CFG_SS_PORT}" udp "SS2022 入站" ;;
-        cdn)
-            [ "${CFG_CDN_ORIGIN_PORT}" = "${CFG_PORT}" ] \
-                || check_port_free "${CFG_CDN_ORIGIN_PORT}" tcp "CDN 回源" ;;
-    esac
-    if needs_nginx && [ "${old_needs_nginx}" -eq 0 ]; then
-        check_port_free "${CFG_PORT}" tcp "nginx SNI 分流"
-        check_port_free "${INTERNAL_REALITY_PORT}" tcp "Reality 内部入站"
-        check_port_free "${INTERNAL_HTTPS_PORT}" tcp "伪装站 HTTPS 内部"
-        check_port_free "${INTERNAL_CDN_WS_PORT}" tcp "CDN WS 内部入站"
-        feature_enabled camo && check_port_free "${HTTP_PORT}" tcp "80 跳转"
-    fi
+    # 确认前完成全部校验：端口模型（validate_cfg_domains 内）、
+    # 新增监听占用（含 camo 的 80）、DNS 冲突（副作用前）
+    enable_new_listener_checks "${old_features}" "${feature}"
     if needs_cf_cert; then
         case "${feature}" in
             cdn) cf_check_dns_conflicts "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}" ;;
@@ -9782,7 +11539,7 @@ cmd_enable() {
     local cert_note="不涉及证书签发"
     if needs_cf_cert; then
         if cert_reissue_needed; then
-            cert_note="现有证书不可复用（SAN 不精确/未生效/临期/私钥不配），将重签证书计入 LE 限流"
+            cert_note="现有证书不可复用（SAN 不精确/自签/未生效/临期/私钥不配），将重签证书计入 LE 限流"
         else
             cert_note="复用现有证书，不重签"
         fi
@@ -9792,16 +11549,8 @@ cmd_enable() {
     install_traps
     ensure_apt_deps
     prepare_secrets "${BIN_PATH}"
-    if [ "${feature}" = "ss2022" ]; then
-        check_port_free "${CFG_SS_PORT}" tcp "SS2022 入站"
-        check_port_free "${CFG_SS_PORT}" udp "SS2022 入站"
-    fi
-    if [ "${feature}" = "hy2" ]; then
-        check_port_free "${CFG_PORT}" udp "Hysteria2"
-    fi
-    if [ "${feature}" = "anytls" ]; then
-        check_port_free "${CFG_ANYTLS_PORT}" tcp "AnyTLS 入站"
-    fi
+    # apt/确认期间端口可能被占，新增监听复查一遍再动 CF/证书
+    enable_new_listener_checks "${old_features}" "${feature}"
     if needs_cf_cert; then
         [ "${CFG_PUBLIC_IPV4_SOURCE}" = "manual" ] \
             || CFG_PUBLIC_IPV4="$(detect_public_ipv4 || true)"
@@ -9863,6 +11612,9 @@ cmd_disable() {
     begin_change
     install_traps
     CFG_FEATURES="$(normalize_features "${remaining}")"
+    # 证书组随禁用缩小：清理不再属于当前组的旧 acme 注册
+    # （事务内，finish 失败回滚会恢复 acme 快照）。
+    cleanup_stale_acme_registrations
     finish_change
     log "功能 ${feature} 已禁用。当前功能: ${CFG_FEATURES}（凭据/绑定/DNS/证书保留）"
     print_client_info
@@ -9900,12 +11652,20 @@ cmd_set_port() {
     finish_change
     # 端口变化影响伪装域名橙云状态（443 橙云、自定义灰云），立即同步
     # DNS 并确保橙云时 zone SSL 为 Full Strict（cmd_ddns 内含）。
+    local ddns_rc=0
     if needs_cf_cert; then
-        cmd_ddns || warn "DNS 橙云状态/SSL Strict 同步失败，下次 DDNS 会自动修正。"
+        cmd_ddns || ddns_rc=$?
     fi
-    log "主端口已改为 ${CFG_PORT}。"
     print_client_info
     firewall_reminder
+    if [ "${ddns_rc}" -ne 0 ]; then
+        # 端口已改且服务已重启，但 DNS 橙云/灰云与 SSL Strict
+        # 未同步：如实报部分成功并以非零退出，不假装全成功。
+        # 定时 DDNS 会重试，修好 Token/网络后也可手动 singbox ddns。
+        warn "主端口已改为 ${CFG_PORT}，但 DNS 橙云状态/SSL Strict 同步失败（退出码 ${ddns_rc}）：伪装域名橙云/灰云可能与新端口不一致。定时 DDNS 会自动重试；也可修好后手动运行 singbox ddns 立即同步。"
+        return "${ddns_rc}"
+    fi
+    log "主端口已改为 ${CFG_PORT}。"
 }
 
 cmd_set_anytls_port() {
@@ -10395,8 +12155,11 @@ run_apt_logged() {
 }
 
 check_nginx_latest() {
-    run_apt_logged "正在 apt-get update 检查 nginx 最新版" \
-        apt-get update -qq || return 1
+    # 纯只读：只读本机已有 apt 索引（apt-cache policy），
+    # 绝不 apt-get update 改索引——check-update 宣称只查不装，
+    # 检查动作本身不能有写副作用。索引可能过期，候选版本
+    # 以本机索引为准；真正更新 nginx 时 cmd_update_nginx
+    # 会在确认后先 apt-get update 再装。
     local candidate
     candidate="$(apt-cache policy nginx 2>/dev/null | parse_nginx_candidate)"
     [ -n "${candidate}" ] && [ "${candidate}" != "(none)" ] || return 1
@@ -10506,6 +12269,7 @@ parse_update_selection() {
             ''|*[!0-9]*) return 1 ;;
         esac
         [ "${tok}" -ge 1 ] && [ "${tok}" -le "${count}" ] || return 1
+        tok="$(normalize_number "${tok}")"
         case "${seen}" in
             *" ${tok} "*) ;;
             *) seen="${seen}${tok} "; out="${out:+${out} }${tok}" ;;
@@ -10534,7 +12298,7 @@ execute_update_items() {
         local rc=0
         case "${item}" in
             singbox) ( cmd_update_singbox ) || rc=$? ;;
-            nginx) ( cmd_update_nginx skip-apt-update ) || rc=$? ;;
+            nginx) ( cmd_update_nginx ) || rc=$? ;;
             script) ( cmd_update_script ) || rc=$? ;;
         esac
         if [ "${rc}" -eq 0 ]; then
@@ -10557,6 +12321,7 @@ execute_update_items() {
 
 cmd_check_update() {
     require_installed
+    log "只读检查（不 apt-get update、不安装任何东西；nginx 候选版本以本机已有 apt 索引为准，索引过期时可能不是最新）。"
     check_updates
     print_update_table
     if [ "${#UPD_SELECTABLE[@]}" -gt 0 ]; then
@@ -10681,7 +12446,8 @@ cmd_update_script() {
 }
 
 cmd_update_nginx() {
-    # $1=skip-apt-update 时跳过 apt-get update（统一检查刚跑过）。
+    # $1=skip-apt-update 时跳过 apt-get update（仅供已手动
+    # 刷新过索引的调用方；统一检查只读、不再刷新索引）。
     # 纯中转等不用 nginx 的形态不更新系统 nginx；需要 nginx
     # 但未装/缺 stream 模块时补装；候选版本比当前旧拒绝降级。
     require_installed
@@ -10719,11 +12485,11 @@ cmd_update_nginx() {
     if [ -z "${current}" ] || [ "${stream_missing}" -eq 1 ]; then
         run_apt_logged "正在安装/升级 nginx" \
             apt-get install -y nginx libnginx-mod-stream \
-            || die "nginx 安装/升级失败（apt 报错见上）。服务状态: $(systemctl is-active singbox-lite-nginx.service 2>/dev/null || printf '未知')；可稍后重试或手动 apt-get install nginx libnginx-mod-stream。"
+            || die "nginx 安装/升级失败（apt 报错见上）。服务状态: $(service_state singbox-lite-nginx.service)；可稍后重试或手动 apt-get install nginx libnginx-mod-stream。"
     else
         run_apt_logged "正在升级 nginx" \
             apt-get install -y --only-upgrade nginx libnginx-mod-stream \
-            || die "nginx 升级失败（apt 报错见上）。服务状态: $(systemctl is-active singbox-lite-nginx.service 2>/dev/null || printf '未知')；可稍后重试或手动 apt-get install --only-upgrade nginx。"
+            || die "nginx 升级失败（apt 报错见上）。服务状态: $(service_state singbox-lite-nginx.service)；可稍后重试或手动 apt-get install --only-upgrade nginx。"
     fi
     new_version="$(nginx_current_version)"
     if [ -n "${current}" ] && [ -n "${new_version}" ] \
@@ -10734,7 +12500,7 @@ cmd_update_nginx() {
         || die "nginx 已处理到 ${new_version:-未知}，但 stream 模块仍不可用（libnginx-mod-stream 未正确安装），已停止。"
     if [ -f "${NGINX_CONF}" ]; then
         if ! /usr/sbin/nginx -t -c "${NGINX_CONF}" -q; then
-            die "nginx 已升级到 ${new_version:-未知}，但用本脚本配置校验失败（nginx -t）。服务状态: $(systemctl is-active singbox-lite-nginx.service 2>/dev/null || printf '未知')；请查看上方报错，必要时手动处理（脚本不做 apt 降级）。"
+            die "nginx 已升级到 ${new_version:-未知}，但用本脚本配置校验失败（nginx -t）。服务状态: $(service_state singbox-lite-nginx.service)；请查看上方报错，必要时手动处理（脚本不做 apt 降级）。"
         fi
         if ! restart_service singbox-lite-nginx.service; then
             die "nginx 已升级到 ${new_version:-未知} 且配置校验通过，但服务重启失败。服务状态: $(service_state singbox-lite-nginx.service)；用 journalctl -u singbox-lite-nginx 查看原因。"
@@ -10850,11 +12616,12 @@ cmd_uninstall() {
         while :; do
             printf '卸载方式:\n'
             printf '  1) 普通卸载（保留证书备份到 /root/singbox-lite-cert-backup，重装同域名复用，免重签撞 Let'\''s Encrypt 上限）\n'
-            printf '  2) 全量卸载（连证书、证书备份、acme 账户/证书数据一起删，不留痕迹）\n'
+            printf '  2) 全量卸载（连证书、证书备份、acme 账户/证书数据一起删；apt 软件包/系统日志等系统残留不删，见下方说明）\n'
             printf '  0) 返回\n'
             printf '请选择 [1]: '
             local uninstall_choice=""
             prompt_read uninstall_choice || uninstall_choice="0"
+            uninstall_choice="$(normalize_number "${uninstall_choice}")"
             case "${uninstall_choice}" in
                 ''|1) full_uninstall=0; break ;;
                 2) full_uninstall=1; break ;;
@@ -10864,11 +12631,11 @@ cmd_uninstall() {
         done
     fi
     if [ "${full_uninstall}" -eq 1 ]; then
-        log "全量卸载 singbox-lite: 停服务、删 unit/二进制/配置/证书/证书备份/acme 数据/凭据（含 WARP 凭据）/出站/伪装站/日志/快捷命令 singbox，不留痕迹。"
+        log "全量卸载 singbox-lite: 停服务、删 unit/二进制/配置/证书/证书备份/acme 数据/凭据（含 WARP 凭据）/出站/伪装站/脚本日志/快捷命令 singbox。"
     else
         log "普通卸载 singbox-lite: 停服务、删 unit/二进制/配置/凭据（含 WARP 凭据，凭据不是证书、不保留）/出站/伪装站/日志/快捷命令 singbox；证书备份保留到 /root/singbox-lite-cert-backup，重装同域名可复用。"
     fi
-    log "apt 软件包（nginx 等）保留；不碰系统 DNS 与其他服务。"
+    log "残留说明: apt 软件包（nginx 等）与 apt 索引/缓存保留不卸载；systemd journal 系统日志、shell 历史不删；预存目录里的外来文件保留；Cloudflare 侧未确认删除的 DNS/规则/SSL 与已签证书的 LE 记录无法由本机卸载消除。不碰系统 DNS 与其他服务。"
     confirm "确认$([ "${full_uninstall}" -eq 1 ] && printf '全量' || printf '普通')卸载？" || return 1
     if [ "${have_env}" -eq 1 ] && cf_cleanup_scope_needed; then
         local delete_dns="${DELETE_DNS}" remove_rules=0 restore_ssl=0 yn=0
@@ -10912,12 +12679,12 @@ cmd_uninstall() {
     local cert_backup_dir="${CERT_BACKUP_DIR}"
     if [ "${full_uninstall}" -ne 1 ]; then
         if [ -f "${CERT_PATH}" ] || [ -f "${CAMO_CERT_PATH}" ]; then
-            ensure_managed_dir "${cert_backup_dir}"; chmod 700 "${cert_backup_dir}"
-            [ -f "${CERT_PATH}" ] && install -m 644 "${CERT_PATH}" "${cert_backup_dir}/cert.pem"
-            [ -f "${KEY_PATH}" ] && install -m 600 "${KEY_PATH}" "${cert_backup_dir}/key.pem"
-            [ -f "${CAMO_CERT_PATH}" ] && install -m 644 "${CAMO_CERT_PATH}" "${cert_backup_dir}/camo-cert.pem"
-            [ -f "${CAMO_KEY_PATH}" ] && install -m 600 "${CAMO_KEY_PATH}" "${cert_backup_dir}/camo-key.pem"
-            log "证书已备份到 ${cert_backup_dir}（重装时放回 ${ETC_DIR}/ 即可复用）。"
+            # 逐对校验后备份：坏证书不覆盖已有好备份
+            [ -f "${CERT_PATH}" ] \
+                && backup_cert_pair "${CERT_PATH}" "${KEY_PATH}" cert.pem key.pem || true
+            [ -f "${CAMO_CERT_PATH}" ] \
+                && backup_cert_pair "${CAMO_CERT_PATH}" "${CAMO_KEY_PATH}" \
+                    camo-cert.pem camo-key.pem || true
         fi
     fi
     systemctl disable --now singbox-lite.service singbox-lite-nginx.service \
@@ -10929,12 +12696,13 @@ cmd_uninstall() {
         "${UNIT_DIR}/singbox-lite-renew.service" "${UNIT_DIR}/singbox-lite-renew.timer" \
         "${LOGROTATE_PATH}" "${SHORTCUT_PATH}"
     systemctl daemon-reload >/dev/null 2>&1 || true
-    remove_install_dirs
+    # 目录删除失败不中断卸载收尾（删服务用户等），失败已明示
+    remove_install_dirs || true
     if [ "${full_uninstall}" -eq 1 ]; then
         # acme 账户/证书数据在 ${OPT_DIR}/acme，已随 OPT_DIR 删除；
-        # 再删证书备份目录与运行锁，不留脚本痕迹。
+        # 再删证书备份目录（apt 包/journal 等系统残留见卸载说明）。
         remove_managed_dir "${cert_backup_dir}" \
-            cert.pem key.pem camo-cert.pem camo-key.pem
+            cert.pem key.pem camo-cert.pem camo-key.pem || true
         # 运行锁文件在 /run（tmpfs）不删：正持有 flock 时 unlink
         # 会让新实例建新锁文件并发进入；锁随进程退出释放。
     fi
@@ -10942,7 +12710,7 @@ cmd_uninstall() {
         userdel "${SERVICE_USER}" >/dev/null 2>&1 \
             || warn "删除系统用户 ${SERVICE_USER} 失败，可手动 userdel ${SERVICE_USER}。"
     fi
-    log "$([ "${full_uninstall}" -eq 1 ] && printf '全量' || printf '普通')卸载完成，本机已清理干净，回到未安装状态。"
+    log "$([ "${full_uninstall}" -eq 1 ] && printf '全量' || printf '普通')卸载完成，脚本文件已删除，回到未安装状态（apt 软件包、systemd journal、shell 历史等系统残留不删；Cloudflare 侧未确认删除项需手动清理）。"
     if [ "${full_uninstall}" -ne 1 ]; then
         if [ -d "${cert_backup_dir}" ]; then
             log "证书已保留在备份目录 ${cert_backup_dir}，重装同域名时脚本会检测并提醒复用，不重新申请。"
@@ -10958,11 +12726,11 @@ cmd_uninstall() {
 
 cert_group_needs_repair() {
     # $1 组名 $2 域名 $3 证书 $4 私钥。任一不合格返回 0（需修）：
-    # 证书/私钥缺失、SAN 不精确相等、未生效、30 天内到期/已过期、私钥不匹配、
+    # 证书/私钥缺失、SAN 不精确相等、自签、未生效、30 天内到期/已过期、私钥不匹配、
     # acme 未注册。全部健康返回 1。
     local domains="$2" cert="$3" key="$4"
     cert_reusable "${cert}" "${key}" "${domains}" || return 0
-    acme_registered "${domains%%,*}" || return 0
+    acme_registration_matches "${domains}" "${cert}" "${key}" || return 0
     [ -x "${ACME_HOME}/acme.sh" ] || return 0
     return 1
 }
@@ -11068,6 +12836,7 @@ cmd_ddns_inner() {
     read_env_file
     local old4="${CFG_PUBLIC_IPV4}" old6="${CFG_PUBLIC_IPV6}"
     local src4="${CFG_PUBLIC_IPV4_SOURCE}" src6="${CFG_PUBLIC_IPV6_SOURCE}"
+    local miss4="${CFG_DDNS_MISS_IPV4:-0}" miss6="${CFG_DDNS_MISS_IPV6:-0}"
     # 环境变量显式给的 IP 视为手动指定：记录来源，定时器不再覆盖
     if [ -n "${PUBLIC_IPV4:-}" ]; then
         validate_ipv4 "${PUBLIC_IPV4}" || die "PUBLIC_IPV4 不合法: ${PUBLIC_IPV4}"
@@ -11077,42 +12846,79 @@ cmd_ddns_inner() {
         validate_ipv6 "${PUBLIC_IPV6}" || die "PUBLIC_IPV6 不合法: ${PUBLIC_IPV6}"
         CFG_PUBLIC_IPV6="${PUBLIC_IPV6}"; src6="manual"
     fi
-    local now4="" now6=""
+    local det4="" det6="" ok4=0 ok6=0
     if [ "${src4}" = "manual" ]; then
-        now4="${CFG_PUBLIC_IPV4}"
+        det4="${CFG_PUBLIC_IPV4}"; ok4=1
     else
         CFG_PUBLIC_IPV4=""
-        now4="$(detect_public_ipv4 || true)"
-        [ -n "${now4}" ] && src4="auto"
+        det4="$(detect_public_ipv4 || true)"
+        if [ -n "${det4}" ]; then ok4=1; src4="auto"; fi
     fi
     if [ "${src6}" = "manual" ]; then
-        now6="${CFG_PUBLIC_IPV6}"
+        det6="${CFG_PUBLIC_IPV6}"; ok6=1
     else
         CFG_PUBLIC_IPV6=""
-        now6="$(detect_public_ipv6 || true)"
-        [ -n "${now6}" ] && src6="auto"
+        det6="$(detect_public_ipv6 || true)"
+        if [ -n "${det6}" ]; then ok6=1; src6="auto"; fi
     fi
-    if [ -z "${now4}" ] && [ -z "${now6}" ]; then
-        die "DDNS: 探测不到公网 IP（且无手动 IP），本次跳过。"
+    if [ "${ok4}" -eq 0 ] && [ "${ok6}" -eq 0 ]; then
+        # 两族都探测不到多半是本机网络故障，不是地址族消失：
+        # 本次跳过、不删 DNS、失败计数不累加。
+        die "DDNS: 探测不到公网 IP（且无手动 IP），本次跳过，DNS 与旧 IP 保留。"
     fi
-    # 地址族消失：auto 家族探测不到但另一家族正常时，视为该家族
-    # 已消失，清掉旧 IP 并删对应 DNS 记录，不留残留指向旧地址。
-    # （手动家族永不被探测覆盖/删除。）
+    # 单族探测失败（另一族正常）：不立即当地址族消失删 DNS。
+    # 连续失败计数持久化到状态文件，达到阈值才确认消失并删
+    # 对应记录；未达阈值保留旧 IP 且该族 DNS 不动（keep）。
+    # 探测成功/手动指定清零。手动家族永不被探测覆盖/删除。
+    local now4="" now6="" act4=keep act6=keep retain_note=""
+    if [ "${ok4}" -eq 1 ]; then
+        now4="${det4}"; act4=upsert; miss4=0
+    else
+        miss4=$((miss4 + 1))
+        if [ "${miss4}" -ge "${DDNS_MISS_THRESHOLD}" ]; then
+            miss4="${DDNS_MISS_THRESHOLD}"
+            now4=""; act4=delete
+            warn "DDNS: IPv4 连续 ${miss4} 次探测失败，确认地址族消失，删除 A 记录。"
+        else
+            now4="${old4}"; act4=keep
+            retain_note="${retain_note} IPv4探测失败(${miss4}/${DDNS_MISS_THRESHOLD})保留旧值"
+            warn "DDNS: IPv4 探测失败（连续 ${miss4}/${DDNS_MISS_THRESHOLD}），保留旧 IPv4=${old4:-无}，不删 A 记录。"
+        fi
+    fi
+    if [ "${ok6}" -eq 1 ]; then
+        now6="${det6}"; act6=upsert; miss6=0
+    else
+        miss6=$((miss6 + 1))
+        if [ "${miss6}" -ge "${DDNS_MISS_THRESHOLD}" ]; then
+            miss6="${DDNS_MISS_THRESHOLD}"
+            now6=""; act6=delete
+            warn "DDNS: IPv6 连续 ${miss6} 次探测失败，确认地址族消失，删除 AAAA 记录。"
+        else
+            now6="${old6}"; act6=keep
+            retain_note="${retain_note} IPv6探测失败(${miss6}/${DDNS_MISS_THRESHOLD})保留旧值"
+            warn "DDNS: IPv6 探测失败（连续 ${miss6}/${DDNS_MISS_THRESHOLD}），保留旧 IPv6=${old6:-无}，不删 AAAA 记录。"
+        fi
+    fi
     CFG_PUBLIC_IPV4="${now4}"
     CFG_PUBLIC_IPV6="${now6}"
     CFG_PUBLIC_IPV4_SOURCE="${src4}"
     CFG_PUBLIC_IPV6_SOURCE="${src6}"
+    CFG_DDNS_MISS_IPV4="${miss4}"
+    CFG_DDNS_MISS_IPV6="${miss6}"
     if needs_cf_cert; then
         CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
         if feature_enabled cdn; then
-            cf_sync_domain_ips "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}" true
+            cf_sync_domain_ips "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}" true \
+                "${act4}" "${act6}"
         fi
         if feature_enabled camo; then
             if separate_camo_zone; then
                 CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
-                cf_sync_domain_ips "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}" "$(domain_proxied)"
+                cf_sync_domain_ips "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}" \
+                    "$(domain_proxied)" "${act4}" "${act6}"
             else
-                cf_sync_domain_ips "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}" "$(domain_proxied)"
+                cf_sync_domain_ips "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}" \
+                    "$(domain_proxied)" "${act4}" "${act6}"
             fi
         fi
         # 橙云域名确保 zone SSL Full Strict（set-port 回 443 后
@@ -11123,8 +12929,11 @@ cmd_ddns_inner() {
     save_client_info
     if [ "${now4}" != "${old4}" ] || [ "${now6}" != "${old6}" ]; then
         record_status "${DDNS_STATUS_PATH}" \
-            "IP 已更新 IPv4=${CFG_PUBLIC_IPV4:-无} IPv6=${CFG_PUBLIC_IPV6:-无}，节点链接需重新导入"
+            "IP 已更新 IPv4=${CFG_PUBLIC_IPV4:-无} IPv6=${CFG_PUBLIC_IPV6:-无}，节点链接需重新导入${retain_note}"
         log "DDNS: 公网 IP 已变化，DNS 已更新；节点链接地址变化，请重新导入。"
+    elif [ -n "${retain_note}" ]; then
+        record_status "${DDNS_STATUS_PATH}" \
+            "部分探测失败保留旧值 IPv4=${CFG_PUBLIC_IPV4:-无} IPv6=${CFG_PUBLIC_IPV6:-无}${retain_note}"
     else
         record_status "${DDNS_STATUS_PATH}" "正常 IPv4=${CFG_PUBLIC_IPV4:-无} IPv6=${CFG_PUBLIC_IPV6:-无}"
     fi
@@ -11148,8 +12957,8 @@ verify_cert_group() {
     # 核对 acme 注册/SAN/私钥配对/剩余天数。任一不合格 warn
     # 并返回 1（续期不能报“正常”掩盖静默过期）。
     local group="$1" domains="$2" cert="$3" key="${4:-}" first="${2%%,*}" d sans days
-    if ! acme_registered "${first}"; then
-        warn "证书组 ${group}（${domains}）未在 acme.sh 注册（缺 $(acme_domain_dir "${first}")/${first}.conf），acme --cron 不会续它。"
+    if ! acme_registration_matches "${domains}" "${cert}" "${key}"; then
+        warn "证书组 ${group}（${domains}）acme 注册缺失或与当前证书组不一致（缺 $(acme_domain_dir "${first}")/${first}.conf，或 alt/部署目标残留旧值），逐组续期不会正确续它。"
         return 1
     fi
     if [ ! -f "${cert}" ]; then
@@ -11176,23 +12985,26 @@ verify_cert_group() {
 
 cmd_renew_cert() {
     read_env_file
-    [ -x "${ACME_HOME}/acme.sh" ] \
-        || { record_status "${RENEW_STATUS_PATH}" "失败: 找不到 acme.sh"; \
-             die "找不到 ${ACME_HOME}/acme.sh，证书续期无法进行。"; }
     local groups group domains cert key failures=""
     groups="$(cert_groups)"
+    # 先清理不再属于当前证书组的旧注册（目标指向脚本证书路径
+    # 的才删）：旧注册若被续期会把旧 SAN 覆盖回现证书。
+    cleanup_stale_acme_registrations
     if [ -z "${groups}" ]; then
         record_status "${RENEW_STATUS_PATH}" "正常（无域名证书，不需要续期）"
         log "无域名证书，不需要续期。"
         return 0
     fi
-    # 先逐组核对注册：未注册时 acme --cron 会静默跳过并返回成功，
-    # 证书到期才暴露。未注册直接记失败，不报正常。
+    [ -x "${ACME_HOME}/acme.sh" ] \
+        || { record_status "${RENEW_STATUS_PATH}" "失败: 找不到 acme.sh"; \
+             die "找不到 ${ACME_HOME}/acme.sh，证书续期无法进行。"; }
+    # 先逐组核对注册与当前组一致：未注册/alt 残留时续期会
+    # 静默跳过或覆盖旧 SAN，直接记失败，不报正常。
     while IFS='|' read -r group domains cert key; do
         [ -n "${group}" ] || continue
-        if ! acme_registered "${domains%%,*}"; then
-            warn "证书组 ${group}（${domains}）未在 acme.sh 注册，续期不会发生。"
-            failures="${failures:+${failures}、}${group}(${domains})未注册"
+        if ! acme_registration_matches "${domains}" "${cert}" "${key}"; then
+            warn "证书组 ${group}（${domains}）acme 注册缺失或与当前证书组不一致，续期不会正确发生。"
+            failures="${failures:+${failures}、}${group}(${domains})未注册或注册不一致"
         fi
     done <<EOF
 ${groups}
@@ -11201,13 +13013,32 @@ EOF
         record_status "${RENEW_STATUS_PATH}" "失败: ${failures}，证书不会自动续期"
         die "证书续期检查失败: ${failures}。运行 singbox repair 或重新 enable 相关功能重新注册（复用证书会自动注册 acme 续期）。"
     fi
-    # acme.sh --cron 续期后经 reloadcmd 自动重载 nginx + 重启 sing-box。
-    if ! CF_Token="${CFG_TOKEN}" "${ACME_HOME}/acme.sh" --cron \
-            --home "${ACME_HOME}"; then
-        record_status "${RENEW_STATUS_PATH}" "失败: acme.sh --cron 返回错误，见 journalctl -u singbox-lite-renew"
-        die "证书续期检查失败。用 journalctl -u singbox-lite-renew 查看原因。"
+    # 逐当前证书组显式 --renew（不用 --cron 全量续：旧注册
+    # 即使残留也不会被续到）。acme.sh 退出码 2 = 未到期跳过，
+    # 属正常；续期成功后经 reloadcmd 自动重载 nginx/sing-box。
+    failures=""
+    while IFS='|' read -r group domains cert key; do
+        [ -n "${group}" ] || continue
+        local renew_rc=0
+        CF_Token="${CFG_TOKEN}" "${ACME_HOME}/acme.sh" --renew \
+            -d "${domains%%,*}" --ecc --home "${ACME_HOME}" \
+            || renew_rc=$?
+        case "${renew_rc}" in
+            0) log "证书组 ${group}（${domains}）续期完成（或已是最新）。" ;;
+            2) log "证书组 ${group}（${domains}）未到期，跳过续期。" ;;
+            *)
+                warn "证书组 ${group}（${domains}）acme --renew 返回错误（退出码 ${renew_rc}）。"
+                failures="${failures:+${failures}、}${group}(${domains})续期失败"
+                ;;
+        esac
+    done <<EOF
+${groups}
+EOF
+    if [ -n "${failures}" ]; then
+        record_status "${RENEW_STATUS_PATH}" "失败: ${failures}，见 journalctl -u singbox-lite-renew"
+        die "证书续期失败: ${failures}。用 journalctl -u singbox-lite-renew 查看原因。"
     fi
-    # 续期后逐组核对 SAN 与剩余天数：cron 成功不等于每组都健康。
+    # 续期后逐组核对 SAN 与剩余天数：renew 成功不等于每组都健康。
     failures=""
     while IFS='|' read -r group domains cert key; do
         [ -n "${group}" ] || continue
@@ -11220,7 +13051,7 @@ EOF
         record_status "${RENEW_STATUS_PATH}" "失败: 证书组 ${failures} 核对不合格（注册/SAN/剩余天数），见 journalctl -u singbox-lite-renew"
         die "证书续期后核对失败: ${failures}。用 journalctl -u singbox-lite-renew 查看原因。"
     fi
-    record_status "${RENEW_STATUS_PATH}" "正常（已逐组核对注册/SAN/剩余天数，续期后自动重载 nginx/sing-box）"
+    record_status "${RENEW_STATUS_PATH}" "正常（已逐组显式续期并核对注册/SAN/剩余天数，续期后自动重载 nginx/sing-box）"
 }
 
 # ---------- 菜单 ----------
@@ -11243,7 +13074,7 @@ menu_run() {
 }
 
 menu_update() {
-    # 检查（apt-get update）与执行时持锁，选编号等待输入时释放。
+    # 只读检查与执行时持锁，选编号等待输入时释放。
     acquire_lock return || return 0
     check_updates
     release_lock
@@ -11263,7 +13094,7 @@ menu_update() {
     done
     [ -n "${selection}" ] || { log "已取消，未做更新。"; return 0; }
     for num in ${selection}; do
-        item="${UPD_SELECTABLE[$((num - 1))]}"
+        item="${UPD_SELECTABLE[$((10#${num} - 1))]}"
         items="${items:+${items} }${item}"
         names="${names:+${names}、}$(update_item_cn "${item}")"
     done
@@ -11300,6 +13131,7 @@ EOF
         local choice="" answer=""
         printf '选择: '
         prompt_read choice || return 0
+        choice="$(normalize_number "${choice}")"
         case "${choice}" in
             1)
                 printf '当前功能: %s\n' "${CFG_FEATURES}"
@@ -11378,7 +13210,7 @@ EOF
                             printf '编号超出范围（1-%d）。\n' "${#ob_names[@]}"
                             continue
                         fi
-                        name="${ob_names[$((name - 1))]}"
+                        name="${ob_names[$((10#${name} - 1))]}"
                         case "${answer}" in
                             2)
                                 if prompt_one_outbound "${name}"; then
@@ -11508,6 +13340,7 @@ EOF
         local choice=""
         printf '选择: '
         prompt_read choice || return 0
+        choice="$(normalize_number "${choice}")"
         case "${choice}" in
             1) menu_show_nodes || true ;;
             2) menu_update || true
@@ -11538,6 +13371,7 @@ EOF
         local choice=""
         printf '选择: '
         prompt_read choice || return 0
+        choice="$(normalize_number "${choice}")"
         case "${choice}" in
             1) menu_run cmd_repair
                is_installed && return 0 ;;
@@ -11567,17 +13401,18 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
                                         安装（默认协议全不选，至少选一个协议）
   ./install.sh install-relay [端口] [--yes]
                                         中转机 = install --with ss2022
+  ./install.sh --version                显示脚本版本（-V / version 同效，不需 root）
   ./install.sh show [links|yaml|outbound|all]
                                         查看节点（默认只链接；yaml/outbound/all 按需）
   ./install.sh status                   状态摘要（版本/协议/出站/端口/服务/证书，非交互）
-  ./install.sh doctor                   健康自检（服务/端口/证书/DDNS/黄云/伪装站/WARP/资源，只读；有 ✗ 退出码非零）
+  ./install.sh doctor                   健康自检（服务/端口/证书/DDNS/黄云/CDN回源暴露/时钟/伪装站/WARP/资源，只读；有 ✗ 退出码非零）
   ./install.sh test-nodes               节点连通性自测（本机逐个连接节点池，报出口 IP/耗时）
   ./install.sh logs [singbox|nginx|timers] [行数]
                                         查看最近日志（默认 singbox，50 行）
   ./install.sh repair [--yes]           按保存状态修复残缺安装
   ./install.sh ddns                     立即同步 Cloudflare DNS 记录（定时器同款）
   ./install.sh renew-cert               立即检查并续期证书（未临期跳过，定时器同款）
-  ./install.sh check-update             统一检查脚本/sing-box/nginx 版本（只查不装）
+  ./install.sh check-update             统一检查脚本/sing-box/nginx 版本（只读：不 apt-get update、不安装）
   ./install.sh update [--yes]           更新 sing-box（官方源校验）
   ./install.sh update --all [--yes]     更新全部可更新项（脚本/sing-box/nginx）
   ./install.sh update-nginx [--yes]     更新 nginx（apt 只升级 nginx 与 stream 模块；
@@ -11714,7 +13549,7 @@ cli_validate_opts() {
             esac
             ;;
         show|status|doctor|test-nodes|logs|list-outbounds|check-update|\
-        ddns|renew-cert|help)
+        ddns|renew-cert|help|version)
             allowed=" " ;;
         *) allowed=" " ;;
     esac
@@ -11946,6 +13781,7 @@ main() {
             --keep-cert) cli_seen_opt --keep-cert; KEEP_CERT=1 ;;
             --full) cli_seen_opt --full; UNINSTALL_FULL=1 ;;
             -h|--help|help) cli_set_cmd help; cmd="help" ;;
+            -V|--version|version) cli_set_cmd version; cmd="version" ;;
             *) die "未知参数: $1。运行 $0 --help 查看用法。" ;;
         esac
         shift
@@ -11965,6 +13801,10 @@ main() {
     fi
     if [ "${cmd}" = "help" ]; then
         usage
+        return 0
+    fi
+    if [ "${cmd}" = "version" ]; then
+        printf 'singbox-lite %s\n' "${SCRIPT_VERSION}"
         return 0
     fi
 

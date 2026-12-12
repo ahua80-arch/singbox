@@ -8,11 +8,13 @@ Origin Rule 与 ACME DNS-01 证书签发。一台入口机可同时跑多个协�
 
 本项目主要由 Muse AI 协助设计、编写与测试，需求与取舍由作者决定。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.5.0
-  （RC，Release Candidate）：在 v2.4.3 双机实测基础上完成一轮
-  全脚本审查修复（P0–P3：事务回滚、输入校验、证书精确 SAN、
-  权限探针、规则 ref 唯一化、unit 沙箱等），本地单元/mock
-  测试全过；待客户端导入与 Zero Trust WARP 实连确认后转正式版
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.5.1
+  （RC，Release Candidate）：在 v2.4.3 双机实测基础上完成全脚本
+  审查修复（P0–P3：事务回滚、输入校验、证书精确 SAN、权限探针、
+  规则 ref 唯一化、unit 沙箱等）与剩余收尾（编号八进制、状态
+  规范化、lockdir 竞态、doctor 时钟/CDN 回源暴露检查等），
+  本地单元/mock 测试全过；待客户端导入与 Zero Trust WARP
+  实连确认后转正式版
 - 支持系统：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
 - 不使用 Docker，不带面板；装好后用快捷命令 `singbox` 管理
 - 模型是要么安装、要么卸载：没有备份/恢复、订阅链接、流量统计、
@@ -214,7 +216,7 @@ TLS），内部后端只绑 `127.0.0.1`：
 | SNI | 去向 |
 |---|---|
 | Reality 域名 | sing-box VLESS + Reality |
-| CDN 域名 | nginx HTTPS，秘密 WS 路径反代 sing-box，其余路径伪装站 |
+| CDN 域名 | nginx HTTPS，秘密 WS 路径反代 sing-box；其余路径在启用伪装站时是伪装站，未启用（含只装 CDN）返回普通 404，不对外服务伪装站 |
 | 伪装域名 / 未知 SNI / 无 SNI | 伪装站；未启用伪装时普通 404 |
 
 AnyTLS 不经 nginx 分流：sing-box 直接在独立端口监听，SNI 与证书
@@ -229,7 +231,9 @@ Reality 域名扫描不是本脚本功能：域名全部由用户输入，能不
 域名重复，不能解析到本机 IP）。
 
 CDN 回源端口可以任意（只要未被占用，默认随机高位端口），脚本通过
-Cloudflare Origin Rule 把回源端口改写到该端口，并尝试加 Cache Bypass
+Cloudflare Origin Rule 把回源端口改写到该端口（自有规则置于
+规则集最前确保首条命中生效、他人规则保留原序；写入做
+read-modify-write 重读比对重试，不覆盖并发改动），并尝试加 Cache Bypass
 规则；只增删自己的规则，不动 Zone 里已有的其它规则。客户端看到的
 CDN 节点统一为优选域名 `cf.877774.xyz:443`，SNI / Host 仍是用户
 输入的 CDN 域名；优选域名失效时可在修改菜单里换，优选域名能不能用
@@ -294,8 +298,12 @@ Full (Strict)，脚本会自动设置并记录原值（伪装分主域名时两�
   重复直接拒绝，不后者覆盖前者。
   outbound JSON / 节点链接含危险字段（`detour`、`tls.insecure`、
   `*_path` 本机文件路径、bind / routing_mark / domain_resolver
-  等本机网络字段、未知顶层/tls 字段、server 为私网 IP /
-  localhost / 内网域名或解析到私网）时不默默透传进配置：
+  等本机网络字段、WireGuard `system_interface` / `interface_name` /
+  `listen_port`、Shadowsocks `plugin`（执行外部程序）、未知顶层/
+  嵌套字段、server 为私网 IP（含 `::ffff:7f00:1` 等 mapped/
+  展开形式与 `127.1` 等非标准 IPv4）/ localhost / 内网域名或
+  解析到私网）时不默默透传进配置；字段类型错误（如 vmess
+  `tls` 非字符串）明确报错拒绝，不静默降级：
   交互逐项列出确认，非交互 `--yes` 视为已确认并日志明示，
   无 `--yes` 拒绝。
 - 服务端按入站用户凭据（`auth_user`）路由到同名出站，没有全局切换；
@@ -331,6 +339,7 @@ Cloudflare 出口 IP 访问某些站点（解锁效果不保证，见下代价�
 - `*.example.com`：只匹配子域（`api.example.com`），不含裸域本身；
 - `example.com`：只匹配裸域本身，**不覆盖任何子域名**
   （`api.example.com` 不会命中）。
+- `.example.com`（点开头）会被拒绝并提示改写，不会静默当通配。
 
 想让某站点及其子域名都走 WARP，要两个都写：
 `example.com,*.example.com`。只写精确域名是最常见的漏配——
@@ -367,6 +376,11 @@ singbox warp status         # 开关/模式/组织/邮箱/域名数/就绪状态
   变量，不写 `.env` 状态文件）。
 - **手动 wg-quick**：粘贴/导入已有 WireGuard 配置
   （wgcf / wgcf-teams 等工具生成的都行），作为兜底路径。
+  逐字段严格校验（私钥/公钥/Address CIDR/Endpoint 公网带端口/
+  MTU/Keepalive/Reserved 恰 3 字节/AllowedIPs 须含全量双栈段）；
+  重复字段、多 Peer、未知字段与 PostUp 等脚本钩子一律拒绝，
+  不静默忽略。READY 标记与凭据模式/组织/域名不一致时
+  status/doctor 如实报实际未生效原因。
 
 **重新注册**是明确功能：修改菜单 WARP 管理第 5 项「重新注册」，
 或 `singbox warp rebuild`（别名 `re-register`）。免费版重新生成
@@ -613,7 +627,8 @@ CDN 前缀或主域名、换 Cloudflare Token（验证通过才替换）、重�
 - 每次修改都走备份 → 变更 → 校验 → 重启，失败或中断自动回滚：
   本机快照含状态 / 配置 / 凭据 / 证书、伪装站、acme 注册数据、
   systemd unit 文件与 enable / active 状态、sing-box 二进制与
-  防火墙记录；Cloudflare 侧变更前记补偿日志，回滚时新建的 DNS
+  防火墙记录；快照 absent/present 对称（原本不存在的只删本次
+  新建、预存同名文件恢复原样，安装回滚同理，不误删预存）；Cloudflare 侧变更前记补偿日志，回滚时新建的 DNS
   删除、改过的恢复原值、删掉的重建、Origin / Cache 规则恢复旧
   规则、Zone SSL 恢复原模式。回滚边界（无法撤销）：apt 已安装的
   软件包不卸载（系统 nginx 原本在运行被停掉的会恢复启动）、
@@ -632,20 +647,27 @@ CDN 前缀或主域名、换 Cloudflare Token（验证通过才替换）、重�
   给 `none` 表示无前缀。存量安装升级不自动改名。修改菜单改前缀
   同样选项式（`1` 自动生成 / `2` 自定义 / `3` 无前缀 / `0` 返回）；
   命令行 `singbox set-node-name-prefix auto|none|自定义` 不变，
-  不给参数即清空；首尾连字符/空格自动去掉
+  不给参数即清空；首尾连字符/空格自动去掉（不会出现双连字符）。
+  状态摘要显示当前前缀，且只显示已启用功能的域名/端口：
+  已禁用功能的域名不显示，纯 SS2022 等不用主端口的形态
+  不显示主端口；公网 IP 与存量记录不一致时状态摘要会提示
+  重新导入节点（手动指定 IP 不比对）。
 - 伪装域名前缀默认与伪装公司名同步（公司名首词小写，如
   Harborlight Technologies -> `harborlight`）；存量安装不改域名/公司，
   `set-domain camo` / 修改菜单改伪装前缀时会提示同步前缀，不强制。
-  （不会出现双连字符）。状态摘要显示当前前缀。
-状态摘要只显示已启用功能的域名/端口：已禁用功能的域名不显示，
-纯 SS2022 等不用主端口的形态不显示主端口。
 - `singbox status` 独立输出状态摘要（与菜单顶部一致，非交互可用）；
-  `repair` / `ddns` / `renew-cert` 亦可命令行直接跑，见 `--help`。
+  `singbox --version`（`-V` / `version` 同效）显示脚本版本，
+  不需要 root；`repair` / `ddns` / `renew-cert` 亦可命令行
+  直接跑，见 `--help`。
 - 健康自检与节点自测（主菜单 `5` / `6`，也可命令行）：
   `singbox doctor` 只读逐项检查服务（含 DDNS/续期定时器）、监听
   端口（主 / AnyTLS / Hy2 UDP / CDN 回源 / SS2022 / 伪装站
-  80 跳转）、证书剩余天数、DDNS 与续期最近
-  结果、黄云状态、伪装站本地 HTTPS、WARP 出口连通、磁盘/内存，
+  80 跳转）、证书剩余天数/SAN 精确覆盖/issuer（自签判 ✗）、
+  DDNS 与续期最近结果、黄云状态、CDN 优选域名解析/连通
+  （失败只警告）、CDN 回源端口暴露（独立回源端口全网放行
+  时警告建议只放行 Cloudflare IP 段）、时钟同步（NTP 状态
+  与偏差，SS2022/Reality/证书对偏差敏感，未同步警告）、
+  伪装站本地 HTTPS、WARP 出口连通、磁盘/内存，
   每项 ✓ / ⚠ / ✗ 并汇总，有 ✗ 时退出码非零。
   `singbox test-nodes` 在本机用 sing-box 客户端逐个连接节点池每个
   绑定组合（含 v4/v6 变体，CDN 经优选域名），经本地 socks 访问公网
@@ -685,7 +707,9 @@ nginx 版本。各单项行为：
   版本并内置 tarball SHA256 校验（升级 acme 版本时同步更新哈希），
   校验不过不解压。
 
-命令行等价入口：`singbox check-update` 只查三项版本不安装；
+命令行等价入口：`singbox check-update` 只读查三项版本
+（不 `apt-get update`、不安装；nginx 候选版本以本机已有 apt
+索引为准，索引过期时可能不是最新，真正更新时才刷新索引）；
 `singbox update --all --yes` 非交互更新全部可更新项；单项仍可用
 `update`（sing-box）/ `update-nginx` / `update-script`。acme.sh
 不自动更新。
@@ -701,12 +725,15 @@ nginx 版本。各单项行为：
   注意 Cloudflare Token 随状态文件一并删除，重装时需重新准备并
   输入 CF Token（卸载完成时会提示）。
 - **全量卸载**：在普通卸载基础上连证书、证书备份目录、acme
-  账户/证书数据一起删，不留脚本痕迹。命令行
+  账户/证书数据一起删。命令行
   `singbox uninstall --full`；`--full` 与 `--keep-cert` 冲突报错。
 
 两种都可选删除 DNS 记录、脚本的 Origin/Cache 规则、恢复 Zone SSL
 原值（含伪装 Zone）、删除脚本加的防火墙规则；不删系统 nginx 包，
-不动无关服务。Cloudflare 清理范围按状态里保留的域名 / 规则 /
+不动无关服务。残留如实说明：apt 软件包与 apt 索引/缓存、systemd
+journal 系统日志、shell 历史、预存目录里的外来文件不删；
+Cloudflare 侧未确认删除的 DNS/规则/SSL 与已签证书的
+Let's Encrypt 记录无法由本机卸载消除。Cloudflare 清理范围按状态里保留的域名 / 规则 /
 SSL 标记判断，禁用全部证书功能后 `--delete-dns` 仍有效；Token
 失效 / 权限不足 / 网络失败时逐项降级，只清本机并列出需手动
 清理的 DNS / 规则 / SSL 项，不卡住卸载。`repair` 在写入前先做
@@ -720,8 +747,10 @@ SS2022 服务器 PSK）。
 
 证书复用：安装 / 修改时若已有证书 SAN 与所需域名精确相等
 （超集不复用，分主域名时伪装证书多带 CDN 域名会破坏隔离）、
+非自签（issuer != subject，自签客户端不信任、绝不复用）、
 已生效、30 天内不过期且私钥与证书配对，脚本直接复用不重签；
-安装回滚也会先备份证书。安装时还会
+安装回滚/普通卸载备份证书前逐对校验，坏证书（损坏/自签/过期/
+私钥不配）不覆盖已有好备份。安装时还会
 扫描普通卸载保留的证书备份 `/root/singbox-lite-cert-backup/`，解析
 每张备份证书的 SAN 与到期时间：备份 SAN 与所需域名精确相等
 （分主域名双证书分别匹配）、已生效且 30 天内不过期时，交互询问「已有 xxx 域名的
@@ -730,13 +759,22 @@ SS2022 服务器 PSK）。
 复用并在日志明示。备份过期、未生效或 SAN 不精确相等时只提示、不阻断，正常
 签发。复用证书同样会注册 acme.sh 续期（普通卸载删掉 acme 数据后
 重装复用也不会静默过期；后启用 AnyTLS/Hy2 时续期重载命令会补上
-私钥属主修正）。续期检查逐组核对 acme 注册、SAN、私钥配对与剩余天数，
-未注册记为失败而不是报正常。DDNS 与证书续期各有 systemd 定时器，
+私钥属主修正）。续期逐当前证书组显式调用 acme.sh 的 renew 子命令（不用
+cron 全量续期模式），并清理不再属于当前证书组的旧 acme 注册
+（只清部署目标指向脚本证书路径的注册，目标指向别处的保留），
+避免换域名/启停协议后旧注册把旧 SAN 覆盖回现证书；续期检查
+逐组核对 acme 注册与当前组一致、SAN、私钥配对与剩余天数，
+未注册/注册不一致记为失败而不是报正常，未到期跳过不算失败。DDNS 与证书续期各有 systemd 定时器，
 状态在状态摘要里可见。DDNS 记录 IP 来源：手动给定的
 `PUBLIC_IPV4` / `PUBLIC_IPV6`（安装时或 `PUBLIC_IPV4=... singbox
-ddns`）记为手动，定时器不覆盖；自动探测的地址族消失时删除对应
-A / AAAA 旧记录不留残留；橙云域名每次同步确保 Zone SSL 为
-Full (Strict)（如主端口改回 443 后伪装域名翻橙云）；同步失败
+ddns`）记为手动，定时器不覆盖；单地址族自动探测失败不立即
+删 DNS——保留旧 IP 与记录、连续失败计数持久化，连续 3 次
+（定时器 5 分钟一轮）确认地址族消失才删对应 A / AAAA 旧记录，
+探测恢复计数清零；两族都探测不到时整轮跳过不删；橙云域名每次同步确保 Zone SSL 为
+Full (Strict)（如主端口改回 443 后伪装域名翻橙云；Token 缺
+Zone Settings 权限读不到/设不了时，DDNS 定时同步同状态只
+警告一次、不每 5 分钟刷日志，确认已是 Strict 后标记清除）；
+同步失败
 （Cloudflare / 网络）会写 DDNS 失败状态，不静默。分主域名时伪装证书始终独立：禁用 CDN 后
 伪装站 / AnyTLS / Hy2 仍用伪装证书，不会切到 CDN 证书。
 
@@ -745,15 +783,20 @@ Full (Strict)（如主端口改回 443 后伪装域名翻橙云）；同步失�
 - 检测到 ufw / firewalld 运行时会询问是否自动放行所需端口
   （TCP 与 UDP 分开列）。之后改端口 / 启用 / 禁用协议会做防火墙
   差量同步（新增放行、删除脚本旧规则）；只记录并删除脚本自己
-  新增的规则，用户原有规则不记录、绝不误删。未同意自动管理时
+  新增的规则，用户原有规则不记录、绝不误删。ufw 区分
+  ALLOW/DENY（已有 DENY 首条命中时不追加无效 ALLOW、明示手动
+  处理）；firewalld 同时看 runtime 与 permanent、双写双删、
+  不用 reload 冲掉用户 runtime-only 规则。未同意自动管理时
   只提醒手动放行，不擅自改防火墙。
   云厂商安全组仍需手动放行：主端口 TCP（Reality/伪装/CDN 回源）、
   AnyTLS 端口 TCP（默认 8443）、主端口同号 UDP（Hy2）、
   CDN 回源端口 TCP、SS2022 端口 TCP+UDP。CDN 回源端口独立于
   主端口时只需 Cloudflare 回源 IP 段访问（cloudflare.com/ips），
   安全组/防火墙建议只放行 CF IP 段、不要全网放行（脚本自动
-  放行的是全网规则，收紧需手动改，防火墙提醒里会明示）；回源
-  与主端口共用时该端口还要服务直连，无法只限 CF IP 段。
+  放行的是全网规则，收紧需手动改，防火墙提醒与 `doctor`
+  都会明示警告；脚本不自动维护 Cloudflare 网段表，避免网段
+  过期误伤回源）；回源与主端口共用时该端口还要服务直连，
+  无法只限 CF IP 段。
 - Token 与凭据（含 WARP WireGuard 私钥）只存本机 0600 文件，
   不回显到菜单与日志；凭据传给 jq / curl 时走环境变量或 0600
   配置文件，不出现在进程命令行（argv）；状态文件写入前拒绝含
@@ -769,9 +812,20 @@ Full (Strict)（如主端口改回 443 后伪装域名翻橙云）；同步失�
   日志有大小限制
   （logrotate 与 journald 上限），nginx 日志目录 750、日志文件
   640（组 www-data），CDN 秘密路径 location 关 access_log，
-  秘密路径不落访问日志。nginx stream 不向 sing-box 发
-  PROXY protocol（sing-box 不支持接收），服务端日志里来源 IP
-  可能显示为 127.0.0.1。
+  秘密路径不落访问日志。nginx stream 不发 PROXY protocol，
+  原因：主端口是一个 stream server 按 SNI 分流到多个后端，
+  PROXY protocol 是 stream server 级开关、不能按后端区分；
+  一旦开启，Reality 后端也会收到 PROXY 头，而 sing-box
+  （1.14.9）不支持接收 PROXY protocol，Reality 会直接断。
+  因此 HTTPS vhost 侧也不开 `real_ip`/`proxy_protocol`
+  listen：伪装站/CDN 经 stream 转发后来源 IP 在 nginx 日志
+  与传给 sing-box 的 `X-Real-IP` 里显示为 127.0.0.1（CDN
+  请求的终端用户 IP 仍在 Cloudflare 的 `CF-Connecting-IP`
+  请求头里透传给 sing-box，只是 nginx 访问日志记不到）。
+  只在未启用 Reality 时条件开启 PROXY protocol 技术上可行，
+  但收益仅日志来源 IP，且启停 Reality 会让日志语义来回翻转、
+  内部直连 HTTPS 后端的探测也要跟着改，故不做；需要真实
+  来源审计时看 Cloudflare 侧日志或 sing-box 日志。
 - 443 时伪装 / CDN 橙云，DNS 查不到源站 IP；自定义主端口时伪装
   灰云会暴露源站 IP。伪装站与 CDN 分主域名做到域名 / 证书层面不关联，
   但节点链接里写着 IP 本身，直接探测 IP 仍能探到各后端。
@@ -813,13 +867,18 @@ CF API 外：查看节点/YAML、合并更新、菜单、出站全类型链接�
 Zero Trust 邮箱验证码/手动 wg-quick、重新注册），v2.4.1 注册客户端
 版本候选自动重试，v2.4.2 健康自检 `doctor`、节点连通性自测
 `test-nodes`、日志查看 `logs`，v2.4.3 修复自测 SOCKS 代理绕过
-假阳性。v2.5.0 完成全脚本审查 P0–P3 修复（事务/回滚与
+假阳性。v2.5.0 完成全脚本审查 P0–P2 修复（事务/回滚与
 Cloudflare 补偿、CLI 严格解析、私网拦截、输入校验规范化、
 证书 SAN 精确匹配与生效期、权限探针 Edit 验证、规则 ref
 机器唯一化与分页、unit 沙箱、预存目录标记删除、WARP 凭据
-校验等），本地单元/mock 测试 523 项全过。
+校验等），v2.5.1 完成 P3 与外部评审收尾（编号 08/09 八进制、
+状态摘要 IP 真探测、服务状态单行、存量状态规范化、lockdir
+竞态、菜单子 shell 不删共享临时目录、只装 CDN 不服务伪装站、
+临时客户端清理超时、`--version`、DDNS SSL 警告降噪、doctor
+时钟与 CDN 回源暴露检查、旧节点域名交互可选删等），本地
+单元/mock 测试 616 项全过。
 
-v2.4.3（RC）双机实测通过（v2.5.0 的 P0–P3 修复尚未上
+v2.4.3（RC）双机实测通过（v2.5.1 的 P0–P3 修复尚未上
 测试机复验，部署后建议跑 doctor/test-nodes 确认）：真双机中转（AnyTLS/Hy2 经中转机出口
 IP 正确、跨机 UDP 通、两台互绑）、全出站类型流量（脚本建
 Reality/SS2022 节点 + 模拟入站 AnyTLS/Hy2/Trojan/VMess/VLESS-WS/
@@ -837,8 +896,10 @@ IPv6 实机、生产部署。客户端导入与 Zero Trust 实连确认后转正
 
 旧版（≤v2.2.1）有独立节点域名，AnyTLS / Hy2 的 TLS 用节点域名、
 AnyTLS 经主端口 SNI 分流。升级脚本后运行 `singbox repair`（或在
-修改菜单做一次变更）即应用新架构：节点域名废弃（旧 DNS 记录不自动
-删除，如不需要请到 Cloudflare 手动删），AnyTLS 改独立端口
+修改菜单做一次变更）即应用新架构：节点域名废弃（旧 DNS 记录默认
+不删；交互终端且有 Cloudflare Token 时迁移会询问是否现在删除、
+默认否，非交互一律不删，保留的记录如不需要请到 Cloudflare
+手动删），AnyTLS 改独立端口
 （默认 8443）、AnyTLS / Hy2 的 SNI 改伪装域名，**须重新导入
 AnyTLS / Hy2 节点**；Reality / CDN 节点不受影响。防火墙 / 安全组
 记得放行 AnyTLS 端口 TCP。
