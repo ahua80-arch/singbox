@@ -11,8 +11,10 @@
 #   ss2022   SS2022 多用户入站（中转站用，随机端口 20000-59999）
 #   camo     公司内部门户伪装站（登录框不收集、不传输任何输入）
 #
-# 出站池 = direct（常驻）+ 多条具名中转出站；出站按需绑定节点，
-# 只生成绑定的「协议 × 出站」组合，route 按 auth_user 路由。
+# 出站池 = direct（常驻，始终绑全部已启用协议，不参与绑定调整）
+# + 多条具名中转出站；中转出站可绑定任意条入站协议，也可一条不绑
+# （仅存储，不生成节点，之后绑定才进节点池）；只生成绑定的
+# 「协议 × 出站」组合，route 按 auth_user 路由。
 # 节点服务器地址用本机 IPv4/IPv6（CDN 例外用优选域名），SNI/Host 仍为域名，
 # 避免客户端链式代理时的 DNS 解析问题。
 #
@@ -22,7 +24,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="2.3.1"
+SCRIPT_VERSION="2.3.2"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -79,6 +81,7 @@ CLI_PORT=""
 CLI_CDN_ORIGIN_PORT=""
 CLI_ANYTLS_PORT=""
 CLI_BIND_FEATURES=""
+CLI_BIND_SET=0
 FIREWALL_AUTO_CLI=""
 INSTALL_ARMED=0
 INSTALL_OK=0
@@ -559,6 +562,11 @@ cred_field() {
 normalize_bindings() {
     local input="$1" f out="" cleaned
     cleaned="$(printf '%s' "${input}" | tr 'A-Z' 'a-z' | tr -d '[:space:]')"
+    # 空 / none = 不绑定任何入站（仅存储出站），返回空。
+    if [ -z "${cleaned}" ] || [ "${cleaned}" = "none" ]; then
+        printf ''
+        return 0
+    fi
     if [ "${cleaned}" = "all" ]; then
         for f in ${PROTOCOL_FEATURES}; do
             feature_enabled "${f}" && out="${out:+${out},}${f}"
@@ -583,17 +591,21 @@ normalize_bindings() {
             *",${f},"*) out="${out:+${out},}${f}" ;;
         esac
     done
-    [ -n "${out}" ] || die "至少绑定一个已建节点（协议），或用 all 绑定全部已启用协议。"
+    [ -n "${out}" ] || die "绑定协议不合法: ${input}（可选 reality/anytls/hy2/cdn/ss2022、all，或 none 不绑定）。"
     printf '%s' "${out}"
 }
 
 outbound_bindings() {
+    # direct 不参与绑定调整：始终绑全部已启用协议（-direct 节点常驻）。
     local raw=""
-    if [ -f "${CREDENTIALS_DIR}/$1.json" ]; then
+    if [ "$1" = "direct" ]; then
+        raw="all"
+    elif [ -f "${CREDENTIALS_DIR}/$1.json" ]; then
         raw="$(cred_field "$1" bindings)"
     fi
-    if [ -z "${raw}" ]; then
-        [ "$1" = "direct" ] && raw="all" || raw=""
+    if [ "${raw}" = "none" ]; then
+        printf ''
+        return 0
     fi
     if [ "${raw}" = "all" ]; then
         local f out=""
@@ -620,8 +632,38 @@ bound_outbounds_for() {
     done
 }
 
+bindings_display() {
+    # $1 出站名。未绑定标注「未绑定（仅存储）」，供状态/列表显示。
+    local b
+    b="$(outbound_bindings "$1")"
+    if [ -n "${b}" ]; then
+        printf '%s' "${b}"
+    else
+        printf '未绑定（仅存储）'
+    fi
+}
+
+node_pool_empty() {
+    local proto
+    for proto in ${PROTOCOL_FEATURES}; do
+        feature_enabled "${proto}" || continue
+        [ -n "$(bound_outbounds_for "${proto}")" ] && return 1
+    done
+    return 0
+}
+
+warn_if_node_pool_empty() {
+    if node_pool_empty; then
+        warn "当前没有任何出站绑定入站协议，节点池为空（没有可用节点）。出站数据都还在，在修改菜单「出站管理 -> 改绑定」或用 singbox set-binding <出站名> <协议列表|all> 绑回即可。"
+    fi
+}
+
 gen_credentials() {
-    local name="$1" bindings="${2:-}"
+    # $1 出站名；$2 绑定列表（all / 协议列表 / none 或空=不绑定仅存储）。
+    # 不传 $2 = 保留旧绑定；传了空/none = 显式清空绑定（存 none 哨兵，
+    # 与旧状态「无绑定字段」区分）。direct 例外：始终绑全部，忽略 $2。
+    local name="$1" bindings="${2:-}" bindings_given=0
+    [ $# -ge 2 ] && bindings_given=1
     mkdir -p "${CREDENTIALS_DIR}"
     chmod 700 "${CREDENTIALS_DIR}"
     local file="${CREDENTIALS_DIR}/${name}.json"
@@ -634,11 +676,19 @@ gen_credentials() {
         ss_psk="$(cred_field "${name}" ss_user_psk)"
         old_bindings="$(cred_field "${name}" bindings)"
     fi
-    [ -n "${bindings}" ] || bindings="${old_bindings}"
-    [ -n "${bindings}" ] || { [ "${name}" = "direct" ] && bindings="all" || bindings=""; }
+    if [ "${name}" = "direct" ]; then
+        bindings="all"
+    elif [ "${bindings_given}" -eq 1 ]; then
+        [ -n "${bindings}" ] || bindings="none"
+    else
+        bindings="${old_bindings}"
+        [ -n "${bindings}" ] || bindings="none"
+    fi
     local effective="${bindings}"
     if [ "${effective}" = "all" ]; then
         effective="$(normalize_bindings all 2>/dev/null || printf '')"
+    elif [ "${effective}" = "none" ]; then
+        effective=""
     fi
     case ",${effective}," in *",reality,"*) [ -n "${uuid}" ] || uuid="$(gen_uuid)" ;; esac
     case ",${effective}," in *",anytls,"*) [ -n "${anytls_pw}" ] || anytls_pw="$(gen_password)" ;; esac
@@ -2912,7 +2962,7 @@ vless://${cdn_uuid}@${CFG_CDN_PREFERRED_DOMAIN}:443?encryption=none&security=tls
 出站绑定:
 EOF
         for name in $(all_outbound_names); do
-            printf '  %s -> %s\n' "${name}" "$(outbound_bindings "${name}")"
+            printf '  %s -> %s\n' "${name}" "$(bindings_display "${name}")"
         done
         printf '只列实际绑定的组合；选哪个节点，流量就从哪个出站出去。\n'
         printf '服务器地址为本机 IP（v4/v6 分开出节点），SNI/Host 为域名。\n'
@@ -2925,9 +2975,15 @@ EOF
     fi
     if [ "${mode}" = "links" ] || [ "${mode}" = "all" ]; then
         printf '\n--- 节点链接 ---%s\n' "${links}"
+        if [ -z "${links}" ]; then
+            printf '（节点池为空：没有任何出站绑定入站协议。用 singbox set-binding <出站名> <协议列表|all> 绑定后，这里会出现对应节点。）\n'
+        fi
     fi
     if [ "${mode}" = "yaml" ] || [ "${mode}" = "all" ]; then
-        cat <<EOF
+        if [ -z "${yaml}" ]; then
+            printf '\n--- Clash Verge (Mihomo) YAML 片段 ---\nproxies: []\n（节点池为空：先用 singbox set-binding 绑定出站与入站协议。）\n'
+        else
+            cat <<EOF
 
 --- Clash Verge (Mihomo) YAML 片段 ---
 proxies:${yaml}
@@ -2936,6 +2992,7 @@ proxy-groups:
     type: select
     proxies:${group_names}
 EOF
+        fi
     fi
     if [ "${mode}" = "all" ]; then
         cat <<'EOF'
@@ -2955,7 +3012,7 @@ EOF
     fi
     if { [ "${mode}" = "outbound" ] || [ "${mode}" = "all" ] || [ "${mode}" = "links" ]; } \
         && [ "${relay_only}" -eq 1 ]; then
-        printf '\n--- 中转 outbound JSON（复制到入口机，add-outbound 时选绑定节点）---\n'
+        printf '\n--- 中转 outbound JSON（复制到入口机，add-outbound 时可选绑定节点，不绑则仅存储）---\n'
         for name in $(bound_outbounds_for ss2022); do
             local variant addr suffix
             local variants=""
@@ -2999,7 +3056,7 @@ status_summary() {
     printf '已装协议: %s\n' "${CFG_FEATURES}"
     local name
     for name in $(all_outbound_names); do
-        printf '出站 %s 绑定: %s\n' "${name}" "$(outbound_bindings "${name}")"
+        printf '出站 %s 绑定: %s\n' "${name}" "$(bindings_display "${name}")"
     done
     printf '主端口: %s  本机 IPv4: %s  IPv6: %s\n' \
         "${CFG_PORT}" "${CFG_PUBLIC_IPV4:-无}" "${CFG_PUBLIC_IPV6:-无}"
@@ -3363,12 +3420,13 @@ install_pending_outbounds() {
         normalized_bindings="$(normalize_bindings "${bindings}")" \
             || die "绑定协议不合法，已取消。"
         gen_credentials "${name}" "${normalized_bindings}"
-        log "中转出站 ${name}（${otype}）绑定: $(outbound_bindings "${name}")；$(outbound_udp_note "${otype}")"
+        log "中转出站 ${name}（${otype}）绑定: $(bindings_display "${name}")；$(outbound_udp_note "${otype}")"
     done
 }
 
 parse_cli_outbound_specs() {
-    # --outbound name=file:reality,anytls（可重复）
+    # --outbound name=file:reality,anytls（可重复）；
+    # name=file / name=file: / name=file:none = 不绑定，仅存储出站。
     PENDING_OUTBOUND_NAMES=()
     PENDING_OUTBOUND_FILES=()
     PENDING_OUTBOUND_BINDINGS=()
@@ -3376,10 +3434,17 @@ parse_cli_outbound_specs() {
     for spec in "${CLI_OUTBOUND_SPECS[@]:-}"; do
         [ -n "${spec}" ] || continue
         name="${spec%%=*}"; rest="${spec#*=}"
-        file="${rest%:*}"; bindings="${rest##*:}"
-        if [ "${file}" = "${rest}" ] || [ -z "${bindings}" ]; then
-            die "--outbound 格式应为 name=file:协议列表，如 --outbound relay-hk=hk.json:reality,anytls（或 :all）。"
-        fi
+        case "${rest}" in
+            *:*)
+                file="${rest%:*}"; bindings="${rest##*:}"
+                [ -n "${bindings}" ] || bindings="none"
+                ;;
+            *)
+                file="${rest}"; bindings="none"
+                ;;
+        esac
+        [ -n "${file}" ] \
+            || die "--outbound 格式应为 name=file:协议列表，如 --outbound relay-hk=hk.json:reality,anytls（或 :all；不写绑定 = 仅存储不绑定）。"
         validate_outbound_name "${name}" \
             || die "出站名字不合法: ${name}（不能是 direct）。"
         [ -r "${file}" ] || die "读不到出站文件: ${file}"
@@ -3572,18 +3637,23 @@ prompt_prefix() {
 }
 
 prompt_bindings() {
-    # $1: 出站名。问绑定已建的哪些节点（多选编号或协议名，all=全部）。
+    # $1: 出站名。问绑定已建的哪些入站协议（多选；all=全部；
+    # 直接回车 / none = 不绑定，仅存储出站，之后再绑才生成节点）。
     local answer="" picked="" token
-    printf '出站 %s 绑定哪些已建节点？（可多选，逗号或空格分隔；all=全部已启用协议）\n' "$1" >&2
+    printf '出站 %s 绑定哪些已建入站协议？（可多选，逗号或空格分隔；all=全部已启用协议；直接回车=不绑定，仅存储这条出站）\n' "$1" >&2
     local i=0 proto
     for proto in $(enabled_protocols); do
         i=$((i + 1))
         printf '  %s\n' "${proto}" >&2
     done
     while :; do
-        printf '输入协议名（如 reality,anytls）: ' >&2
+        printf '输入协议名（如 reality,anytls；回车不绑定）: ' >&2
         read -r answer || true
-        answer="$(printf '%s' "${answer}" | tr 'A-Z' 'a-z')"
+        answer="$(printf '%s' "${answer}" | tr 'A-Z' 'a-z' | tr -d '[:space:]')"
+        if [ -z "${answer}" ] || [ "${answer}" = "none" ]; then
+            printf 'none'
+            return 0
+        fi
         if [ "${answer}" = "all" ]; then
             printf 'all'
             return 0
@@ -3605,7 +3675,7 @@ prompt_bindings() {
             unset IFS
             [ "${ok}" -eq 1 ] && { printf '%s' "${picked}"; return 0; }
         fi
-        printf '至少绑定一个已建节点，请重新输入。\n' >&2
+        printf '协议名不合法，请重新输入（或直接回车不绑定）。\n' >&2
     done
 }
 
@@ -3648,7 +3718,7 @@ prompt_outbounds_interactive() {
         PENDING_OUTBOUND_NAMES+=("${name}")
         PENDING_OUTBOUND_FILES+=("${file}")
         PENDING_OUTBOUND_BINDINGS+=("${bindings}")
-        log "已记录出站 ${name}（${otype}，绑定 ${bindings}；$(outbound_udp_note "${otype}")）"
+        log "已记录出站 ${name}（${otype}，绑定 $([ "${bindings}" = "none" ] && printf '未绑定（仅存储）' || printf '%s' "${bindings}")；$(outbound_udp_note "${otype}")）"
     done
 }
 
@@ -3781,7 +3851,7 @@ install_summary_and_confirm() {
     fi
     local i
     for i in "${!PENDING_OUTBOUND_NAMES[@]}"; do
-        log "  中转出站 ${PENDING_OUTBOUND_NAMES[${i}]} 绑定: ${PENDING_OUTBOUND_BINDINGS[${i}]}"
+        log "  中转出站 ${PENDING_OUTBOUND_NAMES[${i}]} 绑定: $([ "${PENDING_OUTBOUND_BINDINGS[${i}]}" = "none" ] && printf '未绑定（仅存储）' || printf '%s' "${PENDING_OUTBOUND_BINDINGS[${i}]}")"
     done
     confirm "确认安装？"
 }
@@ -4036,26 +4106,29 @@ EOF
 
 cmd_add_outbound() {
     require_installed
-    local name="${1:-}" file="${2:-}" bindings="${3:-${CLI_BIND_FEATURES}}"
+    local name="${1:-}" file="${2:-}" bindings=""
     [ -n "${name}" ] && [ -n "${file}" ] \
-        || die "用法: $0 add-outbound <name> <outbound.json> [--bind reality,anytls|all]"
+        || die "用法: $0 add-outbound <name> <outbound.json> [--bind reality,anytls|all|none]（不带 --bind = 不绑定，仅存储）"
     validate_outbound_name "${name}" \
         || die "出站名字不合法: ${name}（1-32 位字母/数字/连字符/下划线，不能是 direct）。"
     [ -r "${file}" ] || die "读不到文件: ${file}"
     local otype
     otype="$(validate_outbound_json "${file}")"
-    if [ -z "${bindings}" ]; then
-        if [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ]; then
-            bindings="$(prompt_bindings "${name}")"
-        else
-            die "缺少绑定协议：用 --bind reality,anytls 指定这条出站绑定哪些已建节点（或 --bind all）。"
-        fi
+    # 绑定来源：第三参数 > --bind > 交互询问（回车不绑定）> 默认不绑定仅存储。
+    if [ $# -ge 3 ]; then
+        bindings="$3"
+    elif [ "${CLI_BIND_SET}" -eq 1 ]; then
+        bindings="${CLI_BIND_FEATURES}"
+    elif [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ]; then
+        bindings="$(prompt_bindings "${name}")"
+    else
+        bindings="none"
     fi
     bindings="$(normalize_bindings "${bindings}")" || die "绑定协议不合法，已取消添加。"
     if [ -f "${OUTBOUNDS_DIR}/${name}.json" ]; then
         confirm "出站 ${name} 已存在，覆盖它？（凭据保留）"
     fi
-    log "将添加中转出站 ${name}: ${otype} -> $(mask_host "$(jq -r '.server // ""' "${file}")"):$(jq -r '.server_port // ""' "${file}")，绑定 ${bindings}；$(outbound_udp_note "${otype}")"
+    log "将添加中转出站 ${name}: ${otype} -> $(mask_host "$(jq -r '.server // ""' "${file}")"):$(jq -r '.server_port // ""' "${file}")，绑定 ${bindings:-未绑定（仅存储）}；$(outbound_udp_note "${otype}")"
     confirm "确认添加？"
     begin_change
     trap on_exit_trap EXIT INT TERM
@@ -4064,27 +4137,33 @@ cmd_add_outbound() {
     install -m 0600 "${TMP_DIR}/new-outbound.json" "${OUTBOUNDS_DIR}/${name}.json"
     gen_credentials "${name}" "${bindings}"
     finish_change
-    log "中转出站 ${name} 已添加，绑定: $(outbound_bindings "${name}")"
+    log "中转出站 ${name} 已添加，绑定: $(bindings_display "${name}")"
+    warn_if_node_pool_empty
     print_client_info
 }
 
 cmd_edit_outbound() {
     require_installed
-    local name="${1:-}" file="${2:-}" bindings="${3:-${CLI_BIND_FEATURES}}"
+    local name="${1:-}" file="${2:-}" bindings="" bindings_given=0
     [ -n "${name}" ] && [ -n "${file}" ] \
-        || die "用法: $0 edit-outbound <name> <outbound.json> [--bind reality,anytls|all]"
+        || die "用法: $0 edit-outbound <name> <outbound.json> [--bind reality,anytls|all|none]（不带 --bind 保留原绑定，--bind none 清空绑定）"
     [ "${name}" != "direct" ] || die "direct 是内置出站，不能编辑。"
     [ -f "${OUTBOUNDS_DIR}/${name}.json" ] \
         || die "没有名为 ${name} 的中转出站。$0 list-outbounds 查看。"
     [ -r "${file}" ] || die "读不到文件: ${file}"
     local otype
     otype="$(validate_outbound_json "${file}")"
-    confirm "确认编辑出站 ${name}？（节点凭据保留，只换出站参数${bindings:+与绑定}）"
+    if [ $# -ge 3 ]; then
+        bindings="$3"; bindings_given=1
+    elif [ "${CLI_BIND_SET}" -eq 1 ]; then
+        bindings="${CLI_BIND_FEATURES}"; bindings_given=1
+    fi
+    confirm "确认编辑出站 ${name}？（节点凭据保留，只换出站参数$([ "${bindings_given}" -eq 1 ] && printf '与绑定')）"
     begin_change
     trap on_exit_trap EXIT INT TERM
     jq --arg tag "${name}" '.tag = $tag' "${file}" > "${TMP_DIR}/edit-outbound.json"
     install -m 0600 "${TMP_DIR}/edit-outbound.json" "${OUTBOUNDS_DIR}/${name}.json"
-    if [ -n "${bindings}" ]; then
+    if [ "${bindings_given}" -eq 1 ]; then
         local normalized_bindings
         normalized_bindings="$(normalize_bindings "${bindings}")" \
             || die "绑定协议不合法，已取消。"
@@ -4093,31 +4172,37 @@ cmd_edit_outbound() {
         gen_credentials "${name}"
     fi
     finish_change
-    log "出站 ${name}（${otype}）已更新，绑定: $(outbound_bindings "${name}")"
+    log "出站 ${name}（${otype}）已更新，绑定: $(bindings_display "${name}")"
+    warn_if_node_pool_empty
     print_client_info
 }
 
 cmd_set_binding() {
     require_installed
-    local name="${1:-}" bindings="${2:-${CLI_BIND_FEATURES}}"
-    [ -n "${name}" ] || die "用法: $0 set-binding <name> <reality,anytls|all>"
-    if [ "${name}" != "direct" ] && [ ! -f "${OUTBOUNDS_DIR}/${name}.json" ]; then
+    local name="${1:-}" bindings=""
+    [ -n "${name}" ] || die "用法: $0 set-binding <name> <reality,anytls|all|none>（none 清空绑定；仅中转出站）"
+    [ "${name}" != "direct" ] \
+        || die "direct 不参与绑定调整：始终绑全部已启用协议，每个协议的 -direct 节点是常驻基础。绑定只用于中转出站。"
+    if [ ! -f "${OUTBOUNDS_DIR}/${name}.json" ]; then
         die "没有名为 ${name} 的出站。$0 list-outbounds 查看。"
     fi
-    if [ -z "${bindings}" ]; then
-        if [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ]; then
-            bindings="$(prompt_bindings "${name}")"
-        else
-            die "缺少绑定协议：set-binding ${name} reality,anytls（或 all）。"
-        fi
+    if [ $# -ge 2 ]; then
+        bindings="$2"
+    elif [ "${CLI_BIND_SET}" -eq 1 ]; then
+        bindings="${CLI_BIND_FEATURES}"
+    elif [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ]; then
+        bindings="$(prompt_bindings "${name}")"
+    else
+        die "缺少绑定协议：set-binding ${name} reality,anytls（或 all；none 清空绑定）。"
     fi
     bindings="$(normalize_bindings "${bindings}")" || die "绑定协议不合法，已取消。"
-    confirm "确认把出站 ${name} 的绑定改为 ${bindings}？（解绑组合节点消失，新绑组合生成凭据）"
+    confirm "确认把出站 ${name} 的绑定改为 ${bindings:-未绑定（仅存储）}？（解绑组合节点消失但凭据保留，新绑组合生成凭据）"
     begin_change
     trap on_exit_trap EXIT INT TERM
     gen_credentials "${name}" "${bindings}"
     finish_change
-    log "出站 ${name} 绑定已改为: $(outbound_bindings "${name}")"
+    log "出站 ${name} 绑定已改为: $(bindings_display "${name}")"
+    warn_if_node_pool_empty
     print_client_info
 }
 
@@ -4125,7 +4210,7 @@ cmd_list_outbounds() {
     require_root
     is_installed || die "尚未安装。先运行: $0 install"
     read_env_file
-    printf 'direct（本机直连，不可删；绑定 %s）\n' "$(outbound_bindings direct)"
+    printf 'direct（本机直连，不可删，始终绑全部已启用协议；绑定 %s）\n' "$(bindings_display direct)"
     local name f
     for name in $(outbound_names); do
         f="${OUTBOUNDS_DIR}/${name}.json"
@@ -4134,7 +4219,7 @@ cmd_list_outbounds() {
             "$(jq -r '.type // "?"' "${f}" 2>/dev/null || printf '?')" \
             "$(mask_host "$(jq -r '.server // ""' "${f}" 2>/dev/null || true)")" \
             "$(jq -r '.server_port // ""' "${f}" 2>/dev/null || true)" \
-            "$(outbound_bindings "${name}")"
+            "$(bindings_display "${name}")"
     done
 }
 
@@ -4193,13 +4278,20 @@ ensure_cf_for_feature() {
 }
 
 prompt_new_feature_bindings() {
-    # $1: 新协议。问绑定哪些已有出站；非交互用 --bind 指定出站名列表。
+    # $1: 新协议。direct 始终绑全部（含新协议，只补凭据）；
+    # 问绑定哪些中转出站；非交互用 --bind 指定中转出站名列表，
+    # --bind none / --bind= 表示新协议不绑定任何中转出站。
     local proto="$1"
-    if [ -n "${CLI_BIND_FEATURES}" ]; then
+    gen_credentials direct
+    if [ "${CLI_BIND_SET}" -eq 1 ]; then
+        case "$(printf '%s' "${CLI_BIND_FEATURES}" | tr 'A-Z' 'a-z' | tr -d '[:space:]')" in
+            ''|none) return 0 ;;
+        esac
         local name
         local IFS=','
         for name in ${CLI_BIND_FEATURES}; do
-            if [ "${name}" != "direct" ] && [ ! -f "${OUTBOUNDS_DIR}/${name}.json" ]; then
+            [ "${name}" = "direct" ] && continue
+            if [ ! -f "${OUTBOUNDS_DIR}/${name}.json" ]; then
                 die "--bind 指定的出站不存在: ${name}"
             fi
             local current
@@ -4214,14 +4306,12 @@ prompt_new_feature_bindings() {
     fi
     if [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ]; then
         local name answer
-        for name in $(all_outbound_names); do
+        for name in $(outbound_names); do
             if outbound_bound_to "${name}" "${proto}"; then
-                # 已绑定（如 direct 的 all）也要补生成新协议凭据
                 gen_credentials "${name}"
                 continue
             fi
-            if ask_yes_no "新协议 ${proto} 绑定出站 ${name}？" \
-                "$([ "${name}" = "direct" ] && printf 'y' || printf 'n')"; then
+            if ask_yes_no "新协议 ${proto} 绑定中转出站 ${name}？" n; then
                 local current
                 current="$(outbound_bindings "${name}")"
                 gen_credentials "${name}" "${current:+${current},}${proto}"
@@ -4229,16 +4319,9 @@ prompt_new_feature_bindings() {
         done
         return 0
     fi
-    # 非交互未指定：只绑 direct。direct 默认 all 自动包含新协议，
-    # 但新协议凭据可能还没生成（如安装时未启用 cdn），必须补生成；
-    # 若 direct 被改成显式绑定，则把新协议加进绑定。
-    if outbound_bound_to direct "${proto}"; then
-        gen_credentials direct
-    else
-        local current
-        current="$(outbound_bindings direct)"
-        gen_credentials direct "${current:+${current},}${proto}"
-    fi
+    # 非交互未指定：新协议只绑 direct（常驻基础，上面已补凭据），
+    # 中转出站不擅自绑定，之后用 set-binding 再绑。
+    return 0
 }
 
 cmd_enable() {
@@ -5318,7 +5401,8 @@ EOF
             2)
                 cmd_list_outbounds
                 cat <<'EOF'
-  a) 添加出站  e) 编辑出站  d) 删除出站  b) 改绑定  0) 返回
+  a) 添加出站  e) 编辑出站  d) 删除出站  b) 改绑定（仅中转出站）  0) 返回
+  direct 始终绑全部协议；中转出站添加时可回车不绑定（仅存储），改绑定回车/none 清空。
 EOF
                 printf '选择: '
                 read -r answer || true
@@ -5338,8 +5422,12 @@ EOF
                         cmd_remove_outbound "${name}"
                         ;;
                     b)
-                        printf '出站名: '; read -r name || true
-                        cmd_set_binding "${name}"
+                        printf '中转出站名: '; read -r name || true
+                        if [ "${name}" = "direct" ]; then
+                            printf 'direct 不参与绑定调整，始终绑全部已启用协议。\n'
+                        else
+                            cmd_set_binding "${name}"
+                        fi
                         ;;
                     0|'') ;;
                     *) printf '输入不合法。\n' ;;
@@ -5474,7 +5562,7 @@ acquire_lock() {
 usage() {
     cat <<EOF
 singbox-lite ${SCRIPT_VERSION}: 全二进制轻量版（sing-box + nginx），五协议+伪装站按需选装。
-出站按需绑定节点，只生成绑定的组合；节点地址用本机 IPv4/IPv6（CDN 用优选域名）。
+direct 始终绑全部协议；中转出站可绑定任意条入站协议，也可不绑定仅存储。节点地址用本机 IPv4/IPv6（CDN 用优选域名）。
 仓库: ${REPO_URL}（安装后快捷命令: singbox）
 
 用法:
@@ -5482,6 +5570,7 @@ singbox-lite ${SCRIPT_VERSION}: 全二进制轻量版（sing-box + nginx），�
   ./install.sh install [--with reality,anytls,hy2,cdn,camo] [--port 主端口]
                        [--anytls-port 端口] [--cdn-origin-port 端口|random]
                        [--outbound name=file:reality,anytls] [--yes]
+                                        （--outbound 不写绑定 = 仅存储不绑定）
                                         安装（默认协议全不选，至少选一个协议）
   ./install.sh install-relay [端口] [--yes]
                                         中转机 = install --with ss2022
@@ -5493,11 +5582,14 @@ singbox-lite ${SCRIPT_VERSION}: 全二进制轻量版（sing-box + nginx），�
   ./install.sh update-nginx [--yes]     更新 nginx（apt 只升级 nginx 与 stream 模块）
   ./install.sh update-script [--yes]    更新脚本本身（${DEFAULT_UPDATE_URL}）
   ./install.sh uninstall [--yes] [--delete-dns] [--keep-cert]
-  ./install.sh enable <功能> [--bind 出站名列表] [--yes]
+  ./install.sh enable <功能> [--bind 出站名列表|none] [--yes]
   ./install.sh disable <功能> [--yes]   凭据/绑定/DNS/证书保留
-  ./install.sh add-outbound <name> <文件> --bind reality,anytls|all [--yes]
-  ./install.sh edit-outbound <name> <文件> [--bind ...] [--yes]
-  ./install.sh set-binding <name> <reality,anytls|all> [--yes]
+  ./install.sh add-outbound <name> <文件> [--bind reality,anytls|all|none] [--yes]
+                                        不带 --bind = 不绑定，仅存储出站
+  ./install.sh edit-outbound <name> <文件> [--bind ...|none] [--yes]
+                                        不带 --bind 保留原绑定；--bind none 清空
+  ./install.sh set-binding <name> <reality,anytls|all|none> [--yes]
+                                        仅中转出站；none 清空绑定仅存储
   ./install.sh list-outbounds
   ./install.sh remove-outbound <name> [--yes]
   ./install.sh set-port <主端口> [--yes]
@@ -5541,11 +5633,11 @@ main() {
                 fi ;;
             add-outbound|edit-outbound)
                 cmd="$1"; shift
-                [ $# -ge 2 ] || die "用法: $0 ${cmd} <name> <outbound.json> --bind reality,anytls"
+                [ $# -ge 2 ] || die "用法: $0 ${cmd} <name> <outbound.json> [--bind reality,anytls|all|none]"
                 cmd_arg="$1"; cmd_arg2="$2"; shift ;;
             set-binding)
                 cmd="$1"; shift
-                [ $# -ge 1 ] || die "用法: $0 set-binding <name> <reality,anytls|all>"
+                [ $# -ge 1 ] || die "用法: $0 set-binding <name> <reality,anytls|all|none>"
                 cmd_arg="$1"
                 if [ $# -ge 2 ]; then
                     case "$2" in --*) ;; *) cmd_arg2="$2"; shift ;; esac
@@ -5584,9 +5676,9 @@ main() {
                 [ $# -gt 0 ] || die "用法: --cdn-origin-port <端口|random>"
                 CLI_CDN_ORIGIN_PORT="$1" ;;
             --cdn-origin-port=*) CLI_CDN_ORIGIN_PORT="${1#--cdn-origin-port=}" ;;
-            --bind) shift; [ $# -gt 0 ] || die "用法: --bind reality,anytls|all"
-                CLI_BIND_FEATURES="$1" ;;
-            --bind=*) CLI_BIND_FEATURES="${1#--bind=}" ;;
+            --bind) shift; [ $# -gt 0 ] || die "用法: --bind reality,anytls|all|none"
+                CLI_BIND_FEATURES="$1"; CLI_BIND_SET=1 ;;
+            --bind=*) CLI_BIND_FEATURES="${1#--bind=}"; CLI_BIND_SET=1 ;;
             --outbound) shift
                 [ $# -gt 0 ] || die "用法: --outbound name=file:reality,anytls"
                 CLI_OUTBOUND_SPECS+=("$1") ;;

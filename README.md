@@ -4,7 +4,7 @@
 Origin Rule 与 ACME DNS-01 证书签发。一台入口机可同时跑多个协议，
 节点按「协议 × 出站」组合生成，用哪个节点就是哪个出站（直连或经中转 VPS）。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.3.1
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.3.2
 - 支持系统：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
 - 不使用 Docker，不带面板；装好后用快捷命令 `singbox` 管理
 - 模型是要么安装、要么卸载：没有备份/恢复、订阅链接、流量统计、
@@ -31,8 +31,9 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
    选 AnyTLS / Hy2 会自动带上伪装站（其 TLS 用伪装域名，网页常开）。
 5. 伪装 / CDN 名称只输前缀（如 `www`），脚本自动拼接所选域名；
    Reality 域名由用户完整输入；AnyTLS 独立端口默认 8443。
-6. 可选添加多个中转出站，每建一条立即询问绑定哪些已建节点（多选），
-   只生成绑定的组合，不做全展开。
+6. 可选添加多个中转出站，每建一条询问绑定哪些已建入站协议（多选，
+   可直接回车不绑定、仅存储这条出站），只生成绑定的组合，不做全展开。
+   `direct` 不参与绑定调整，始终绑全部已启用协议。
 7. 权限与 DNS 冲突复查 → 确认汇总 → 确认后才下载二进制执行安装，
    失败自动回滚，不留残缺状态。
 
@@ -63,7 +64,8 @@ bash install.sh install --yes \
 ```
 
 `--outbound` 可重复，格式 `名称=outbound JSON 文件:绑定协议列表`
-（绑定也可写 `all`）。其它常用参数：`--camo-zone`（伪装分主域名）、
+（绑定也可写 `all`；不写绑定、`名称=文件` 或 `:none` = 不绑定，
+仅存储出站，之后绑定才生成节点）。其它常用参数：`--camo-zone`（伪装分主域名）、
 `--anytls-port`（默认 8443）、`--cdn-origin-port`、
 `--cdn-preferred-domain`、`--node-name-prefix`、
 `--public-ipv4/--public-ipv6`、`--firewall-auto`、`--ss-port`、
@@ -129,12 +131,20 @@ Full (Strict)，脚本会自动设置并记录原值（伪装分主域名时两�
 
 ## 出站与节点池
 
-- 出站池：`direct`（直连，始终存在、不可删，默认绑全部已启用协议）
-  加任意多个具名中转出站（如 `relay-hk`），每个是一份 sing-box
-  outbound JSON。
-- 不做协议 × 出站全展开：每建一条出站就问绑定哪些已建节点，
-  只生成绑定组合，如 `AnyTLS-direct`、`AnyTLS-relay-hk`。
-  绑定关系之后可在修改菜单调整；解绑后凭据保留，重新绑定可恢复。
+- 出站池：`direct`（直连，始终存在、不可删）加任意多个具名中转
+  出站（如 `relay-hk`），每个中转出站是一份 sing-box outbound JSON。
+- `direct` 不参与绑定调整：始终绑全部已启用协议，每个协议一个
+  `-direct` 节点是常驻基础，修改菜单 / `set-binding` 对它不提供
+  （拒绝并说明）。
+- 绑定只用于中转出站，且不做协议 × 出站全展开：中转出站可绑定
+  任意条已建入站协议，只生成绑定组合，如 `AnyTLS-relay-hk`；
+  也可以一条不绑——只存储出站数据，不生成节点、不进节点池、
+  不生成凭据，状态 / 列表里标注「未绑定（仅存储）」。之后在修改
+  菜单或用 `singbox set-binding relay-hk anytls,hy2` 绑定后，
+  对应节点组合才出现。解绑全部同样允许（`set-binding relay-hk none`），
+  凭据保留，重新绑定可恢复原节点。`add-outbound` 不带 `--bind`
+  即不绑定仅存储；`edit-outbound` 不带 `--bind` 保留原绑定、
+  `--bind none` 清空绑定。
 - 服务端按入站用户凭据（`auth_user`）路由到同名出站，没有全局切换；
   未匹配用户直接拒绝，内网 / 保留地址段一律拦截。
 - 节点服务器地址用本机公网 IPv4 / IPv6（有哪个出哪个，名称带
@@ -165,7 +175,10 @@ bash install.sh install-relay --yes
 在入口机上导入：
 
 ```bash
-singbox add-outbound relay-hk /root/relay-hk.json anytls,hy2
+singbox add-outbound relay-hk /root/relay-hk.json --bind anytls,hy2
+# 或不带 --bind 先仅存储，之后再绑：
+singbox add-outbound relay-hk /root/relay-hk.json
+singbox set-binding relay-hk anytls,hy2
 ```
 
 ## Cloudflare API Token 权限

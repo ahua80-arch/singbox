@@ -683,13 +683,13 @@ if (cmd_add_outbound relay-x "${TMP}/jp.json" bogus) >/dev/null 2>&1; then
 else
     ok "add-outbound 拒绝非法绑定"
 fi
-# 非交互缺 --bind 报错
-CLI_BIND_FEATURES=""
-if (ASSUME_YES=1 cmd_add_outbound relay-y "${TMP}/jp.json") >/dev/null 2>&1; then
-    bad "add-outbound 缺绑定应报错"
-else
-    ok "add-outbound 缺绑定报错"
-fi
+# 非交互缺 --bind = 不绑定仅存储（v2.3.2 零绑定）
+CLI_BIND_FEATURES=""; CLI_BIND_SET=0
+cmd_add_outbound relay-y "${TMP}/jp.json" >/dev/null
+[ -z "$(outbound_bindings relay-y)" ] \
+    && [ "$(bindings_display relay-y)" = "未绑定（仅存储）" ] \
+    && ok "add-outbound 缺 --bind 零绑定仅存储" || bad "add-outbound 零绑定"
+cmd_remove_outbound relay-y >/dev/null
 # 编辑保留凭据
 JP_UUID_BEFORE="$(cred_field relay-jp uuid)"
 cat > "${TMP}/jp2.json" <<'EOF'
@@ -702,6 +702,88 @@ cmd_edit_outbound relay-jp "${TMP}/jp2.json" >/dev/null
 cmd_set_binding relay-jp "anytls,cdn" >/dev/null
 [ "$(outbound_bindings relay-jp)" = "anytls,cdn" ] \
     && ok "set-binding 改绑定" || bad "set-binding 改绑定"
+# ---- v2.3.2 中转出站零绑定（direct 不参与绑定调整）----
+[ -z "$(normalize_bindings none)" ] && [ -z "$(normalize_bindings '')" ] \
+    && ok "normalize_bindings none/空返回空" || bad "normalize_bindings none/空"
+[ "$(printf '\n' | prompt_bindings relay-store 2>/dev/null)" = "none" ] \
+    && ok "交互绑定直接回车不绑定" || bad "交互绑定回车不绑定"
+CLI_OUTBOUND_SPECS=("relay-a=${TMP}/jp.json" "relay-b=${TMP}/jp.json:none" "relay-c=${TMP}/jp.json:anytls")
+parse_cli_outbound_specs
+[ "${PENDING_OUTBOUND_BINDINGS[0]}" = "none" ] \
+    && [ "${PENDING_OUTBOUND_BINDINGS[1]}" = "none" ] \
+    && [ "${PENDING_OUTBOUND_BINDINGS[2]}" = "anytls" ] \
+    && ok "--outbound 不写绑定/none 仅存储" || bad "--outbound 零绑定解析"
+CLI_OUTBOUND_SPECS=(); PENDING_OUTBOUND_NAMES=(); PENDING_OUTBOUND_FILES=(); PENDING_OUTBOUND_BINDINGS=()
+# 零绑定添加：不生成节点/凭据/入站用户，列表标注未绑定
+cmd_add_outbound relay-store "${TMP}/jp.json" none >/dev/null
+[ -z "$(outbound_bindings relay-store)" ] \
+    && [ -z "$(cred_field relay-store anytls_password)" ] \
+    && ok "零绑定添加不生成凭据" || bad "零绑定添加凭据"
+STORE_INFO="$(print_client_info)"
+if printf '%s' "${STORE_INFO}" | grep -q 'relay-store-\|-relay-store'; then
+    bad "零绑定出站不应进节点池"
+else
+    ok "零绑定出站不进节点池"
+fi
+printf '%s' "${STORE_INFO}" | grep -q 'relay-store -> 未绑定（仅存储）' \
+    && ok "节点池标注未绑定（仅存储）" || bad "未绑定标注"
+LIST_OUT="$(cmd_list_outbounds)"
+printf '%s' "${LIST_OUT}" | grep -q 'relay-store.*未绑定（仅存储）' \
+    && ok "list-outbounds 标注未绑定" || bad "list-outbounds 未绑定标注"
+write_singbox_config "${TMP}/config-store.json"
+python3 - "${TMP}/config-store.json" <<'PYEOF' && ok "零绑定不生成入站用户/路由" || bad "零绑定入站用户/路由"
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+assert all(u["name"] != "relay-store" for i in cfg["inbounds"] for u in i.get("users", []))
+assert not any(r.get("auth_user") == ["relay-store"] for r in cfg["route"]["rules"])
+assert "relay-store" in [o["tag"] for o in cfg["outbounds"]]
+assert all(any(u["name"] == "direct" for u in i.get("users", [])) for i in cfg["inbounds"])
+PYEOF
+# 之后绑定才出现节点；解绑全部凭据保留，重新绑定恢复
+cmd_set_binding relay-store anytls >/dev/null
+STORE_PW="$(cred_field relay-store anytls_password)"
+STORE_INFO="$(print_client_info)"
+[ -n "${STORE_PW}" ] && printf '%s' "${STORE_INFO}" | grep -q '#hk1-AnyTLS-relay-store-v4' \
+    && ok "零绑定后绑定出现节点" || bad "绑定后出现节点"
+cmd_set_binding relay-store none >/dev/null
+[ -z "$(outbound_bindings relay-store)" ] \
+    && [ "$(cred_field relay-store anytls_password)" = "${STORE_PW}" ] \
+    && ok "set-binding none 清空且凭据保留" || bad "set-binding none"
+STORE_INFO="$(print_client_info)"
+if printf '%s' "${STORE_INFO}" | grep -q 'AnyTLS-relay-store'; then
+    bad "解绑后节点应消失"
+else
+    ok "解绑后节点消失"
+fi
+cmd_set_binding relay-store anytls >/dev/null
+[ "$(cred_field relay-store anytls_password)" = "${STORE_PW}" ] \
+    && ok "重新绑定恢复原凭据" || bad "重新绑定恢复凭据"
+# edit-outbound：不带 --bind 保留，--bind none 清空
+cmd_edit_outbound relay-store "${TMP}/jp2.json" >/dev/null
+[ "$(outbound_bindings relay-store)" = "anytls" ] \
+    && ok "edit-outbound 不带 --bind 保留绑定" || bad "edit-outbound 保留绑定"
+CLI_BIND_FEATURES="none"; CLI_BIND_SET=1
+cmd_edit_outbound relay-store "${TMP}/jp2.json" >/dev/null
+CLI_BIND_FEATURES=""; CLI_BIND_SET=0
+[ -z "$(outbound_bindings relay-store)" ] \
+    && ok "edit-outbound --bind none 清空绑定" || bad "edit-outbound --bind none"
+# --bind= 空等价不绑定
+CLI_BIND_FEATURES=""; CLI_BIND_SET=1
+cmd_add_outbound relay-none "${TMP}/jp.json" >/dev/null
+CLI_BIND_SET=0
+[ -z "$(outbound_bindings relay-none)" ] \
+    && ok "add-outbound --bind= 空不绑定" || bad "add-outbound --bind= 空"
+cmd_remove_outbound relay-none >/dev/null
+cmd_remove_outbound relay-store >/dev/null
+# direct 不参与绑定调整：set-binding direct 拒绝，始终绑全部
+if (cmd_set_binding direct none) >/dev/null 2>&1; then
+    bad "set-binding direct 应拒绝"
+else
+    ok "set-binding direct 拒绝"
+fi
+gen_credentials direct none
+[ "$(outbound_bindings direct)" = "reality,anytls,hy2,cdn" ] \
+    && ok "direct 始终绑全部已启用协议" || bad "direct 始终绑全部: $(outbound_bindings direct)"
 # 回滚：check 失败不残留
 export FAIL_FLAG="${TMP}/fail-flag"
 touch "${FAIL_FLAG}"
