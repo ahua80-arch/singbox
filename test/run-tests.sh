@@ -2700,7 +2700,7 @@ if (cli_validate_opts install "") >/dev/null 2>&1; then
 else ok "cli_validate_opts 拒绝无关参数"; fi
 CLI_SEEN_OPTS=" "
 
-# 6) 私网拦截：direct resolve 在前、CIDR 补全、final reject、顺序不变
+# 6) 私网拦截：SS 来源限制最前、direct resolve、CIDR 补全、final reject
 CFG_FEATURES="reality,anytls,hy2,cdn,ss2022,camo"
 CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.com"
 CFG_CAMO_DOMAIN="www.example.com"; CFG_CDN_DOMAIN="cdn.example.com"
@@ -2723,7 +2723,7 @@ i_relay = idx(lambda r: r.get("auth_user") == ["relay-hk"])
 i_direct = idx(lambda r: r.get("auth_user") == ["direct"] and r.get("outbound") == "direct")
 assert rules[i_resolve]["auth_user"] == ["direct"], rules[i_resolve]
 assert not any(r.get("action") == "resolve" and r.get("auth_user") != ["direct"] for r in rules)
-assert i_resolve < i_priv < i_ss < i_relay < i_direct < len(rules) - 1, rules
+assert i_ss < i_resolve < i_priv < i_relay < i_direct < len(rules) - 1, rules
 assert rules[-1] == {"action": "reject"}
 assert cfg["route"]["final"] == "reject", cfg["route"]
 assert any(o.get("tag") == "reject" for o in cfg["outbounds"]), cfg["outbounds"]
@@ -3834,9 +3834,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.5.2"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.5.2' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.5.2" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.5.3"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.5.3' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.5.3" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -5098,6 +5098,134 @@ if printf '%s' "${V252_YAML}" | grep -qF 'password: "a\"b\\c:x\"y\\z"'; then
     ok "v2.5.2 YAML SS2022密码转义"
 else bad "v2.5.2 YAML密码转义: ${V252_YAML}"; fi
 CREDENTIALS_DIR="${V252_CRED_SAVE}"; CFG_FEATURES="${V252_FEAT_SAVE}"
+
+
+# ---- v2.5.3 九项修复回归 ----
+# 1) CACHE_DIR 属主归 nginx worker（www-data），子目录预建
+V253_CHOWN_LOG="${TMP}/v253-chown.log"; : > "${V253_CHOWN_LOG}"
+( id() { [ "$1" = "www-data" ] && return 0; command id "$@"; }
+  chown() { printf '%s\n' "$*" >> "${V253_CHOWN_LOG}"; }
+  ensure_dir_perms ) >/dev/null 2>&1
+if grep -q "www-data:www-data ${CACHE_DIR}" "${V253_CHOWN_LOG}" \
+    && grep -q "www-data:www-data ${CACHE_DIR}/client_body" "${V253_CHOWN_LOG}" \
+    && [ -d "${CACHE_DIR}/proxy" ] \
+    && ! grep -q "${SERVICE_USER}:${SERVICE_USER} ${CACHE_DIR}" "${V253_CHOWN_LOG}"; then
+    ok "v2.5.3 CACHE_DIR属主为nginx worker"
+else bad "v2.5.3 CACHE_DIR属主: $(cat "${V253_CHOWN_LOG}")"; fi
+
+# 2) wg-quick AllowedIPs 分两行写全量段接受；只写一族仍拒绝
+WARP_KP253="$(gen_wg_keypair /nonexistent)"
+cat > "${TMP}/v253-wg.conf" <<EOF
+[Interface]
+PrivateKey = ${WARP_KP253% *}
+Address = 172.16.0.3/32, 2606:4700:110::3/128
+[Peer]
+PublicKey = bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=
+AllowedIPs = 0.0.0.0/0
+AllowedIPs = ::/0
+Endpoint = engage.cloudflareclient.com:2408
+EOF
+warp_parse_wg_quick "${TMP}/v253-wg.conf" "${TMP}/v253-wg.json" >/dev/null 2>&1 \
+    && ok "v2.5.3 AllowedIPs多行汇总接受" \
+    || bad "v2.5.3 AllowedIPs多行误拒"
+sed -i '/AllowedIPs = ::\/0/d' "${TMP}/v253-wg.conf"
+warp_parse_wg_quick "${TMP}/v253-wg.conf" "${TMP}/v253-wg.json" >/dev/null 2>&1 \
+    && bad "v2.5.3 AllowedIPs单族应拒绝" \
+    || ok "v2.5.3 AllowedIPs单族仍拒绝"
+
+# 3) 链接端口前导零规范化（ss/trojan 统一）
+parse_outbound_link "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ@203.0.113.5:0443#SS253" \
+    "${TMP}/v253-ss.json" >/dev/null 2>&1 \
+    && [ "$(jq -r '.server_port' "${TMP}/v253-ss.json")" = "443" ] \
+    && parse_outbound_link "trojan://pw253@203.0.113.5:08443?sni=example.com#TJ253" \
+        "${TMP}/v253-tj.json" >/dev/null 2>&1 \
+    && [ "$(jq -r '.server_port' "${TMP}/v253-tj.json")" = "8443" ] \
+    && ok "v2.5.3 链接端口前导零规范化" || bad "v2.5.3 端口前导零"
+
+# 5) remove-outbound 子 shell 失败/成功后父 shell 清事务标记（不二次回滚）
+mkdir -p "${OUTBOUNDS_DIR}" "${CREDENTIALS_DIR}"
+printf '{}' > "${OUTBOUNDS_DIR}/v253-rm.json"
+V253_RM_FAIL="$( ( require_installed() { :; }
+    confirm() { return 0; }
+    begin_change() { CHANGE_BACKUP="${TMP}/v253-backup"; CF_JOURNAL_FILE="${TMP}/v253-journal"; }
+    install_traps() { :; }
+    finish_change() { return 1; }
+    die() { printf 'backup=[%s] journal=[%s]' "${CHANGE_BACKUP}" "${CF_JOURNAL_FILE}"; exit 99; }
+    cmd_remove_outbound v253-rm ) 2>&1 )"
+printf '{}' > "${OUTBOUNDS_DIR}/v253-rm.json"
+V253_RM_OK="$( ( require_installed() { :; }
+    confirm() { return 0; }
+    begin_change() { CHANGE_BACKUP="${TMP}/v253-backup"; CF_JOURNAL_FILE="${TMP}/v253-journal"; }
+    install_traps() { :; }
+    finish_change() { CHANGE_BACKUP=""; CF_JOURNAL_FILE=""; return 0; }
+    cmd_remove_outbound v253-rm >/dev/null 2>&1
+    printf 'backup=[%s] journal=[%s]' "${CHANGE_BACKUP}" "${CF_JOURNAL_FILE}" ) 2>&1 )"
+if [ "${V253_RM_FAIL}" = "backup=[] journal=[]" ] \
+    && [ "${V253_RM_OK}" = "backup=[] journal=[]" ]; then
+    ok "v2.5.3 remove-outbound不二次回滚且清journal"
+else bad "v2.5.3 remove-outbound标记: fail=${V253_RM_FAIL} ok=${V253_RM_OK}"; fi
+
+# 6) GitHub JSON 用 jq 解析：单行压缩 + 字段顺序变化
+V253_ASSET="$(printf '%s' '{"assets":[{"digest":"sha256:abc123","browser_download_url":"https://example.com/a.tgz","name":"sing-box-1.0-linux-amd64.tar.gz"}]}' \
+    | parse_release_asset "sing-box-1.0-linux-amd64.tar.gz")"
+printf '%s' '{"assets":[],"tag_name":"v2.0.1"}' > "${TMP}/v253-release.json"
+V253_LATEST="$(unset -f curl; SINGBOX_LITE_GITHUB_API="file://${TMP}/v253-release.json" check_singbox_latest)"
+if [ "${V253_ASSET}" = "https://example.com/a.tgz abc123" ] \
+    && [ "${V253_LATEST}" = "2.0.1" ]; then
+    ok "v2.5.3 GitHub JSON jq解析单行/字段序"
+else bad "v2.5.3 GitHub JSON: asset=${V253_ASSET} latest=${V253_LATEST}"; fi
+
+# 7/8/9) DDNS IP 变化刷新防回环 + SS 来源规则最前 + 显式 dns/resolver
+CFG_FEATURES="ss2022"; CFG_SS_PORT=23458
+CFG_SS_SERVER_PSK="dGVzdHBzay10ZXN0cHNrLXRlc3Rwc2s="
+CFG_SS_ALLOW_IP="203.0.113.1"; CFG_WARP_ENABLED=0; CFG_WARP_READY=0
+CFG_PUBLIC_IPV4="198.51.100.7"; CFG_PUBLIC_IPV6=""
+gen_credentials direct all
+write_singbox_config "${CONFIG_PATH}"
+CFG_PUBLIC_IPV4="198.51.100.8"
+V253_RESTART_LOG="${TMP}/v253-restart.log"; : > "${V253_RESTART_LOG}"
+( unit_state() { printf 'active'; }
+  restart_service() { printf '%s\n' "$1" >> "${V253_RESTART_LOG}"; return 0; }
+  BIN_PATH="${TMP}/fake-sing-box-check"
+  refresh_config_for_public_ips ) >/dev/null 2>&1
+V253_DDNS_RC=$?
+python3 - "${CONFIG_PATH}" <<'PYEOF' && V253_CFG_OK=1 || V253_CFG_OK=0
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+assert cfg["dns"]["servers"] == [{"type": "local", "tag": "local"}], cfg["dns"]
+assert cfg["dns"]["final"] == "local"
+assert cfg["route"]["default_domain_resolver"] == "local"
+rules = cfg["route"]["rules"]
+assert rules[0].get("source_ip_cidr") == ["203.0.113.1/32"], rules[0]
+assert rules[1] == {"auth_user": ["direct"], "action": "resolve"}, rules[1]
+cidrs = rules[2]["ip_cidr"]
+assert "198.51.100.8/32" in cidrs and "198.51.100.7/32" not in cidrs, cidrs
+PYEOF
+if [ "${V253_DDNS_RC}" -eq 0 ] && [ "${V253_CFG_OK}" -eq 1 ] \
+    && grep -q 'singbox-lite.service' "${V253_RESTART_LOG}"; then
+    ok "v2.5.3 DDNS刷新防回环+SS规则最前+dns/resolver显式"
+else bad "v2.5.3 DDNS/dns/顺序 rc=${V253_DDNS_RC} cfg=${V253_CFG_OK}"; fi
+CFG_SS_ALLOW_IP=""
+
+# 4) remove_install_dirs 白名单补 assets/favicon/robots/ssl-quiet（预存目录只删已知）
+mkdir -p "${WEB_ROOT}/assets" "${ETC_DIR}"
+printf 'css' > "${WEB_ROOT}/assets/style.css"
+printf 'svg' > "${WEB_ROOT}/favicon.svg"
+printf 'txt' > "${WEB_ROOT}/robots.txt"
+printf 'foreign' > "${WEB_ROOT}/keep-foreign.txt"
+printf 'q' > "${ETC_DIR}/ssl-quiet-main"
+printf 'q' > "${ETC_DIR}/ssl-quiet-camo"
+printf 'foreign' > "${ETC_DIR}/keep-foreign.txt"
+rm -f "${WEB_ROOT}/${MANAGED_MARKER}" "${ETC_DIR}/${MANAGED_MARKER}"
+remove_install_dirs >/dev/null 2>&1
+if [ ! -e "${WEB_ROOT}/assets" ] && [ ! -e "${WEB_ROOT}/favicon.svg" ] \
+    && [ ! -e "${WEB_ROOT}/robots.txt" ] \
+    && [ ! -e "${ETC_DIR}/ssl-quiet-main" ] \
+    && [ ! -e "${ETC_DIR}/ssl-quiet-camo" ] \
+    && [ -f "${WEB_ROOT}/keep-foreign.txt" ] \
+    && [ -f "${ETC_DIR}/keep-foreign.txt" ]; then
+    ok "v2.5.3 卸载白名单补全且保留外来文件"
+else bad "v2.5.3 卸载白名单残留"; fi
 
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"

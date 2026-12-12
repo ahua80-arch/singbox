@@ -33,7 +33,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.5.2"
+SCRIPT_VERSION="2.5.3"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -2078,6 +2078,9 @@ parse_outbound_link() {
         printf '链接端口不合法: %s（应为 1-65535）。\n' "${port}" >&2
         return 1
     fi
+    # 前导零规范化（:0443 -> 443）：所有链接类型统一在此处理，
+    # 否则含前导零的端口进 jq --argjson 是非法 JSON 数字。
+    port="$(normalize_port "${port}")"
     LINK_OUTBOUND_NAME="$(sanitize_outbound_name "${fragment}")"
     local tag="${LINK_OUTBOUND_NAME:-relay}"
     case "${scheme}" in
@@ -2716,12 +2719,15 @@ remove_install_dirs() {
     remove_managed_dir "${CREDENTIALS_DIR}" '*.json' \
         || failures="${failures} ${CREDENTIALS_DIR}"
     remove_managed_dir "${ETC_DIR}" env env.tmp config.json nginx.conf \
-        cert.pem key.pem camo-cert.pem camo-key.pem nodes.txt \
-        nodes.txt.tmp ddns-status renew-status warp.json warp.json.tmp \
+        cert.pem cert.pem.tmp key.pem key.pem.tmp \
+        camo-cert.pem camo-cert.pem.tmp camo-key.pem camo-key.pem.tmp \
+        nodes.txt nodes.txt.tmp ddns-status renew-status \
+        warp.json warp.json.tmp ssl-quiet-main ssl-quiet-camo \
         outbounds credentials \
         || failures="${failures} ${ETC_DIR}"
     remove_managed_dir "${WEB_ROOT}" index.html notice.html \
         systems.html help.html 404.html login.html announcements.html \
+        assets favicon.svg robots.txt \
         || failures="${failures} ${WEB_ROOT}"
     remove_managed_dir "${LOG_DIR}" 'nginx-*.log*' \
         nginx-access.log nginx-error.log \
@@ -2756,6 +2762,17 @@ apply_key_owner() {
     fi
 }
 
+nginx_worker_user() {
+    # nginx.conf 写死 user www-data（Debian/Ubuntu 包的标准 worker
+    # 用户）；探测不到时回退服务用户（nginx 本身也会因缺用户起不来，
+    # 这里只保证缓存目录属主与 worker 一致、不误归 sing-box 用户）。
+    if id www-data >/dev/null 2>&1; then
+        printf 'www-data'
+    else
+        printf '%s' "${SERVICE_USER}"
+    fi
+}
+
 ensure_dir_perms() {
     # 目录/文件权限复核（repair/变更/安装共用）：存量安装权限被
     # 手改宽后 repair 能收回来。只收紧脚本自己的目录与文件。
@@ -2763,10 +2780,22 @@ ensure_dir_perms() {
     ensure_etc_perms
     chmod 755 "${OPT_DIR}" "${OPT_DIR}/bin" "${WEB_ROOT}" 2>/dev/null || true
     chmod 700 "${OUTBOUNDS_DIR}" "${CREDENTIALS_DIR}" 2>/dev/null || true
+    # CACHE_DIR 是 nginx 的 client_body/proxy 等临时目录：worker
+    # 以 www-data 运行，属主必须是 worker 用户（归 singboxlite 时
+    # worker 写临时文件权限不足）。子目录预建并归 worker、700；
+    # 父目录 755 供 master/worker 穿过。
+    local cache_user cache_sub
+    cache_user="$(nginx_worker_user)"
+    mkdir -p "${CACHE_DIR}/client_body" "${CACHE_DIR}/proxy" \
+        "${CACHE_DIR}/fastcgi" "${CACHE_DIR}/uwsgi" "${CACHE_DIR}/scgi" \
+        2>/dev/null || true
     chmod 755 "${CACHE_DIR}" 2>/dev/null || true
-    if id "${SERVICE_USER}" >/dev/null 2>&1; then
-        chown "${SERVICE_USER}:${SERVICE_USER}" "${CACHE_DIR}" 2>/dev/null || true
-    fi
+    chown "${cache_user}:${cache_user}" "${CACHE_DIR}" 2>/dev/null || true
+    for cache_sub in client_body proxy fastcgi uwsgi scgi; do
+        chmod 700 "${CACHE_DIR}/${cache_sub}" 2>/dev/null || true
+        chown "${cache_user}:${cache_user}" "${CACHE_DIR}/${cache_sub}" \
+            2>/dev/null || true
+    done
     [ -d "${ACME_HOME}" ] && chmod 700 "${ACME_HOME}" 2>/dev/null || true
     ensure_log_perms
     local f
@@ -5019,6 +5048,7 @@ warp_parse_wg_quick() {
     local priv="" peer="" endpoint="" mtu="1280" keepalive="25"
     local preshared="" reserved="[]" addresses="[]"
     local seen=" " peer_count=0 iface_count=0 ignored=""
+    local allowed_has_v4=0 allowed_has_v6=0
     [ -r "${file}" ] || { warn "读不到 wg-quick 配置文件: ${file}"; return 1; }
     while IFS= read -r line || [ -n "${line}" ]; do
         line="${line%$'\r'}"
@@ -5203,13 +5233,16 @@ EOF_R
                     reserved="[$(normalize_port "${r1}"),$(normalize_port "${r2}"),$(normalize_port "${r3}")]"
                     ;;
                 allowedips)
-                    local a has_v4=0 has_v6=0
+                    # AllowedIPs 可多行书写：逐行只校验单项并累积
+                    # 全量段标记，全部行读完后统一断言（分两行写
+                    # 0.0.0.0/0 与 ::/0 不能在第一行就误拒）。
+                    local a
                     local IFS=','
                     for a in ${value}; do
                         a="$(printf '%s' "${a}" | tr -d '[:space:]')"
                         case "${a}" in
-                            0.0.0.0/0) has_v4=1 ;;
-                            ::/0) has_v6=1 ;;
+                            0.0.0.0/0) allowed_has_v4=1 ;;
+                            ::/0) allowed_has_v6=1 ;;
                             */*)
                                 local aip="${a%/*}" aprefix="${a##*/}"
                                 case "${aprefix}" in ''|*[!0-9]*)
@@ -5228,13 +5261,6 @@ EOF_R
                         esac
                     done
                     unset IFS
-                    # 脚本把分流流量全量送 peer：AllowedIPs 窄于
-                    # 全量时语义不一致，明确拒绝而非静默放宽。
-                    # 只有单族全量时另一族不走 WARP，也拒绝。
-                    if [ "${has_v4}" -ne 1 ] || [ "${has_v6}" -ne 1 ]; then
-                        warn "wg-quick AllowedIPs 须同时含 0.0.0.0/0 与 ::/0（当前: ${value}），否则分流语义不一致，已拒绝。"
-                        return 1
-                    fi
                     ;;
                 *)
                     warn "wg-quick [Peer] 未知字段 ${key}，已拒绝（不静默忽略）。"
@@ -5266,6 +5292,13 @@ EOF_R
         warn "wg-quick 配置缺少 [Interface] Address。"
         return 1
     }
+    # 脚本把分流流量全量送 peer：AllowedIPs（多行汇总后）窄于
+    # 全量时语义不一致，明确拒绝而非静默放宽；只有单族全量时
+    # 另一族不走 WARP，也拒绝。缺 AllowedIPs 同样在此拒绝。
+    if [ "${allowed_has_v4}" -ne 1 ] || [ "${allowed_has_v6}" -ne 1 ]; then
+        warn "wg-quick AllowedIPs 须同时含 0.0.0.0/0 与 ::/0（可分多行写），否则分流语义不一致，已拒绝。"
+        return 1
+    fi
     [ -n "${endpoint}" ] || {
         warn "wg-quick 配置缺少 [Peer] Endpoint。"
         return 1
@@ -6150,20 +6183,16 @@ EOF_G
 # ---------- 下载 sing-box / acme.sh / 脚本自身 ----------
 
 parse_release_asset() {
-    awk -v want="$1" '
-        function field_value(line) {
-            sub(/^[^:]*: *"/, "", line); sub(/".*$/, "", line); return line
-        }
-        /"name": *"/ { in_asset = (field_value($0) == want); next }
-        in_asset && /"digest": *"/ {
-            digest = field_value($0); sub(/^sha256:/, "", digest)
-        }
-        in_asset && /"browser_download_url": *"/ { url = field_value($0) }
-        END {
-            if (url != "" && digest != "") { print url " " digest; exit 0 }
-            exit 1
-        }
-    '
+    # stdin: GitHub release JSON；$1 asset 名。输出 "url digest"。
+    # 用 jq 真解析（单行压缩响应/字段顺序变化都不受影响），
+    # 不再按行正则匹配。
+    jq -er --arg want "$1" '
+        (.assets[]? | select(.name == $want)) as $a
+        | select($a != null)
+        | ($a.browser_download_url // "") as $url
+        | (($a.digest // "") | sub("^sha256:"; "")) as $digest
+        | select($url != "" and $digest != "")
+        | "\($url) \($digest)"'
 }
 
 download_singbox() {
@@ -6336,15 +6365,16 @@ write_singbox_config() {
         && [ -n "${CFG_HY2_OBFS_PASSWORD}" ]; then
         obfs_block="\"obfs\": { \"type\": \"salamander\", \"password\": \"$(json_escape "${CFG_HY2_OBFS_PASSWORD}")\" },"
     fi
-    # 路由顺序：direct 先 resolve -> 私网拦截 -> SS2022 来源限制 ->
+    # 路由顺序：SS2022 来源限制 -> direct resolve -> 私网拦截 ->
     # 中转 auth_user -> WARP 域名（仅 direct）-> direct -> 拒绝。
+    # 来源限制排最前：非白名单来源在触发本机 DNS 解析前就被拒。
     # 中转用户命中 WARP 域名仍走中转（其规则在前、且 WARP 规则只认
     # auth_user=direct）。resolve 只给 direct：域名先在本机解析成 IP，
     # 下一条 ip_cidr 才能拦住解析到私网的域名（否则域名目的地不匹配
     # ip_cidr 可绕过）；中转用户不本地解析，域名原样交给中转站解析，
     # 避免本机 DNS 泄露与中转侧解析结果不一致。direct 拨号用 resolve
     # 的结果，不二次解析，防 DNS rebinding 检查后换 IP。
-    local relay_block="" route_rules="" name f sep=""
+    local relay_block="" route_rules="" name f sep=","
     for name in $(all_outbound_names); do
         if [ "${name}" != "direct" ] && [ -n "$(outbound_bindings "${name}")" ]; then
             route_rules="${route_rules}${sep}
@@ -6497,6 +6527,12 @@ write_singbox_config() {
     cat > "$1" <<EOF
 {
   "log": { "level": "warn", "timestamp": true },
+  "dns": {
+    "servers": [
+      { "type": "local", "tag": "local" }
+    ],
+    "final": "local"
+  },
   "inbounds": [${inbounds}
   ],
   "outbounds": [
@@ -6504,13 +6540,14 @@ write_singbox_config() {
     { "type": "socks", "tag": "reject", "server": "127.0.0.1", "server_port": 1 }${relay_block}
   ]${endpoints_block},
   "route": {
-    "rules": [
+    "rules": [${ss_allow_rule}
       { "auth_user": ["direct"], "action": "resolve" },
       { "ip_cidr": [${private_cidrs}],
-        "action": "reject" },${ss_allow_rule}${route_rules},
+        "action": "reject" }${route_rules},
       { "action": "reject" }
     ],
-    "final": "reject"
+    "final": "reject",
+    "default_domain_resolver": "local"
   }
 }
 EOF
@@ -11328,9 +11365,18 @@ cmd_remove_outbound() {
     if ! ( finish_change ); then
         local restored="未恢复"
         [ -f "${OUTBOUNDS_DIR}/${name}.json" ] && restored="已随回滚恢复"
+        # 子 shell 里的 finish_change 已回滚并清了它自己的
+        # CHANGE_BACKUP/CF_JOURNAL_FILE，但清不回父 shell：
+        # 父 shell 必须同步清，否则 die 触发 on_exit_trap 会
+        # 拿同一快照二次回滚。
+        CHANGE_BACKUP=""
+        CF_JOURNAL_FILE=""
         die "删除中转出站 ${name} 失败：服务状态 singbox-lite=$(service_state singbox-lite.service) singbox-lite-nginx=$(service_state singbox-lite-nginx.service)，出站文件${restored}，其他节点不受影响。可稍后重试；用 journalctl -u singbox-lite -u singbox-lite-nginx 查看原因。"
     fi
+    # 成功路径同理：子 shell 清理不回传，父 shell 同步清
+    # 事务快照与 CF 补偿日志标记（文件在 TMP 内随清理删除）。
     CHANGE_BACKUP=""
+    CF_JOURNAL_FILE=""
     log "中转出站 ${name} 已删除。"
 }
 
@@ -12160,7 +12206,7 @@ check_singbox_latest() {
     local api="${SINGBOX_LITE_GITHUB_API:-${GITHUB_API_LATEST}}" tag
     tag="$(curl -fsSL --connect-timeout 10 --max-time 60 \
         -H 'Accept: application/vnd.github+json' "${api}" 2>/dev/null \
-        | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)"
+        | jq -r '.tag_name // empty' 2>/dev/null)"
     [ -n "${tag}" ] || return 1
     printf '%s' "${tag#v}"
 }
@@ -12883,6 +12929,55 @@ record_status() {
     chmod 600 "$1"
 }
 
+refresh_config_for_public_ips() {
+    # 公网 IP 变化后重写 sing-box 配置：private_cidrs 里的本机
+    # 公网 IP（防经节点回环）必须跟上新地址，否则旧 IP 仍被拦、
+    # 新 IP 不在拦截列表。先写临时配置并 check，通过才原子替换；
+    # 服务运行中才重启（未运行下次启动自然用新配置）；任一步
+    # 失败恢复旧配置并返回 1，由 DDNS 外层记失败状态。
+    [ -f "${CONFIG_PATH}" ] || return 0
+    local tmp bak
+    tmp="$(mktemp "${TMPDIR:-/tmp}/singbox-lite-config.XXXXXX")" || return 1
+    bak="$(mktemp "${TMPDIR:-/tmp}/singbox-lite-config-bak.XXXXXX")" \
+        || { rm -f "${tmp}"; return 1; }
+    cp "${CONFIG_PATH}" "${bak}" 2>/dev/null \
+        || { rm -f "${tmp}" "${bak}"; return 1; }
+    if ! write_singbox_config "${tmp}"; then
+        warn "DDNS: IP 变化后重写 sing-box 配置失败，保留旧配置（防回环列表未刷新）。"
+        rm -f "${tmp}" "${bak}"
+        return 1
+    fi
+    chmod 600 "${tmp}" 2>/dev/null || true
+    chown "${SERVICE_USER}:${SERVICE_USER}" "${tmp}" 2>/dev/null || true
+    if [ -x "${BIN_PATH}" ] && ! "${BIN_PATH}" check -c "${tmp}" >/dev/null 2>&1; then
+        warn "DDNS: 新 sing-box 配置校验失败，保留旧配置（防回环列表未刷新）。"
+        rm -f "${tmp}" "${bak}"
+        return 1
+    fi
+    if ! mv "${tmp}" "${CONFIG_PATH}"; then
+        warn "DDNS: 替换 sing-box 配置失败，保留旧配置。"
+        rm -f "${tmp}" "${bak}"
+        return 1
+    fi
+    chmod 600 "${CONFIG_PATH}" 2>/dev/null || true
+    chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" 2>/dev/null || true
+    if [ "$(unit_state is-active singbox-lite.service inactive)" = "active" ]; then
+        if ! restart_service singbox-lite.service; then
+            warn "DDNS: 新配置重启 sing-box 失败，恢复旧配置并重启。"
+            cp "${bak}" "${CONFIG_PATH}" 2>/dev/null || true
+            chmod 600 "${CONFIG_PATH}" 2>/dev/null || true
+            chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" \
+                2>/dev/null || true
+            restart_service singbox-lite.service >/dev/null 2>&1 || true
+            rm -f "${bak}"
+            return 1
+        fi
+    fi
+    rm -f "${bak}"
+    log "DDNS: sing-box 配置已按新公网 IP 刷新（防回环列表同步）。"
+    return 0
+}
+
 cmd_ddns_inner() {
     read_env_file
     local old4="${CFG_PUBLIC_IPV4}" old6="${CFG_PUBLIC_IPV6}"
@@ -12979,6 +13074,9 @@ cmd_ddns_inner() {
     write_env_file
     save_client_info
     if [ "${now4}" != "${old4}" ] || [ "${now6}" != "${old6}" ]; then
+        # IP 变了必须刷新 config.json 的防回环本机 IP 列表；
+        # 失败不静默（外层 cmd_ddns 记失败状态）。
+        refresh_config_for_public_ips || return 1
         record_status "${DDNS_STATUS_PATH}" \
             "IP 已更新 IPv4=${CFG_PUBLIC_IPV4:-无} IPv6=${CFG_PUBLIC_IPV6:-无}，节点链接需重新导入${retain_note}"
         log "DDNS: 公网 IP 已变化，DNS 已更新；节点链接地址变化，请重新导入。"

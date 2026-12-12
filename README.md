@@ -8,7 +8,7 @@ Origin Rule 与 ACME DNS-01 证书签发。一台入口机可同时跑多个协�
 
 本项目主要由 Muse AI 协助设计、编写与测试，需求与取舍由作者决定。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.5.2
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.5.3
   （RC，Release Candidate）：在 v2.4.3 双机实测基础上完成全脚本
   审查修复（P0–P3：事务回滚、输入校验、证书精确 SAN、权限探针、
   规则 ref 唯一化、unit 沙箱等）与剩余收尾（编号八进制、状态
@@ -879,9 +879,17 @@ Cloudflare 补偿、CLI 严格解析、私网拦截、输入校验规范化、
 四项小修（已启用协议 users 为空/凭据缺失生成配置前明确报错
 定位、仅 Reality 时未知/无 SNI 进黑洞不打入站、vless
 `flow=xtls-rprx-vision-udp443` 变体映射、Clash YAML 密码等
-双引号字段转义），本地单元/mock 测试 622 项全过。
+双引号字段转义），v2.5.3 九项修复（nginx 缓存目录属主归
+worker 用户 www-data、wg-quick AllowedIPs 多行汇总校验、节点
+链接端口前导零规范化、卸载/回滚白名单补 assets/favicon/
+robots/ssl-quiet 标记、remove-outbound 不二次回滚且清 CF
+补偿日志标记、GitHub API JSON 改 jq 解析、DDNS 公网 IP 变化
+后重写配置刷新防回环本机 IP 列表并安全重启、SS2022 来源
+限制规则排到 direct resolve 之前、sing-box 配置显式声明
+dns 本地解析与 route.default_domain_resolver），本地单元/mock
+测试 630 项全过。
 
-v2.4.3（RC）双机实测通过（v2.5.2 的修复尚未上
+v2.4.3（RC）双机实测通过（v2.5.3 的修复尚未上
 测试机复验，部署后建议跑 doctor/test-nodes 确认）：真双机中转（AnyTLS/Hy2 经中转机出口
 IP 正确、跨机 UDP 通、两台互绑）、全出站类型流量（脚本建
 Reality/SS2022 节点 + 模拟入站 AnyTLS/Hy2/Trojan/VMess/VLESS-WS/
