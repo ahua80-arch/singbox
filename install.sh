@@ -12,7 +12,7 @@
 #   camo     公司内部门户伪装站（登录框不收集、不传输任何输入）
 #
 # WARP 可选（默认关）：direct 用户访问指定域名改走 Cloudflare WARP
-# （免费版/ZT 注册或手动 wg-quick），中转用户不受影响。
+# （免费临时账号注册），中转用户不受影响。
 #
 # 出站池 = direct（常驻，始终绑全部已启用协议，不参与绑定调整）
 # + 多条具名中转出站；中转出站可绑定任意条入站协议，也可一条不绑
@@ -33,7 +33,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.5.10"
+SCRIPT_VERSION="2.6.0"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -137,11 +137,7 @@ PENDING_OUTBOUND_FILES=()
 PENDING_OUTBOUND_BINDINGS=()
 CLI_OUTBOUND_SPECS=()
 CLI_WARP_MODE=""
-CLI_WARP_ORG=""
 CLI_WARP_DOMAINS=""
-CLI_WARP_WG_FILE=""
-CLI_WARP_EMAIL=""
-CLI_WARP_ZT_METHOD=""
 INSTALL_INTERACTIVE=0
 TRAP_RUNNING=0
 MENU_MODE=0
@@ -180,7 +176,7 @@ reset_cfg() {
     CFG_CAMO_SSL_ORIGINAL="" CFG_CAMO_SSL_CHANGED=0
     CFG_SEPARATE_CAMO_ZONE=0
     CFG_CAMO_COMPANY="" CFG_CAMO_THEME=""
-    CFG_WARP_ENABLED=0 CFG_WARP_MODE="" CFG_WARP_ORG="" CFG_WARP_EMAIL=""
+    CFG_WARP_ENABLED=0 CFG_WARP_MODE=""
     CFG_WARP_DOMAINS="" CFG_WARP_READY=0 CFG_WARP_CLIENT=""
     CFG_CAMO_NEWS_DAYS="" CFG_CAMO_UPTIME="" CFG_CAMO_EMPLOYEES=""
     CFG_CAMO_OFFICES="" CFG_CAMO_EXT=""
@@ -188,9 +184,12 @@ reset_cfg() {
 }
 reset_cfg
 
-log()  { printf '%s\n' "$*"; }
-warn() { printf '警告: %s\n' "$*" >&2; }
-die()  { printf '错误: %s\n' "$*" >&2; exit 1; }
+# 输出提示行之间空一行（太密集眼睛累）：log/warn 每条后空一行；
+# 状态汇总/doctor/test-nodes/节点池说明同样行间空一行（见各函数）。
+# YAML/JSON/链接本身格式不受影响（链接本就空行分隔）。
+log()  { printf '%s\n\n' "$*"; }
+warn() { printf '警告: %s\n\n' "$*" >&2; }
+die()  { printf '错误: %s\n\n' "$*" >&2; exit 1; }
 
 cleanup_tmp() {
     # 只删自己创建的临时目录：menu_run 子 shell 继承父进程的
@@ -689,14 +688,14 @@ camo_key_path() {
 
 separate_camo_zone_retained() {
     # 原始分主域名关系（不看功能启用状态）：卸载清理保留域名
-    # 时要用——camo 已禁用但域名/DNS 仍保留在旧伪装 zone，
+    # 时要用——旧版本 camo 禁用保留的域名/DNS 仍在旧伪装 zone，
     # 清理仍须去那个 zone，不能按主 zone 查。
     [ -n "${CFG_CAMO_ZONE:-}" ] && [ -n "${CFG_ZONE:-}" ] \
         && [ "${CFG_CAMO_ZONE}" != "${CFG_ZONE}" ]
 }
 
 separate_camo_zone() {
-    # 只看已启用功能：camo 未启用时 CFG_CAMO_ZONE 只是保留的
+    # 只看已启用功能：camo 未启用时 CFG_CAMO_ZONE 只是旧版本残留的
     # 旧值（如仅启用 cdn 时换 CDN 主域名），不能因此误判分
     # 主域名、去探针/校验未启用 camo 的旧 zone（新 Token 无
     # 旧域名权限时会直接失败）。与 separate_camo_cert 同口径。
@@ -1112,10 +1111,10 @@ cred_field() {
 }
 
 normalize_bindings() {
-    # 用户新指定的绑定列表规范化：只接受已启用协议（新绑未启用
-    # 协议拒绝）；空/none 返回空（显式清空）；all = 全部已启用。
-    # 已禁用协议的旧绑定不在这里处理，由 merge_disabled_bindings
-    # 在调整绑定时合并保留，重新启用后自动恢复。
+    # 用户新指定的绑定列表规范化：只接受已启用协议（绑未启用/
+    # 已删除协议拒绝）；空/none 返回空（显式清空）；all = 全部
+    # 已启用。删除协议即真删（配置/凭据/绑定/节点全清），
+    # 不存在禁用保留、重新添加是全新凭据。
     local input="$1" f out="" cleaned
     cleaned="$(printf '%s' "${input}" | tr 'A-Z' 'a-z' | tr -d '[:space:]')"
     if [ -z "${cleaned}" ] || [ "${cleaned}" = "none" ]; then
@@ -1138,7 +1137,7 @@ normalize_bindings() {
             *) die "绑定协议不合法: ${f}（可选 reality/anytls/hy2/cdn/ss2022）。" ;;
         esac
         feature_enabled "${f}" \
-            || die "协议 ${f} 当前未启用，不能新绑定。已启用: ${CFG_FEATURES}（旧绑定里已禁用的协议会自动保留，重新启用恢复）"
+            || die "协议 ${f} 当前未启用，不能绑定。已启用: ${CFG_FEATURES}（先在修改菜单增删协议里添加该协议）"
     done
     unset IFS
     for f in ${PROTOCOL_FEATURES}; do
@@ -1151,7 +1150,8 @@ normalize_bindings() {
 }
 
 outbound_bindings_stored() {
-    # 存储的完整绑定（含已禁用协议，禁用不丢、重启用恢复）。
+    # 存储的绑定（旧版本禁用保留的残留绑定可能含已删除协议，
+    # 有效绑定会过滤掉，删除/调整时清掉）。
     # direct 存储 all；旧状态 all 展开为全部协议；none/无字段为空。
     local raw=""
     if [ "$1" = "direct" ]; then
@@ -1187,36 +1187,6 @@ outbound_bindings() {
     printf '%s' "${out}"
 }
 
-merge_disabled_bindings() {
-    # $1 出站名 $2 新指定的有效绑定（normalize_bindings 结果）。
-    # 调整绑定时合并旧绑定中已禁用协议，避免禁用期间调整一次
-    # 就把禁用协议的绑定丢掉。$2 为空表示显式 none 清空，
-    # 连已禁用绑定一并清（之后重新绑定即可）。
-    local name="$1" new="$2" stored f out="${2}"
-    [ -n "${new}" ] || { printf ''; return 0; }
-    stored="$(outbound_bindings_stored "${name}")"
-    for f in ${PROTOCOL_FEATURES}; do
-        case ",${stored}," in
-            *",${f},"*)
-                if ! feature_enabled "${f}"; then
-                    case ",${out}," in
-                        *",${f},"*) ;;
-                        *) out="${out},${f}" ;;
-                    esac
-                fi
-                ;;
-        esac
-    done
-    # 按协议固定顺序输出
-    local ordered=""
-    for f in ${PROTOCOL_FEATURES}; do
-        case ",${out}," in
-            *",${f},"*) ordered="${ordered:+${ordered},}${f}" ;;
-        esac
-    done
-    printf '%s' "${ordered}"
-}
-
 outbound_bound_to() {
     # 有效绑定判断（协议已启用且已绑定才算，节点池用）。
     case ",$(outbound_bindings "$1")," in
@@ -1226,7 +1196,7 @@ outbound_bound_to() {
 }
 
 outbound_stored_bound_to() {
-    # 存储绑定判断（含已禁用协议，重新启用恢复判断用）。
+    # 存储绑定判断（含旧版本残留的已删除协议绑定）。
     case ",$(outbound_bindings_stored "$1")," in
         *",$2,"*) return 0 ;;
         *) return 1 ;;
@@ -1241,8 +1211,7 @@ bound_outbounds_for() {
 }
 
 bindings_display() {
-    # $1 出站名。有效绑定 + 已禁用保留标注；只有禁用绑定时
-    # 明示重新启用恢复，不误报未绑定。
+    # $1 出站名。有效绑定 + 旧版本残留的已删除协议绑定标注。
     local eff stored f disabled=""
     eff="$(outbound_bindings "$1")"
     stored="$(outbound_bindings_stored "$1")"
@@ -1254,11 +1223,11 @@ bindings_display() {
         esac
     done
     if [ -n "${eff}" ] && [ -n "${disabled}" ]; then
-        printf '%s（已禁用保留: %s，重新启用恢复）' "${eff}" "${disabled}"
+        printf '%s（已删除协议残留绑定: %s）' "${eff}" "${disabled}"
     elif [ -n "${eff}" ]; then
         printf '%s' "${eff}"
     elif [ -n "${disabled}" ]; then
-        printf '%s（协议已禁用，重新启用恢复）' "${disabled}"
+        printf '%s（协议已删除，绑定已失效）' "${disabled}"
     else
         printf '未绑定（仅存储）'
     fi
@@ -1307,11 +1276,20 @@ gen_credentials() {
     fi
     local effective="${bindings}"
     if [ "${effective}" = "all" ]; then
-        # all 含已禁用协议：凭据一并备好，重新启用直接恢复节点。
         effective="$(printf '%s' "${PROTOCOL_FEATURES}" | tr ' ' ',')"
     elif [ "${effective}" = "none" ]; then
         effective=""
     fi
+    # 只为已启用协议生成凭据：删除协议即清凭据，之后任何
+    # gen_credentials 都不得把已删除协议的凭据重新生成出来；
+    # 重新添加协议时才生成全新凭据。
+    local _eff="" _f
+    for _f in ${PROTOCOL_FEATURES}; do
+        case ",${effective}," in
+            *",${_f},"*) feature_enabled "${_f}" && _eff="${_eff:+${_eff},}${_f}" ;;
+        esac
+    done
+    effective="${_eff}"
     case ",${effective}," in *",reality,"*) [ -n "${uuid}" ] || uuid="$(gen_uuid)" ;; esac
     case ",${effective}," in *",anytls,"*) [ -n "${anytls_pw}" ] || anytls_pw="$(gen_password)" ;; esac
     case ",${effective}," in *",hy2,"*) [ -n "${hy2_pw}" ] || hy2_pw="$(gen_password)" ;; esac
@@ -1332,7 +1310,6 @@ gen_credentials() {
 set_outbound_bindings() {
     local normalized
     normalized="$(normalize_bindings "$2")"
-    normalized="$(merge_disabled_bindings "$1" "${normalized}")"
     gen_credentials "$1" "${normalized}"
 }
 
@@ -2705,7 +2682,7 @@ parse_env_file() {
             NODE_PORT|ANYTLS_PORT|CDN_ORIGIN_PORT|CDN_PREFERRED_DOMAIN|REALITY_DOMAIN|\
             REALITY_TARGET|PUBLIC_IPV4|PUBLIC_IPV6|NODE_NAME_PREFIX|SS_PORT|\
             SS_ALLOW_IP|HY2_OBFS|ACME_EMAIL|FIREWALL_AUTO|\
-            WARP_MODE|WARP_ORG|WARP_EMAIL|WARP_DOMAINS|WARP_WG_FILE|WARP_ZT_METHOD)
+            WARP_MODE|WARP_DOMAINS)
                 FILE_INPUT["${key}"]="${value}" ;;
         esac
     done < "${file}"
@@ -2857,40 +2834,25 @@ load_input() {
     [ -n "${pref}" ] && CFG_CDN_PREFERRED_DOMAIN="$(normalize_domain "${pref}")"
     validate_hostname "${CFG_CDN_PREFERRED_DOMAIN}" \
         || die "CDN_PREFERRED_DOMAIN 不合法: ${CFG_CDN_PREFERRED_DOMAIN}"
-    # WARP 可选（默认关）：--warp / WARP_MODE = free|zero-trust|manual|off
+    # WARP 可选（默认关）：--warp / WARP_MODE = free|off。
+    # v2.6.0 傻瓜版：Zero Trust 与手动 wg-quick 均已取消，
+    # 只保留免费临时账号（失效 warp rebuild 重新注册）。
     local warp_mode_input="${CLI_WARP_MODE:-$(input_value WARP_MODE)}"
     warp_mode_input="$(printf '%s' "${warp_mode_input}" | tr 'A-Z' 'a-z')"
     case "${warp_mode_input}" in
         ''|off|none|0) CFG_WARP_ENABLED=0 ;;
-        free|zero-trust|manual|zt|teams)
-            [ "${warp_mode_input}" = "zt" ] && warp_mode_input="zero-trust"
-            [ "${warp_mode_input}" = "teams" ] && warp_mode_input="zero-trust"
+        zero-trust|zt|teams|manual)
+            die "WARP 该模式已在 v2.6.0 取消，只保留免费临时账号：请改用 free（失效可 warp rebuild 重新注册）。" ;;
+        free)
             CFG_WARP_ENABLED=1
             CFG_WARP_MODE="${warp_mode_input}"
-            CFG_WARP_ORG="${CLI_WARP_ORG:-$(input_value WARP_ORG)}"
-            CFG_WARP_ORG="$(printf '%s' "${CFG_WARP_ORG}" | tr 'A-Z' 'a-z')"
-            CFG_WARP_ORG="${CFG_WARP_ORG%.cloudflareaccess.com}"
-            CFG_WARP_EMAIL="${CLI_WARP_EMAIL:-$(input_value WARP_EMAIL)}"
-            if [ -n "${CFG_WARP_EMAIL}" ] && ! validate_email "${CFG_WARP_EMAIL}"; then
-                die "WARP_EMAIL 不合法: ${CFG_WARP_EMAIL}"
-            fi
-            [ -n "${CLI_WARP_ZT_METHOD}" ] \
-                || CLI_WARP_ZT_METHOD="$(input_value WARP_ZT_METHOD)"
-            if [ "${CFG_WARP_MODE}" = "zero-trust" ]; then
-                case "${CFG_WARP_ORG}" in
-                    ''|*[!a-z0-9-]*|-*|*-)
-                        die "Zero Trust WARP 需要组织名：--warp-org <组织名> 或 WARP_ORG。" ;;
-                esac
-            fi
             local warp_domains_input="${CLI_WARP_DOMAINS:-$(input_value WARP_DOMAINS)}"
             [ -n "${warp_domains_input}" ] \
                 || die "启用 WARP 需要分流域名：--warp-domains '*.example.com,example.org' 或 WARP_DOMAINS。"
             CFG_WARP_DOMAINS="$(normalize_warp_domains "${warp_domains_input}")"
             [ -n "${CFG_WARP_DOMAINS}" ] || die "WARP 分流域名为空。"
-            [ -n "${CLI_WARP_WG_FILE}" ] \
-                || CLI_WARP_WG_FILE="$(input_value WARP_WG_FILE)"
             ;;
-        *) die "WARP_MODE 不合法: ${warp_mode_input}（可选 free/zero-trust/manual/off，默认 off）。" ;;
+        *) die "WARP_MODE 不合法: ${warp_mode_input}（可选 free/off，默认 off）。" ;;
     esac
     local features_input="${WITH_FEATURES:-$(input_value FEATURES)}"
     [ -n "${features_input}" ] \
@@ -3207,7 +3169,7 @@ write_env_file() {
         CFG_ACME_EMAIL CFG_VERSION CFG_SSL_ORIGINAL CFG_CAMO_SSL_ORIGINAL \
         CFG_CAMO_COMPANY CFG_CAMO_THEME CFG_CAMO_NEWS_DAYS CFG_CAMO_UPTIME \
         CFG_CAMO_EMPLOYEES CFG_CAMO_OFFICES CFG_CAMO_EXT CFG_FIREWALL_RULES \
-        CFG_WARP_MODE CFG_WARP_ORG CFG_WARP_EMAIL CFG_WARP_DOMAINS CFG_WARP_CLIENT; do
+        CFG_WARP_MODE CFG_WARP_DOMAINS CFG_WARP_CLIENT; do
         env_value_safe "${_f}" "${!_f:-}" || return 1
     done
     ensure_etc_perms
@@ -3265,8 +3227,6 @@ CAMO_EXT=${CFG_CAMO_EXT}
 FIREWALL_RULES=${CFG_FIREWALL_RULES}
 WARP_ENABLED=${CFG_WARP_ENABLED}
 WARP_MODE=${CFG_WARP_MODE}
-WARP_ORG=${CFG_WARP_ORG}
-WARP_EMAIL=${CFG_WARP_EMAIL}
 WARP_DOMAINS=${CFG_WARP_DOMAINS}
 WARP_READY=${CFG_WARP_READY}
 WARP_CLIENT=${CFG_WARP_CLIENT}
@@ -3364,8 +3324,7 @@ read_env_file() {
             FIREWALL_RULES) CFG_FIREWALL_RULES="${value}" ;;
             WARP_ENABLED) CFG_WARP_ENABLED="${value}" ;;
             WARP_MODE) CFG_WARP_MODE="${value}" ;;
-            WARP_ORG) CFG_WARP_ORG="${value}" ;;
-            WARP_EMAIL) CFG_WARP_EMAIL="${value}" ;;
+            WARP_ORG|WARP_EMAIL) ;;  # v2.6.0 起 Zero Trust 取消，仅兼容旧状态忽略
             WARP_DOMAINS) CFG_WARP_DOMAINS="${value}" ;;
             WARP_READY) CFG_WARP_READY="${value}" ;;
             WARP_CLIENT) CFG_WARP_CLIENT="${value}" ;;
@@ -3442,6 +3401,13 @@ read_env_file() {
         esac
     done
     CFG_WARP_MODE="$(printf '%s' "${CFG_WARP_MODE}" | tr 'A-Z' 'a-z')"
+    # 存量 Zero Trust 状态（v2.6.0 已取消该模式）：统一规范化为
+    # zero-trust 保留在状态里，由 warp_ready_problem/status/doctor
+    # 提示迁移（warp rebuild 改免费版重新注册或 warp disable），
+    # 不静默改模式、不让旧凭据继续生效。
+    case "${CFG_WARP_MODE}" in
+        zt|teams) CFG_WARP_MODE="zero-trust" ;;
+    esac
     CFG_SSL_ORIGINAL="$(printf '%s' "${CFG_SSL_ORIGINAL}" | tr 'A-Z' 'a-z')"
     CFG_CAMO_SSL_ORIGINAL="$(printf '%s' "${CFG_CAMO_SSL_ORIGINAL}" | tr 'A-Z' 'a-z')"
     [ -n "${CFG_CDN_PREFERRED_DOMAIN}" ] \
@@ -3917,11 +3883,7 @@ firewall_reminder() {
     feature_enabled anytls && log "  ${CFG_ANYTLS_PORT}/TCP（AnyTLS 独立端口）"
     if feature_enabled cdn; then
         log "  ${CFG_CDN_ORIGIN_PORT}/TCP（CDN 回源，Cloudflare 经 Origin Rule 回源到此端口）"
-        if [ "${CFG_CDN_ORIGIN_PORT}" != "${CFG_PORT}" ]; then
-            log "  注意: CDN 回源端口只需 Cloudflare 回源 IP 段访问（https://www.cloudflare.com/ips/），安全组/防火墙建议只放行 CF IP 段，不要全网放行，以免绕过 CDN 直连源站；脚本自动放行的是全网规则，如需收紧请手动改。"
-        else
-            log "  注意: CDN 回源与主端口共用 ${CFG_PORT}/TCP，该端口还要服务 Reality/伪装站直连，无法只限 Cloudflare IP 段。"
-        fi
+        log "  说明: CDN 回源端口全网开放（已决定不维护 Cloudflare IP 段限制）；防护靠秘密 WS 路径+UUID 凭据，非秘密路径只返回伪装站/404。"
     fi
     feature_enabled camo && log "  ${HTTP_PORT}/TCP（跳转伪装站）"
     feature_enabled hy2 && log "  ${CFG_PORT}/UDP（Hysteria2）"
@@ -4810,17 +4772,17 @@ cf_remove_cdn_rules() {
 # 可选、默认关。启用后 direct 用户访问指定域名时改走 Cloudflare WARP
 # （sing-box WireGuard endpoint，tag=warp）；中转用户（auth_user 非 direct）
 # 的路由规则排在 WARP 规则之前，命中域名仍走中转，不受影响。
-# 注册走 WARP 客户端的非官方接口（免费版 / Zero Trust），失败不阻断
-# 安装与其它功能：标记未就绪（WARP_READY=0），之后 warp rebuild 重试。
-# 也可手动粘贴已有 wg-quick 配置（mode=manual）作为兜底。
+# 注册走 WARP 客户端的非官方接口（免费临时账号，傻瓜版唯一
+# 模式；Zero Trust 与手动 wg-quick 已于 v2.6.0 取消），失败
+# 不阻断安装与其它功能：标记未就绪，之后 warp rebuild 重试。
 # 凭据（WG 私钥等）只存 ${WARP_CRED_PATH}（0600），不回显、不进日志；
 # 普通/全量卸载都删除（凭据不是证书，不保留）。
 
 warp_mode_display() {
     case "${1:-${CFG_WARP_MODE}}" in
         free) printf '免费版' ;;
-        zero-trust) printf 'Zero Trust' ;;
-        manual) printf '手动 wg-quick' ;;
+        zero-trust) printf 'Zero Trust（已取消）' ;;
+        manual) printf '手动 wg-quick（已取消）' ;;
         *) printf '%s' "${1:-${CFG_WARP_MODE:-未定}}" ;;
     esac
 }
@@ -4890,8 +4852,7 @@ warp_cred_valid_file() {
                         and . >= 0 and . <= 255))
            and ((.keepalive // 25) | type == "number" and . == floor
                 and . >= 0 and . <= 3600)
-           and ((.mode // "") | IN("free","zero-trust","manual"))
-           and ((.org // "") | type == "string")
+           and ((.mode // "") == "free")
            and ((.preshared_key // "") | type == "string")' \
         "${cred_file}" >/dev/null 2>&1 || return 1
     local priv peer ep port addr
@@ -4935,6 +4896,14 @@ warp_ready_problem() {
         printf '未启用'
         return 0
     fi
+    if [ "${CFG_WARP_MODE}" = "zero-trust" ]; then
+        printf 'Zero Trust 模式已在 v2.6.0 取消，存量状态未迁移、WARP 未生效：运行 singbox warp rebuild 改免费临时账号重新注册，或 singbox warp disable 关闭'
+        return 0
+    fi
+    if [ "${CFG_WARP_MODE}" = "manual" ]; then
+        printf '手动 wg-quick 模式已在 v2.6.0 取消，存量状态未迁移、WARP 未生效：运行 singbox warp rebuild 改免费临时账号重新注册，或 singbox warp disable 关闭'
+        return 0
+    fi
     if [ "${CFG_WARP_READY}" != "1" ]; then
         printf '未就绪（READY=0，singbox warp rebuild 重试）'
         return 0
@@ -4947,21 +4916,12 @@ warp_ready_problem() {
         printf '标记就绪但凭据字段损坏/不合法（singbox warp rebuild 重建）'
         return 0
     fi
-    local cred_mode cred_org
+    local cred_mode
     cred_mode="$(jq -r '.mode // ""' "${WARP_CRED_PATH}" 2>/dev/null)"
     if [ "${cred_mode}" != "${CFG_WARP_MODE}" ]; then
         printf '标记就绪但凭据模式 %s 与当前模式 %s 不符（singbox warp rebuild 重建）' \
             "${cred_mode:-未知}" "${CFG_WARP_MODE:-未定}"
         return 0
-    fi
-    if [ "${CFG_WARP_MODE}" = "zero-trust" ]; then
-        cred_org="$(jq -r '.org // ""' "${WARP_CRED_PATH}" 2>/dev/null \
-            | tr 'A-Z' 'a-z')"
-        if [ "${cred_org}" != "$(printf '%s' "${CFG_WARP_ORG}" | tr 'A-Z' 'a-z')" ]; then
-            printf '标记就绪但凭据组织 %s 与当前组织 %s 不符（singbox warp rebuild 重建）' \
-                "${cred_org:-无}" "${CFG_WARP_ORG:-无}"
-            return 0
-        fi
     fi
     if [ -z "${CFG_WARP_DOMAINS}" ]; then
         printf '标记就绪但分流域名为空（实际未生效，singbox warp set-domains 设置）'
@@ -5082,37 +5042,6 @@ warp_random_token() {
     printf '%s' "${out}" | cut -c "1-${len}"
 }
 
-warp_extract_jwt() {
-    # 从 com.cloudflare.warp://...?token=<JWT> / 成功页 onclick 串 /
-    # 裸 JWT 中提取 JWT。提取不到或格式不对返回 1（不回显输入）。
-    local input="$1" token=""
-    case "${input}" in
-        *token=*)
-            token="${input#*token=}"
-            token="${token%%[&\"\'\ )]*}"
-            ;;
-        *)
-            token="$(printf '%s' "${input}" | tr -d '[:space:]')"
-            ;;
-    esac
-    token="$(url_decode "${token}")"
-    case "${token}" in
-        *.*.*) ;;
-        *) return 1 ;;
-    esac
-    case "${token}" in
-        *[!A-Za-z0-9._-]*) return 1 ;;
-    esac
-    local seg count=0
-    local IFS='.'
-    for seg in ${token}; do
-        count=$((count + 1))
-        [ -n "${seg}" ] || return 1
-    done
-    unset IFS
-    [ "${count}" -eq 3 ] || return 1
-    printf '%s' "${token}"
-}
 
 warp_reserved_from_client_id() {
     # $1 client_id（base64，解码 3 字节）。输出 JSON 数组如 [1,2,3]；
@@ -5178,30 +5107,23 @@ warp_client_candidates() {
 }
 
 warp_register_api_once() {
-    # $1 模式，$2 JWT，$3 公钥，$4 候选行。成功输出响应 JSON；
+    # $1 公钥，$2 候选行。成功输出响应 JSON；
     # 失败返回码: 2=版本相关拒绝可换候选重试，1=其他失败。原因写 stderr。
-    local mode="$1" jwt="$2" pubkey="$3" cand="$4" body
+    # 免费临时账号注册（Zero Trust 已取消，无登录/token 流程）。
+    local pubkey="$1" cand="$2" body
     local api_path client_version user_agent
     api_path="${cand%%|*}"; cand="${cand#*|}"
     client_version="${cand%%|*}"; user_agent="${cand#*|}"
-    if [ "${mode}" = "zero-trust" ]; then
-        body="$(SB_WARP_KEY="${pubkey}" jq -cn '{
-            key: $ENV.SB_WARP_KEY, install_id: "", fcm_token: "",
-            type: "Android", locale: "en_US", model: "PC",
-            name: "singbox-lite", serial_number: ""
-        }')" || return 1
-    else
-        local install_id fcm tos
-        install_id="$(warp_random_token 22)"
-        fcm="${install_id}:APA91b$(warp_random_token 134)"
-        tos="$(date -u '+%Y-%m-%dT%H:%M:%S.000Z')"
-        body="$(SB_WARP_KEY="${pubkey}" SB_WARP_INSTALL_ID="${install_id}" \
-            SB_WARP_FCM="${fcm}" jq -cn --arg tos "${tos}" '{
-            key: $ENV.SB_WARP_KEY, install_id: $ENV.SB_WARP_INSTALL_ID,
-            fcm_token: $ENV.SB_WARP_FCM,
-            tos: $tos, model: "PC", type: "Android", locale: "en_US"
-        }')" || return 1
-    fi
+    local install_id fcm tos
+    install_id="$(warp_random_token 22)"
+    fcm="${install_id}:APA91b$(warp_random_token 134)"
+    tos="$(date -u '+%Y-%m-%dT%H:%M:%S.000Z')"
+    body="$(SB_WARP_KEY="${pubkey}" SB_WARP_INSTALL_ID="${install_id}" \
+        SB_WARP_FCM="${fcm}" jq -cn --arg tos "${tos}" '{
+        key: $ENV.SB_WARP_KEY, install_id: $ENV.SB_WARP_INSTALL_ID,
+        fcm_token: $ENV.SB_WARP_FCM,
+        tos: $tos, model: "PC", type: "Android", locale: "en_US"
+    }')" || return 1
     local tmp_cfg tmp_out tmp_body http_code response base_url
     tmp_cfg="$(mktemp "${TMPDIR:-/tmp}/singbox-lite-warp.XXXXXX")"
     tmp_out="$(mktemp "${TMPDIR:-/tmp}/singbox-lite-warpout.XXXXXX")"
@@ -5209,14 +5131,14 @@ warp_register_api_once() {
     chmod 600 "${tmp_cfg}" "${tmp_body}"
     printf '%s' "${body}" > "${tmp_body}"
     {
-        printf 'header = "CF-Client-Version: %s"\n' "${client_version}"
-        printf 'header = "User-Agent: %s"\n' "${user_agent}"
-        printf 'header = "Content-Type: application/json"\n'
-        printf 'header = "Accept: application/json"\n'
-        if [ "${mode}" = "zero-trust" ]; then
-            printf 'header = "%s: %s"\n' \
-                "${SINGBOX_WARP_ZT_HEADER:-CF-Access-Jwt-Assertion}" "${jwt}"
-        fi
+        printf 'header = "CF-Client-Version: %s"
+' "${client_version}"
+        printf 'header = "User-Agent: %s"
+' "${user_agent}"
+        printf 'header = "Content-Type: application/json"
+'
+        printf 'header = "Accept: application/json"
+'
     } > "${tmp_cfg}"
     if [ -n "${SINGBOX_WARP_API_BASE:-${WARP_API_BASE:-}}" ]; then
         base_url="${SINGBOX_WARP_API_BASE:-${WARP_API_BASE}}"
@@ -5243,7 +5165,8 @@ warp_register_api_once() {
             local err
             err="$(printf '%s' "${response}" \
                 | jq -r '.errors[]? | "\(.code // ""): \(.message // "")"' \
-                    2>/dev/null | head -n 2 | tr '\n' ';' || true)"
+                    2>/dev/null | head -n 2 | tr '
+' ';' || true)"
             printf 'WARP 注册被拒绝（HTTP %s，客户端版本 %s%s）。' \
                 "${http_code}" "${client_version}" "${err:+，${err}}" >&2
             # 版本相关拒绝：429（不像官方客户端）/404（接口路径淘汰）/
@@ -5254,9 +5177,6 @@ warp_register_api_once() {
             case "$(printf '%s' "${err}" | tr 'A-Z' 'a-z')" in
                 *version*|*upgrade*|*outdated*|*client*) return 2 ;;
             esac
-            if [ "${mode}" = "zero-trust" ]; then
-                printf 'ZT token 约 60 秒过期，过期请重新打开组织登录页取新 token 再重试。' >&2
-            fi
             return 1
             ;;
     esac
@@ -5269,12 +5189,12 @@ warp_register_api_once() {
 }
 
 warp_register_api() {
-    # $1 模式 free|zero-trust，$2 JWT（zero-trust 时），$3 WG 公钥。
-    # 依次用候选客户端版本注册；成功把候选存 CFG_WARP_CLIENT（随状态持久化）。
-    local mode="$1" jwt="$2" pubkey="$3" cand resp rc
+    # $1 WG 公钥。依次用候选客户端版本注册免费临时账号；
+    # 成功把候选存 CFG_WARP_CLIENT（随状态持久化）。
+    local pubkey="$1" cand resp rc
     while IFS= read -r cand; do
         [ -n "${cand}" ] || continue
-        resp="$(warp_register_api_once "${mode}" "${jwt}" "${pubkey}" "${cand}")"
+        resp="$(warp_register_api_once "${pubkey}" "${cand}")"
         rc=$?
         if [ "${rc}" -eq 0 ]; then
             # 本函数在命令替换子 shell 里跑，成功候选经文件回传父 shell。
@@ -5294,13 +5214,13 @@ warp_register_api() {
     done <<EOF
 $(warp_client_candidates)
 EOF
-    printf 'WARP 注册所有客户端版本候选均被拒绝，接口可能已变更；可手动粘贴 wg-quick 配置，或等脚本更新候选版本。' >&2
+    printf 'WARP 注册所有客户端版本候选均被拒绝，接口可能已变更；请等脚本更新候选版本后 warp rebuild 重试。' >&2
     return 1
 }
 
 warp_cred_from_response() {
-    # $1 模式，$2 WG 私钥，$3 注册响应 JSON，$4 输出凭据文件。
-    local mode="$1" priv="$2" resp="$3" out="$4"
+    # $1 WG 私钥，$2 注册响应 JSON，$3 输出凭据文件（免费版凭据）。
+    local priv="$1" resp="$2" out="$3"
     local peer_pub endpoint_host endpoint_v4 addr_port ep_addr ep_port
     peer_pub="$(printf '%s' "${resp}" | jq -r '.config.peers[0].public_key // ""')"
     endpoint_host="$(printf '%s' "${resp}" \
@@ -5333,12 +5253,12 @@ warp_cred_from_response() {
     [ "${addresses}" != "[]" ] || return 1
     [ -n "${peer_pub}" ] || return 1
     SB_WARP_PRIV="${priv}" SB_WARP_ACCESS_TOKEN="${access_token}" \
-    jq -cn --arg mode "${mode}" --arg org "${CFG_WARP_ORG}" \
+    jq -cn --arg mode "free" \
         --arg peer "${peer_pub}" \
         --arg ep "${ep_addr}" --argjson port "${ep_port}" \
         --argjson addresses "${addresses}" --argjson reserved "${reserved}" \
         --arg device_id "${device_id}" \
-        '{mode: $mode, org: $org, private_key: $ENV.SB_WARP_PRIV,
+        '{mode: $mode, private_key: $ENV.SB_WARP_PRIV,
           peer_public_key: $peer, endpoint_address: $ep,
           endpoint_port: $port, addresses: $addresses,
           reserved: $reserved, mtu: 1280, keepalive: 25,
@@ -5346,18 +5266,18 @@ warp_cred_from_response() {
 }
 
 warp_register() {
-    # $1 模式 free|zero-trust，$2 JWT（可空）。成功写凭据文件返回 0；
+    # 注册免费临时账号。成功写凭据文件返回 0；
     # 失败返回 1（原因已打印），不写/不覆盖旧凭据。
-    local mode="$1" jwt="${2:-}" keypair priv pub resp tmp_cred
+    local keypair priv pub resp tmp_cred
     keypair="$(gen_wg_keypair)" || {
         warn "生成 WireGuard 密钥失败（sing-box 与 openssl 都不可用）。"
         return 1
     }
     priv="${keypair% *}"; pub="${keypair#* }"
-    log "正在注册 WARP 设备（$(warp_mode_display "${mode}")）..."
+    log "正在注册 WARP 免费临时账号..."
     make_tmp
     WARP_CLIENT_FILE="$(mktemp "${TMP_DIR}/warp-client.XXXXXX")" || WARP_CLIENT_FILE=""
-    if ! resp="$(warp_register_api "${mode}" "${jwt}" "${pub}")"; then
+    if ! resp="$(warp_register_api "${pub}")"; then
         printf '\n' >&2
         [ -n "${WARP_CLIENT_FILE}" ] && rm -f "${WARP_CLIENT_FILE}"
         WARP_CLIENT_FILE=""
@@ -5375,7 +5295,7 @@ warp_register() {
     fi
     WARP_CLIENT_FILE=""
     tmp_cred="${TMP_DIR}/warp-cred-$$.json"
-    if ! warp_cred_from_response "${mode}" "${priv}" "${resp}" "${tmp_cred}"; then
+    if ! warp_cred_from_response "${priv}" "${resp}" "${tmp_cred}"; then
         warn "WARP 注册响应解析失败（地址/端点字段异常）。"
         rm -f "${tmp_cred}"
         return 1
@@ -5383,304 +5303,6 @@ warp_register() {
     warp_write_cred "${tmp_cred}" || { rm -f "${tmp_cred}"; return 1; }
     rm -f "${tmp_cred}"
     log "WARP 注册成功，凭据已保存（0600，不回显）。"
-    return 0
-}
-
-warp_parse_wg_quick() {
-    # $1 wg-quick 配置文件，$2 输出凭据 JSON 文件。
-    # 逐字段严格校验（不静默降级/忽略语义字段）：
-    # [Interface] PrivateKey/Address/MTU/DNS 与 [Peer]
-    # PublicKey/Endpoint/PersistentKeepalive/PresharedKey/
-    # Reserved/AllowedIPs。重复字段/多 Peer/未知字段/脚本钩子
-    # （PostUp 等）一律拒绝并指出；DNS 校验后忽略并明示
-    # （sing-box endpoint 不用它）；AllowedIPs 必须含全量段。
-    local file="$1" out="$2" section="" line key value
-    local priv="" peer="" endpoint="" mtu="1280" keepalive="25"
-    local preshared="" reserved="[]" addresses="[]"
-    local seen=" " peer_count=0 iface_count=0 ignored=""
-    local allowed_has_v4=0 allowed_has_v6=0
-    [ -r "${file}" ] || { warn "读不到 wg-quick 配置文件: ${file}"; return 1; }
-    while IFS= read -r line || [ -n "${line}" ]; do
-        line="${line%$'\r'}"
-        line="$(printf '%s' "${line}" \
-            | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-        case "${line}" in
-            ''|'#'*|';'*) continue ;;
-            '[Interface]')
-                iface_count=$((iface_count + 1))
-                [ "${iface_count}" -le 1 ] || {
-                    warn "wg-quick 配置有多个 [Interface] 段，已拒绝。"
-                    return 1
-                }
-                section="interface"; continue ;;
-            '[Peer]')
-                peer_count=$((peer_count + 1))
-                [ "${peer_count}" -le 1 ] || {
-                    warn "wg-quick 配置有多个 [Peer] 段（WARP 只支持单 peer），已拒绝。"
-                    return 1
-                }
-                section="peer"; continue ;;
-            '['*']')
-                warn "wg-quick 配置含未知段 ${line}，已拒绝。"
-                return 1 ;;
-        esac
-        case "${line}" in
-            *=*) ;;
-            *)
-                warn "wg-quick 配置行不合法（应为 键 = 值）: ${line}"
-                return 1 ;;
-        esac
-        [ -n "${section}" ] || {
-            warn "wg-quick 配置字段出现在 [Interface]/[Peer] 段之前: ${line}"
-            return 1
-        }
-        key="$(printf '%s' "${line%%=*}" | tr -d '[:space:]' \
-            | tr 'A-Z' 'a-z')"
-        value="$(printf '%s' "${line#*=}" \
-            | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-        # 行内注释：wg-quick 值后 #/; 注释剥掉（密钥/地址不含 #;）
-        value="$(printf '%s' "${value}" | sed -e 's/[[:space:]][#;].*$//')"
-        case " ${seen} " in
-            *" ${section}.${key} "*)
-                # Address/AllowedIPs/DNS 可多行累积，其余重复拒绝
-                case "${key}" in
-                    address|allowedips|dns) ;;
-                    *)
-                        warn "wg-quick 配置字段重复: ${section}.${key}，已拒绝。"
-                        return 1 ;;
-                esac
-                ;;
-            *) seen="${seen}${section}.${key} " ;;
-        esac
-        if [ "${section}" = "interface" ]; then
-            case "${key}" in
-                privatekey) priv="${value}" ;;
-                address)
-                    local a ip prefix
-                    local IFS=','
-                    for a in ${value}; do
-                        a="$(printf '%s' "${a}" | tr -d '[:space:]')"
-                        [ -n "${a}" ] || {
-                            warn "wg-quick Address 含空项，已拒绝。"
-                            return 1
-                        }
-                        case "${a}" in
-                            */*) ip="${a%/*}"; prefix="${a##*/}" ;;
-                            *:*)
-                                ip="${a}"; prefix="128"; a="${a}/128" ;;
-                            *)
-                                ip="${a}"; prefix="32"; a="${a}/32" ;;
-                        esac
-                        # validate_cidr 一并拦截前导零（/08、
-                        # 010.x）：导入落盘后 sing-box 解析
-                        # CIDR 会失败，必须在导入时拒绝。
-                        validate_cidr "${a}" || {
-                            warn "wg-quick Address 不是合法 IP/CIDR（前缀不带前导零，IPv4 ≤32、IPv6 ≤128）: ${a}"
-                            return 1
-                        }
-                        case "${ip}" in
-                            0.0.0.0|::)
-                                warn "wg-quick Address 不能是未指定地址: ${a}"
-                                return 1 ;;
-                        esac
-                        addresses="$(printf '%s' "${addresses}" \
-                            | jq -c --arg x "${a}" \
-                                'if index($x) then . else . + [$x] end')"
-                    done
-                    unset IFS
-                    ;;
-                mtu)
-                    case "${value}" in
-                        ''|*[!0-9]*)
-                            warn "wg-quick MTU 不合法: ${value}（应为 576-1500 整数）。"
-                            return 1 ;;
-                    esac
-                    mtu="$(normalize_port "${value}")"
-                    if [ "${mtu}" -lt 576 ] || [ "${mtu}" -gt 1500 ]; then
-                        warn "wg-quick MTU 超范围: ${value}（应为 576-1500）。"
-                        return 1
-                    fi
-                    ;;
-                dns)
-                    local d
-                    local IFS=','
-                    for d in ${value}; do
-                        d="$(printf '%s' "${d}" | tr -d '[:space:]')"
-                        validate_ipv4 "${d}" || validate_ipv6 "${d}" \
-                            || validate_hostname "${d}" || {
-                            warn "wg-quick DNS 不合法: ${d}"
-                            return 1
-                        }
-                    done
-                    unset IFS
-                    ignored="${ignored} DNS"
-                    ;;
-                listenport|fwmark|table|saveconfig)
-                    ignored="${ignored} ${key}"
-                    ;;
-                preup|postup|predown|postdown)
-                    warn "wg-quick 配置含脚本钩子 ${key}，脚本绝不执行它，已拒绝导入（删掉该行再导入）。"
-                    return 1 ;;
-                *)
-                    warn "wg-quick [Interface] 未知字段 ${key}，已拒绝（不静默忽略）。"
-                    return 1 ;;
-            esac
-        else
-            case "${key}" in
-                publickey) peer="${value}" ;;
-                endpoint) endpoint="${value}" ;;
-                persistentkeepalive)
-                    case "${value}" in
-                        ''|*[!0-9]*)
-                            warn "wg-quick PersistentKeepalive 不合法: ${value}（应为 0-3600 整数）。"
-                            return 1 ;;
-                    esac
-                    keepalive="$(normalize_port "${value}")"
-                    [ "${keepalive}" -le 3600 ] || {
-                        warn "wg-quick PersistentKeepalive 超范围: ${value}（应为 0-3600）。"
-                        return 1
-                    }
-                    ;;
-                presharedkey) preshared="${value}" ;;
-                reserved)
-                    # 恰 3 个 0-255 整数，逗号分隔；垃圾字符不剥
-                    local r1 r2 r3 extra
-                    IFS=',' read -r r1 r2 r3 extra <<EOF_R
-${value}
-EOF_R
-                    r1="$(printf '%s' "${r1}" | tr -d '[:space:]')"
-                    r2="$(printf '%s' "${r2}" | tr -d '[:space:]')"
-                    r3="$(printf '%s' "${r3}" | tr -d '[:space:]')"
-                    if [ -n "${extra}" ] \
-                        || [ -z "${r1}" ] || [ -z "${r2}" ] || [ -z "${r3}" ]; then
-                        warn "wg-quick Reserved 不合法: ${value}（应为 3 个 0-255 整数，如 4, 5, 6）。"
-                        return 1
-                    fi
-                    local rv
-                    for rv in "${r1}" "${r2}" "${r3}"; do
-                        case "${rv}" in
-                            ''|*[!0-9]*)
-                                warn "wg-quick Reserved 不合法: ${value}（应为 3 个 0-255 整数）。"
-                                return 1 ;;
-                        esac
-                        [ "$(normalize_port "${rv}")" -le 255 ] || {
-                            warn "wg-quick Reserved 超范围: ${value}（每项 0-255）。"
-                            return 1
-                        }
-                    done
-                    reserved="[$(normalize_port "${r1}"),$(normalize_port "${r2}"),$(normalize_port "${r3}")]"
-                    ;;
-                allowedips)
-                    # AllowedIPs 可多行书写：逐行只校验单项并累积
-                    # 全量段标记，全部行读完后统一断言（分两行写
-                    # 0.0.0.0/0 与 ::/0 不能在第一行就误拒）。
-                    local a
-                    local IFS=','
-                    for a in ${value}; do
-                        a="$(printf '%s' "${a}" | tr -d '[:space:]')"
-                        case "${a}" in
-                            0.0.0.0/0) allowed_has_v4=1 ;;
-                            ::/0) allowed_has_v6=1 ;;
-                            */*)
-                                validate_cidr "${a}" || {
-                                    warn "wg-quick AllowedIPs 不合法（须为合法 CIDR，前缀不带前导零，IPv4 ≤32、IPv6 ≤128）: ${a}"
-                                    return 1
-                                }
-                                ;;
-                            *)
-                                warn "wg-quick AllowedIPs 不合法: ${a}（应为 CIDR）。"
-                                return 1 ;;
-                        esac
-                    done
-                    unset IFS
-                    ;;
-                *)
-                    warn "wg-quick [Peer] 未知字段 ${key}，已拒绝（不静默忽略）。"
-                    return 1 ;;
-            esac
-        fi
-    done < "${file}"
-    [ "${iface_count}" -eq 1 ] && [ "${peer_count}" -eq 1 ] || {
-        warn "wg-quick 配置须恰含一个 [Interface] 与一个 [Peer] 段。"
-        return 1
-    }
-    if ! warp_wg_key_valid "${priv}"; then
-        warn "wg-quick [Interface] PrivateKey 不合法（应为 44 位 base64）。"
-        return 1
-    fi
-    if ! warp_wg_key_valid "${peer}"; then
-        warn "wg-quick [Peer] PublicKey 不合法（应为 44 位 base64）。"
-        return 1
-    fi
-    [ "${priv}" != "${peer}" ] || {
-        warn "wg-quick PrivateKey 与 PublicKey 相同，已拒绝。"
-        return 1
-    }
-    if [ -n "${preshared}" ] && ! warp_wg_key_valid "${preshared}"; then
-        warn "wg-quick PresharedKey 不合法（应为 44 位 base64）。"
-        return 1
-    fi
-    [ "${addresses}" != "[]" ] || {
-        warn "wg-quick 配置缺少 [Interface] Address。"
-        return 1
-    }
-    # 脚本把分流流量全量送 peer：AllowedIPs（多行汇总后）窄于
-    # 全量时语义不一致，明确拒绝而非静默放宽；只有单族全量时
-    # 另一族不走 WARP，也拒绝。缺 AllowedIPs 同样在此拒绝。
-    if [ "${allowed_has_v4}" -ne 1 ] || [ "${allowed_has_v6}" -ne 1 ]; then
-        warn "wg-quick AllowedIPs 须同时含 0.0.0.0/0 与 ::/0（可分多行写），否则分流语义不一致，已拒绝。"
-        return 1
-    fi
-    [ -n "${endpoint}" ] || {
-        warn "wg-quick 配置缺少 [Peer] Endpoint。"
-        return 1
-    }
-    # Endpoint 须显式带端口（wg-quick 语义），不默认猜 2408
-    case "${endpoint}" in
-        '['*']:'[0-9]*|*:[0-9]*) ;;
-        *)
-            warn "wg-quick Endpoint 须带端口（host:port 或 [IPv6]:port）: ${endpoint}"
-            return 1 ;;
-    esac
-    local addr_port
-    addr_port="$(warp_parse_endpoint "${endpoint}")" || {
-        warn "wg-quick 配置 Endpoint 不合法: ${endpoint}"
-        return 1
-    }
-    if is_private_ip "${addr_port% *}" \
-        || nonstandard_ipv4_private "${addr_port% *}"; then
-        warn "wg-quick Endpoint 是私网地址: ${endpoint}，已拒绝（WARP endpoint 应为公网）。"
-        return 1
-    fi
-    [ -n "${ignored}" ] \
-        && warn "wg-quick 字段${ignored} 已校验但不使用（sing-box WireGuard endpoint 无对应语义）。"
-    SB_WARP_PRIV="${priv}" SB_WARP_PRESHARED="${preshared}" \
-    jq -cn --arg org "${CFG_WARP_ORG}" \
-        --arg peer "${peer}" --arg ep "${addr_port% *}" \
-        --argjson port "${addr_port#* }" --argjson addresses "${addresses}" \
-        --argjson reserved "${reserved}" --argjson mtu "${mtu}" \
-        --argjson keepalive "${keepalive}" \
-        '{mode: "manual", org: $org, private_key: $ENV.SB_WARP_PRIV,
-          peer_public_key: $peer, endpoint_address: $ep,
-          endpoint_port: $port, addresses: $addresses,
-          reserved: $reserved, mtu: $mtu, keepalive: $keepalive,
-          preshared_key: $ENV.SB_WARP_PRESHARED, device_id: "", access_token: ""}' \
-        > "${out}" || return 1
-    warp_cred_valid_file "${out}" || {
-        warn "wg-quick 导入凭据字段校验不通过，已拒绝。"
-        rm -f "${out}"
-        return 1
-    }
-}
-
-warp_import_wg_quick() {
-    # $1 wg-quick 文件。成功写凭据返回 0。
-    make_tmp
-    local tmp_cred="${TMP_DIR}/warp-manual-$$.json"
-    warp_parse_wg_quick "$1" "${tmp_cred}" || { rm -f "${tmp_cred}"; return 1; }
-    warp_write_cred "${tmp_cred}" || { rm -f "${tmp_cred}"; return 1; }
-    rm -f "${tmp_cred}"
-    log "已导入手动 wg-quick 配置为 WARP 凭据（0600，不回显）。"
     return 0
 }
 
@@ -5704,37 +5326,7 @@ prompt_warp_domains() {
     done
 }
 
-prompt_warp_org() {
-    local answer=""
-    while :; do
-        printf 'Zero Trust 组织名（登录页 https://<组织名>.cloudflareaccess.com/warp 里的组织名，0 返回）[%s]: ' \
-            "${CFG_WARP_ORG:-}" >&2
-        prompt_read answer || return 1
-        [ "${answer}" = "0" ] && return 1
-        [ -n "${answer}" ] || answer="${CFG_WARP_ORG}"
-        answer="$(printf '%s' "${answer}" | tr 'A-Z' 'a-z' | tr -d '[:space:]')"
-        answer="${answer%.cloudflareaccess.com}"
-        answer="${answer#https://}"
-        answer="${answer%%/*}"
-        case "${answer}" in
-            ''|*[!a-z0-9-]*|-*|*-)
-                printf '组织名不合法（小写字母/数字/连字符），请重输。\n' >&2
-                continue ;;
-        esac
-        CFG_WARP_ORG="${answer}"
-        return 0
-    done
-}
 
-warp_access_base() {
-    # Zero Trust team domain：只输组织名，自动拼 <org>.cloudflareaccess.com。
-    # SINGBOX_WARP_ACCESS_BASE 可覆盖（自定义 team domain / 测试 mock）。
-    if [ -n "${SINGBOX_WARP_ACCESS_BASE:-}" ]; then
-        printf '%s' "${SINGBOX_WARP_ACCESS_BASE%/}"
-    else
-        printf 'https://%s.cloudflareaccess.com' "${CFG_WARP_ORG}"
-    fi
-}
 
 validate_email() {
     case "$1" in
@@ -5747,430 +5339,31 @@ validate_email() {
     [ "${#1}" -le 254 ]
 }
 
-prompt_warp_email() {
-    # 验证码发到哪个邮箱。回车跳过 = 注册时改走粘贴 token 等备选路径。
-    local answer=""
-    while :; do
-        printf 'Zero Trust 登录邮箱（验证码发到此邮箱，须在组织 WARP 登录策略内；回车跳过，注册时改粘贴 token；0 返回）[%s]: ' \
-            "${CFG_WARP_EMAIL:-}" >&2
-        prompt_read answer || return 1
-        [ "${answer}" = "0" ] && return 1
-        [ -n "${answer}" ] || answer="${CFG_WARP_EMAIL}"
-        answer="$(printf '%s' "${answer}" | tr -d '[:space:]')"
-        if [ -z "${answer}" ]; then
-            CFG_WARP_EMAIL=""
-            return 0
-        fi
-        if validate_email "${answer}"; then
-            CFG_WARP_EMAIL="${answer}"
-            return 0
-        fi
-        printf '邮箱格式不合法，请重输（或回车跳过）。\n' >&2
-    done
-}
 
-warp_html_unescape() {
-    printf '%s' "$1" | sed -e 's/&amp;/\&/g' -e 's/&quot;/"/g' \
-        -e "s/&#39;/'/g" -e 's/&lt;/</g' -e 's/&gt;/>/g'
-}
 
-warp_html_form() {
-    # $1 HTML 文件，$2 email|code。解析登录页表单（Access OTP 无公开
-    # API，脚本按登录页自身表单的 action/隐藏字段回放同一流程）。
-    # 输出行: ACTION=<url> / METHOD=<get|post> / FIELD=<字段名> /
-    #         HIDDEN<TAB><name><TAB><value>
-    # 找不到对应表单返回 1。
-    local file="$1" kind="$2"
-    sed -e 's#</[Ff][Oo][Rr][Mm]>#\n---SINGBOX-FORM---\n#g' "${file}" \
-    | awk -v kind="${kind}" '
-        BEGIN { RS = "---SINGBOX-FORM---" }
-        function attr(tag, name,   re, m) {
-            re = name "=\"[^\"]*\""
-            if (match(tag, re)) {
-                m = substr(tag, RSTART, RLENGTH)
-                sub("^" name "=\"", "", m); sub("\"$", "", m)
-                return m
-            }
-            re = name "='\''[^'\'']*'\''"
-            if (match(tag, re)) {
-                m = substr(tag, RSTART, RLENGTH)
-                sub("^" name "='\''", "", m); sub("'\''$", "", m)
-                return m
-            }
-            return ""
-        }
-        {
-            chunk = $0
-            low = tolower(chunk)
-            if (low !~ /<form[ >]/) next
-            # 拆 input 标签
-            n = split(chunk, parts, /<[Ii][Nn][Pp][Uu][Tt][ >]/)
-            field = ""; hidden = ""
-            for (i = 2; i <= n; i++) {
-                tag = parts[i]
-                sub(/>.*/, "", tag)
-                tlow = tolower(tag)
-                type = attr(tlow, "type")
-                name = attr(tag, "name")
-                if (name == "") continue
-                if (type == "hidden") {
-                    hidden = hidden "HIDDEN\t" name "\t" attr(tag, "value") "\n"
-                    continue
-                }
-                if (kind == "email") {
-                    if (type == "email" || tolower(name) ~ /email/) field = name
-                } else {
-                    if (tolower(name) ~ /(code|pin|otp)/ \
-                        || tlow ~ /one-time-code/) field = name
-                }
-            }
-            if (field == "") next
-            # form 标签属性
-            ftag = chunk
-            sub(/.*<[Ff][Oo][Rr][Mm]/, "", ftag)
-            sub(/>.*/, "", ftag)
-            action = attr(ftag, "action")
-            method = tolower(attr(ftag, "method"))
-            if (method == "") method = "get"
-            print "ACTION=" action
-            print "METHOD=" method
-            print "FIELD=" field
-            printf "%s", hidden
-            found = 1
-            exit
-        }
-        END { if (!found) exit 1 }
-    '
-}
 
-warp_resolve_url() {
-    # $1 基准 origin（scheme://host[:port]），$2 action（可相对/为空）
-    local origin="$1" action="$2"
-    case "${action}" in
-        http://*|https://*) printf '%s' "${action}" ;;
-        /*) printf '%s%s' "${origin}" "${action}" ;;
-        '') printf '%s/warp' "${origin}" ;;
-        *) printf '%s/%s' "${origin}" "${action}" ;;
-    esac
-}
 
-warp_jwt_from_page() {
-    # $1 HTML 文件。成功页 meta refresh / 按钮里 com.cloudflare.warp://
-    # ...?token=<JWT>，提取 JWT 输出；没有返回 1。
-    local raw
-    raw="$(grep -o 'token=[A-Za-z0-9._%-]*' "$1" 2>/dev/null | head -n 1)"
-    [ -n "${raw}" ] || return 1
-    warp_extract_jwt "${raw}"
-}
 
-curl_config_escape() {
-    # curl --config 双引号值转义：反斜杠与双引号。
-    local v="$1"
-    v="${v//\\/\\\\}"
-    v="${v//\"/\\\"}"
-    printf '%s' "${v}"
-}
 
-warp_submit_form() {
-    # $1 cookie jar，$2 origin，$3 表单解析输出，$4 字段值，$5 输出页。
-    # 跟随重定向，输出最终 URL。失败返回 1。
-    # 表单值（邮箱/验证码/隐藏字段）经 0600 curl -K 配置文件传递，
-    # 不进 curl 命令行（argv 对同机其他用户可见）。
-    local jar="$1" origin="$2" form="$3" value="$4" out="$5"
-    local action method field line name val
-    action="$(printf '%s\n' "${form}" | sed -n 's/^ACTION=//p' | head -n 1)"
-    method="$(printf '%s\n' "${form}" | sed -n 's/^METHOD=//p' | head -n 1)"
-    field="$(printf '%s\n' "${form}" | sed -n 's/^FIELD=//p' | head -n 1)"
-    action="$(warp_html_unescape "${action}")"
-    local url
-    url="$(warp_resolve_url "${origin}" "${action}")"
-    make_tmp
-    local tmp_cfg
-    tmp_cfg="$(mktemp "${TMP_DIR}/warp-form.XXXXXX")" || return 1
-    chmod 600 "${tmp_cfg}"
-    : > "${tmp_cfg}"
-    while IFS="$(printf '\t')" read -r _ name val; do
-        [ -n "${name}" ] || continue
-        printf 'data-urlencode = "%s"\n' \
-            "$(curl_config_escape "${name}=$(warp_html_unescape "${val}")")" \
-            >> "${tmp_cfg}"
-    done <<EOF
-$(printf '%s\n' "${form}" | grep '^HIDDEN' || true)
-EOF
-    printf 'data-urlencode = "%s"\n' \
-        "$(curl_config_escape "${field}=${value}")" >> "${tmp_cfg}"
-    local args=(-sS --connect-timeout 10 --max-time 30 -L
-        -b "${jar}" -c "${jar}" -o "${out}" -w '%{url_effective}'
-        -K "${tmp_cfg}")
-    local rc=0
-    if [ "${method}" = "post" ]; then
-        # 不用 -X POST：--data 已是 POST，且 302 后须转 GET 跟随到成功页
-        curl "${args[@]}" "${url}" 2>/dev/null || rc=$?
-    else
-        curl "${args[@]}" -G "${url}" 2>/dev/null || rc=$?
-    fi
-    rm -f "${tmp_cfg}"
-    return "${rc}"
-}
 
-warp_zt_otp_jwt() {
-    # 邮箱验证码流程：组织名拼 team domain -> 打开 /warp 登录页 ->
-    # 提交邮箱触发验证码 -> 提示输入验证码 -> 成功页提取 enrollment
-    # JWT 输出到 stdout（提示走 stderr）。前提：组织启用 One-time PIN
-    # 且邮箱在 WARP Login App 的 Allow 策略内（新组织默认 Cloudflare
-    # IdP、OTP 不再自动添加；用 Google/Entra 等 IdP 的组织走不了此路，
-    # 返回 2 由调用方给备选路径）。验证码 10 分钟有效、只能用一次；
-    # 邮箱不在策略内时 Cloudflare 静默不发码（防枚举），页面无区别。
-    local email="$1" base origin jar page page2 page3
-    base="$(warp_access_base)"
-    origin="${base}"
-    make_tmp
-    jar="${TMP_DIR}/warp-access-cookies-$$.txt"
-    page="${TMP_DIR}/warp-access-page-$$.html"
-    page2="${TMP_DIR}/warp-access-page2-$$.html"
-    page3="${TMP_DIR}/warp-access-page3-$$.html"
-    : > "${jar}"; chmod 600 "${jar}"
-    log "打开 Zero Trust 登录页 ${base}/warp ..." >&2
-    local effective=""
-    effective="$(curl -sS --connect-timeout 10 --max-time 30 -L \
-        -b "${jar}" -c "${jar}" -o "${page}" -w '%{url_effective}' \
-        "${base}/warp" 2>/dev/null)" || {
-        warn "打不开 ${base}/warp（组织名不对或网络不通）。"
-        return 1
-    }
-    local jwt=""
-    if jwt="$(warp_jwt_from_page "${page}")"; then
-        printf '%s' "${jwt}"
-        return 0
-    fi
-    case "${effective}" in
-        "${origin}"/*|"${origin}") ;;
-        *)
-            warn "登录页跳转到了外部身份提供商（${effective%%/*}//${effective#*//}），组织用的是 IdP 登录（如 Google/Microsoft），邮箱验证码走不了。"
-            return 2
-            ;;
-    esac
-    if grep -qiE 'turnstile|captcha|hcaptcha' "${page}"; then
-        warn "登录页带人机验证（Turnstile/captcha），脚本无法自动过。改走备选：浏览器登录后粘贴 enrollment token、服务令牌，或粘贴 wg-quick 配置（交互流程下一步会给出选项）。"
-        return 2
-    fi
-    local form=""
-    if ! form="$(warp_html_form "${page}" email)"; then
-        if grep -qiE 'google|microsoft|entra|okta|github|saml|oidc|cloudflare.*sign|sign in with' "${page}"; then
-            warn "登录页没有邮箱验证码入口，组织可能用 IdP 登录（Google/Microsoft 等）或未启用 One-time PIN。改走备选：浏览器登录后粘贴 enrollment token、服务令牌，或粘贴 wg-quick 配置（交互流程下一步会给出选项）。"
-        else
-            warn "登录页没有找到邮箱输入表单（组织可能未启用 One-time PIN，或登录页结构已变化、HTML 解析失效）。改走备选：浏览器登录后粘贴 enrollment token、服务令牌，或粘贴 wg-quick 配置（交互流程下一步会给出选项；非交互可用 WARP_ZT_TOKEN / 服务令牌环境变量）。"
-        fi
-        return 2
-    fi
-    log "向 ${email} 发送登录验证码..." >&2
-    warp_submit_form "${jar}" "${origin}" "${form}" "${email}" "${page2}" \
-        >/dev/null || {
-        warn "提交邮箱失败（网络或登录页结构变化、HTML 解析失效）。可改走备选：浏览器登录后粘贴 enrollment token、服务令牌，或粘贴 wg-quick 配置。"
-        return 1
-    }
-    if jwt="$(warp_jwt_from_page "${page2}")"; then
-        printf '%s' "${jwt}"
-        return 0
-    fi
-    local code_form=""
-    if ! code_form="$(warp_html_form "${page2}" code)"; then
-        warn "提交邮箱后没出现验证码输入表单（邮箱可能不在 WARP 登录策略内，或组织未启用 One-time PIN，或登录页结构已变化、HTML 解析失效；不在策略内的邮箱 Cloudflare 静默不发码）。改走备选：浏览器登录后粘贴 enrollment token、服务令牌，或粘贴 wg-quick 配置（交互流程下一步会给出选项）。"
-        return 2
-    fi
-    local code="" tries=0
-    while [ "${tries}" -lt 3 ]; do
-        printf '验证码已发送到 %s（10 分钟内有效，查收件箱/垃圾箱，发件人 noreply@notify.cloudflare.com），输入 6 位验证码: ' \
-            "${email}" >&2
-        prompt_read code || { warn "输入结束，已取消邮箱验证码流程。"; return 1; }
-        code="$(printf '%s' "${code}" | tr -d '[:space:]')"
-        case "${code}" in
-            [0-9][0-9][0-9][0-9][0-9][0-9]) break ;;
-            '')
-                warn "未输入验证码，已取消邮箱验证码流程。"
-                return 1 ;;
-            *)
-                printf '验证码应为 6 位数字，请重输。\n' >&2
-                tries=$((tries + 1)) ;;
-        esac
-    done
-    case "${code}" in
-        [0-9][0-9][0-9][0-9][0-9][0-9]) ;;
-        *) warn "验证码格式不对，已取消。"; return 1 ;;
-    esac
-    warp_submit_form "${jar}" "${origin}" "${code_form}" "${code}" "${page3}" \
-        >/dev/null || {
-        warn "提交验证码失败（网络问题）。"
-        return 1
-    }
-    if jwt="$(warp_jwt_from_page "${page3}")"; then
-        printf '%s' "${jwt}"
-        return 0
-    fi
-    # 兜底：CF_Authorization cookie 本身即 Access JWT
-    local cookie_jwt
-    cookie_jwt="$(awk '$6 == "CF_Authorization" {print $7}' "${jar}" \
-        | tail -n 1)"
-    if [ -n "${cookie_jwt}" ] && jwt="$(warp_extract_jwt "${cookie_jwt}")"; then
-        printf '%s' "${jwt}"
-        return 0
-    fi
-    warn "验证码未通过或登录未完成（验证码错误/过期/已用过，或邮箱不在 WARP 登录策略内）。可重新运行 singbox warp rebuild 再试。"
-    return 1
-}
 
-warp_zt_service_token_jwt() {
-    # $1 CF-Access-Client-Id，$2 CF-Access-Client-Secret。
-    # 服务令牌需在 WARP Login App 策略里有 Service Auth 规则。
-    # Id/Secret 要拼进 curl -K 配置引号里，先验字符集防注入。
-    validate_cf_token "$1" && validate_cf_token "$2" \
-        || { warn "服务令牌 Id/Secret 含非法字符（只允许字母/数字/._~-），已拒绝。"; return 1; }
-    local base tmp_cfg page
-    base="$(warp_access_base)"
-    make_tmp
-    tmp_cfg="$(mktemp "${TMPDIR:-/tmp}/singbox-lite-warpst.XXXXXX")"
-    page="${TMP_DIR}/warp-access-service-$$.html"
-    chmod 600 "${tmp_cfg}"
-    {
-        printf 'header = "CF-Access-Client-Id: %s"\n' "$1"
-        printf 'header = "CF-Access-Client-Secret: %s"\n' "$2"
-    } > "${tmp_cfg}"
-    curl -sS --connect-timeout 10 --max-time 30 -L -K "${tmp_cfg}" \
-        -o "${page}" "${base}/warp" 2>/dev/null
-    local rc=$?
-    rm -f "${tmp_cfg}"
-    [ "${rc}" -eq 0 ] || { warn "服务令牌请求 ${base}/warp 失败。"; return 1; }
-    warp_jwt_from_page "${page}" || {
-        warn "服务令牌未换到 enrollment token（策略里可能没有给该服务令牌 Service Auth 规则）。"
-        return 1
-    }
-}
 
-prompt_warp_zt_token() {
-    # 打印提取后的 JWT 到 stdout；提示走 stderr。token 约 60 秒过期，
-    # 调用方应在真正注册前一刻才调本函数。
-    local input="" jwt=""
-    printf '请在浏览器打开 https://%s.cloudflareaccess.com/warp 登录，成功页 token 约 60 秒过期，立即粘贴 com.cloudflare.warp://...?token=... 整串或裸 JWT 后回车: ' \
-        "${CFG_WARP_ORG}" >&2
-    prompt_read input || { warn "输入结束，已取消。"; return 1; }
-    if jwt="$(warp_extract_jwt "${input}")"; then
-        printf '%s' "${jwt}"
-        return 0
-    fi
-    warn "粘贴内容里提取不到合法 JWT（应为 com.cloudflare.warp://...?token=... 或裸 JWT）。"
-    return 1
-}
-
-prompt_warp_wg_quick_file() {
-    # 交互粘贴 wg-quick 配置，写临时文件并输出路径。
-    make_tmp
-    local file="${TMP_DIR}/warp-paste-$$.conf" line
-    printf '粘贴已有 wg-quick 配置（[Interface]/[Peer] 全文），粘贴完单独一行输入 END 回车:\n' >&2
-    : > "${file}"
-    chmod 600 "${file}"
-    while IFS= read -r line; do
-        [ "${line}" = "END" ] && break
-        printf '%s\n' "${line}" >> "${file}"
-    done
-    printf '%s' "${file}"
-}
 
 warp_attempt_register() {
-    # 按 CFG_WARP_MODE 尝试注册/导入；$1=1 时允许交互补问
-    # （ZT token / 手动粘贴）。成功置 READY=1 返回 0；失败置
-    # READY=0 返回 1（不 die，调用方决定是否阻断）。
-    local interactive="${1:-0}" jwt="" wg_file=""
+    # 免费临时账号注册。成功置 READY=1 返回 0；失败置
+    # READY=0 返回 1（不 die，调用方决定是否阻断）。账号
+    # 被回收/失效时 warp rebuild 即重新注册替换。
     case "${CFG_WARP_MODE}" in
         free)
-            if warp_register free ""; then
+            if warp_register; then
                 CFG_WARP_READY=1; return 0
             fi
             ;;
-        zero-trust)
-            # 主路径：组织名拼 team domain + 邮箱验证码（OTP）；
-            # 备选：粘贴 enrollment token / 服务令牌 / wg-quick。
-            local zt_method="${CLI_WARP_ZT_METHOD:-${WARP_ZT_METHOD:-}}"
-            jwt="${WARP_ZT_TOKEN:-}"
-            if [ -n "${jwt}" ]; then
-                jwt="$(warp_extract_jwt "${jwt}")" || jwt=""
-            fi
-            if [ -z "${jwt}" ] && { [ "${zt_method}" = "service-token" ] \
-                || { [ -n "${WARP_ACCESS_CLIENT_ID:-}" ] \
-                     && [ -n "${WARP_ACCESS_CLIENT_SECRET:-}" ]; }; }; then
-                jwt="$(warp_zt_service_token_jwt \
-                    "${WARP_ACCESS_CLIENT_ID:-}" \
-                    "${WARP_ACCESS_CLIENT_SECRET:-}")" || jwt=""
-            fi
-            if [ -z "${jwt}" ] && [ "${interactive}" -eq 1 ]; then
-                if [ "${zt_method}" = "token" ]; then
-                    jwt="$(prompt_warp_zt_token)" || jwt=""
-                else
-                    [ -n "${CLI_WARP_EMAIL:-}" ] && CFG_WARP_EMAIL="${CLI_WARP_EMAIL}"
-                    [ -n "${CFG_WARP_EMAIL}" ] || prompt_warp_email || true
-                    if [ -n "${CFG_WARP_EMAIL}" ]; then
-                        jwt="$(warp_zt_otp_jwt "${CFG_WARP_EMAIL}")" || jwt=""
-                    fi
-                    if [ -z "${jwt}" ]; then
-                        # OTP 走不通（IdP 组织/未启用 OTP/人机验证等）：备选菜单
-                        local fb=""
-                        while [ -z "${jwt}" ]; do
-                            cat >&2 <<'EOF'
-邮箱验证码流程未完成，改用备选路径:
-  1) 浏览器打开组织登录页，粘贴 enrollment token（60 秒过期）
-  2) 服务令牌（CF-Access-Client-Id/Secret，策略需 Service Auth 规则）
-  3) 粘贴已有 wg-quick 配置（改手动模式）
-  0) 放弃（WARP 标记未就绪，之后 singbox warp rebuild 重试）
-EOF
-                            printf '选择: ' >&2
-                            prompt_read fb || break
-                            fb="$(normalize_number "${fb}")"
-                            case "${fb}" in
-                                1) jwt="$(prompt_warp_zt_token)" || jwt="" ;;
-                                2)
-                                    local st_id="" st_secret=""
-                                    printf 'CF-Access-Client-Id: ' >&2
-                                    prompt_read st_id || st_id=""
-                                    printf 'CF-Access-Client-Secret（隐藏输入）: ' >&2
-                                    prompt_read st_secret silent || st_secret=""
-                                    printf '\n' >&2
-                                    jwt="$(warp_zt_service_token_jwt \
-                                        "${st_id}" "${st_secret}")" || jwt=""
-                                    ;;
-                                3)
-                                    local fb_file
-                                    fb_file="$(prompt_warp_wg_quick_file)"
-                                    if warp_import_wg_quick "${fb_file}"; then
-                                        CFG_WARP_MODE="manual"
-                                        CFG_WARP_READY=1
-                                        return 0
-                                    fi
-                                    ;;
-                                0|'') break ;;
-                                *) printf '输入不合法，请输入 1、2、3 或 0。\n' >&2 ;;
-                            esac
-                        done
-                    fi
-                fi
-            fi
-            if [ -z "${jwt}" ]; then
-                warn "没有完成 Zero Trust 登录（非交互可用 WARP_ZT_TOKEN / 服务令牌环境变量，或装好后运行 singbox warp rebuild 走邮箱验证码）。"
-            elif warp_register zero-trust "${jwt}"; then
-                CFG_WARP_READY=1; return 0
-            fi
-            ;;
-        manual)
-            wg_file="${CLI_WARP_WG_FILE:-${WARP_WG_FILE:-}}"
-            if [ -z "${wg_file}" ] && [ "${interactive}" -eq 1 ]; then
-                wg_file="$(prompt_warp_wg_quick_file)"
-            fi
-            if [ -z "${wg_file}" ]; then
-                warn "没有 wg-quick 配置来源（用 --wg-file <文件> 或 WARP_WG_FILE 指定，或交互粘贴）。"
-            elif warp_import_wg_quick "${wg_file}"; then
-                CFG_WARP_READY=1; return 0
-            fi
+        zero-trust|manual)
+            warn "WARP 该模式已在 v2.6.0 取消：运行 singbox warp rebuild 改免费临时账号重新注册，或 singbox warp disable 关闭。"
             ;;
         *)
-            warn "WARP 模式未定（free/zero-trust/manual），跳过注册。"
+            warn "WARP 模式未定，跳过注册。"
             ;;
     esac
     CFG_WARP_READY=0
@@ -6178,18 +5371,18 @@ EOF
 }
 
 prompt_warp_install() {
-    # 安装交互：选项式询问 WARP（默认不启用）。只收集模式/组织/邮箱/域名；
-    # 验证码/token 等到真正注册前才触发（见 cmd_install）。
+    # 安装交互：选项式询问 WARP（默认不启用）。只收集模式/域名；
+    # 注册等二进制就位后才触发（见 cmd_install）。
     local choice=""
     while :; do
         cat >&2 <<'EOF'
 WARP 域名分流（可选，direct 用户访问指定域名改走 Cloudflare WARP 出口）:
+
   1) 不启用（默认）
-  2) 免费版（自动注册，共享出口 IP，解锁不保证）
-  3) Zero Trust（输组织名+邮箱，注册时收邮箱验证码）
-  4) 手动粘贴已有 wg-quick 配置
+
+  2) 启用（免费临时账号自动注册，共享出口 IP，解锁不保证；失效可重新注册）
 EOF
-        printf '  0) 返回（取消安装）\n' >&2
+        printf '\n  0) 返回（取消安装）\n' >&2
         printf '选择 [1]: ' >&2
         prompt_read choice || return 1
         choice="$(normalize_number "${choice}")"
@@ -6199,10 +5392,8 @@ EOF
                 log "不启用 WARP（装好后可在修改菜单开启）。"
                 return 0 ;;
             2) CFG_WARP_MODE="free"; break ;;
-            3) CFG_WARP_MODE="zero-trust"; prompt_warp_org || return 1; prompt_warp_email || return 1; break ;;
-            4) CFG_WARP_MODE="manual"; break ;;
             0) return 1 ;;
-            *) printf '输入不合法，请输入 1、2、3、4 或 0。\n' >&2 ;;
+            *) printf '输入不合法，请输入 1、2 或 0。\n' >&2 ;;
         esac
     done
     CFG_WARP_ENABLED=1
@@ -6223,16 +5414,9 @@ warp_status_text() {
     else
         ready_text="${problem}"
     fi
-    printf 'WARP: 已启用（%s%s%s），分流域名 %s 个（%s），状态: %s\n' \
+    printf 'WARP: 已启用（%s），分流域名 %s 个（%s），状态: %s\n' \
         "$(warp_mode_display)" \
-        "$([ -n "${CFG_WARP_ORG}" ] && printf '，组织 %s' "${CFG_WARP_ORG}")" \
-        "$([ -n "${CFG_WARP_EMAIL}" ] && printf '，邮箱 %s' "${CFG_WARP_EMAIL}")" \
         "$(warp_domain_count)" "${CFG_WARP_DOMAINS:-无}" "${ready_text}"
-    if warp_cred_valid; then
-        printf 'WARP 端点: %s:%s（凭据 0600，不回显）\n' \
-            "$(jq -r '.endpoint_address' "${WARP_CRED_PATH}")" \
-            "$(jq -r '.endpoint_port' "${WARP_CRED_PATH}")"
-    fi
 }
 
 cmd_warp_status() {
@@ -6248,59 +5432,18 @@ cmd_warp_enable() {
     local mode="${1:-}" domains="${2:-}" interactive=0
     [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ] && interactive=1
     if [ -z "${mode}" ]; then
-        if [ "${interactive}" -eq 1 ]; then
-            local choice=""
-            while :; do
-                cat <<'EOF'
-启用 WARP 域名分流:
-  1) 免费版（自动注册）
-  2) Zero Trust（输组织名+邮箱，收邮箱验证码）
-  3) 手动粘贴已有 wg-quick 配置
-  0) 返回
-EOF
-                printf '选择: '
-                prompt_read choice || { log "已取消，未做改动。"; return 0; }
-                choice="$(normalize_number "${choice}")"
-                case "${choice}" in
-                    1) mode="free"; break ;;
-                    2) mode="zero-trust"; break ;;
-                    3) mode="manual"; break ;;
-                    0|'') log "已取消，未做改动。"; return 0 ;;
-                    *) printf '输入不合法，请输入 1、2、3 或 0。\n' ;;
-                esac
-            done
-        elif [ -n "${CFG_WARP_MODE}" ]; then
-            mode="${CFG_WARP_MODE}"
-        else
-            die "用法: $0 warp enable --mode free|zero-trust|manual [--org 组织名] [--domains *.example.com,...] [--wg-file 文件] [--yes]"
-        fi
+        # 傻瓜版只有免费临时账号：交互直接启用，不再选模式。
+        mode="free"
     fi
     mode="$(printf '%s' "${mode}" | tr 'A-Z' 'a-z')"
     case "${mode}" in
-        free|zero-trust|manual) ;;
-        zt|teams) mode="zero-trust" ;;
-        *) die "WARP 模式不合法: ${mode}（可选 free/zero-trust/manual）。" ;;
+        free) ;;
+        zero-trust|zt|teams|manual)
+            die "WARP 该模式已在 v2.6.0 取消，只保留免费临时账号：请改用 --mode free（失效可 warp rebuild 重新注册）。" ;;
+        *) die "WARP 模式不合法: ${mode}（只可选 free）。" ;;
     esac
     local old_mode="${CFG_WARP_MODE}"
     CFG_WARP_MODE="${mode}"
-    if [ "${mode}" = "zero-trust" ]; then
-        [ -n "${CLI_WARP_ORG:-}" ] && CFG_WARP_ORG="${CLI_WARP_ORG}"
-        CFG_WARP_ORG="$(printf '%s' "${CFG_WARP_ORG}" | tr 'A-Z' 'a-z')"
-        CFG_WARP_ORG="${CFG_WARP_ORG%.cloudflareaccess.com}"
-        if [ -z "${CFG_WARP_ORG}" ] && [ "${interactive}" -eq 1 ]; then
-            prompt_warp_org || return 1
-        fi
-        [ -n "${CFG_WARP_ORG}" ] \
-            || die "Zero Trust 需要组织名：--org <组织名>（登录页 https://<组织名>.cloudflareaccess.com/warp）。"
-        [ -n "${CLI_WARP_EMAIL:-}" ] && CFG_WARP_EMAIL="${CLI_WARP_EMAIL}"
-        if [ -n "${CFG_WARP_EMAIL}" ] && ! validate_email "${CFG_WARP_EMAIL}"; then
-            die "邮箱不合法: ${CFG_WARP_EMAIL}"
-        fi
-        if [ -z "${CFG_WARP_EMAIL}" ] && [ "${interactive}" -eq 1 ] \
-            && [ -z "${WARP_ZT_TOKEN:-}" ]; then
-            prompt_warp_email || return 1
-        fi
-    fi
     if [ -n "${domains}" ]; then
         CFG_WARP_DOMAINS="$(normalize_warp_domains "${domains}")"
     elif [ -z "${CFG_WARP_DOMAINS}" ]; then
@@ -6312,22 +5455,16 @@ EOF
     fi
     [ -n "${CFG_WARP_DOMAINS}" ] \
         || die "启用 WARP 至少给一个分流域名（--domains）。"
-    # 同模式已有有效凭据则复用不重注册（ZT 免再粘 token）；换模式/
-    # 换组织/给了 --wg-file/凭据缺失或与模式组织不符才注册。
-    # 重注册用 warp rebuild。
+    # 已有有效免费凭据则复用不重注册；凭据缺失/模式不符
+    # （含旧 ZT/manual 存量）才注册。重注册用 warp rebuild。
     local reuse=0
-    if [ "${old_mode}" = "${mode}" ] && warp_cred_valid \
-        && [ -z "${CLI_WARP_WG_FILE:-}" ]; then
-        local cred_mode cred_org
+    if [ "${old_mode}" = "${mode}" ] && warp_cred_valid; then
+        local cred_mode
         cred_mode="$(jq -r '.mode // ""' "${WARP_CRED_PATH}" 2>/dev/null)"
-        cred_org="$(jq -r '.org // ""' "${WARP_CRED_PATH}" 2>/dev/null \
-            | tr 'A-Z' 'a-z')"
-        if [ "${cred_mode}" = "${mode}" ] \
-            && { [ "${mode}" != "zero-trust" ] \
-                 || [ "${cred_org}" = "$(printf '%s' "${CFG_WARP_ORG}" | tr 'A-Z' 'a-z')" ]; }; then
+        if [ "${cred_mode}" = "${mode}" ]; then
             reuse=1
         else
-            log "已有 WARP 凭据与当前模式/组织不符（凭据 ${cred_mode:-未知}/${cred_org:-无组织}，当前 ${mode}/${CFG_WARP_ORG:-无组织}），将重新注册。"
+            log "已有 WARP 凭据与当前模式不符（凭据 ${cred_mode:-未知}，当前 ${mode}），将重新注册。"
         fi
     fi
     confirm "确认启用 WARP（$(warp_mode_display)，分流域名 ${CFG_WARP_DOMAINS}$([ "${reuse}" -eq 1 ] && printf '，复用已有凭据不重注册')）？direct 用户命中域名走 WARP，中转用户不受影响。" || return 1
@@ -6336,7 +5473,7 @@ EOF
     CFG_WARP_ENABLED=1
     if [ "${reuse}" -eq 1 ]; then
         CFG_WARP_READY=1
-    elif ! warp_attempt_register "${interactive}"; then
+    elif ! warp_attempt_register; then
         warn "WARP 注册未成功，已标记未就绪：其它功能不受影响，稍后运行 singbox warp rebuild 重试（或 warp disable 关闭）。"
     fi
     finish_change
@@ -6363,6 +5500,10 @@ cmd_warp_set_domains() {
     require_installed
     [ "${CFG_WARP_ENABLED}" = "1" ] \
         || die "WARP 未启用，先 $0 warp enable --mode free --domains '*.example.com'。"
+    case "${CFG_WARP_MODE}" in
+        zero-trust|manual)
+            die "WARP 该模式已在 v2.6.0 取消，存量状态未迁移：先运行 singbox warp rebuild 改免费临时账号重新注册（分流域名保留），或 singbox warp disable 关闭。" ;;
+    esac
     local domains="${1:-}"
     if [ -z "${domains}" ]; then
         if [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ]; then
@@ -6389,24 +5530,29 @@ cmd_warp_rebuild() {
         || die "WARP 未启用，先 $0 warp enable。"
     local interactive=0
     [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ] && interactive=1
-    [ -n "${CLI_WARP_ORG:-}" ] && CFG_WARP_ORG="${CLI_WARP_ORG}"
-    CFG_WARP_ORG="$(printf '%s' "${CFG_WARP_ORG}" | tr 'A-Z' 'a-z')"
-    CFG_WARP_ORG="${CFG_WARP_ORG%.cloudflareaccess.com}"
-    [ -n "${CLI_WARP_EMAIL:-}" ] && CFG_WARP_EMAIL="${CLI_WARP_EMAIL}"
-    # 重新注册：免费版重新生成密钥注册新账号替换旧配置；Zero Trust
-    # 重新走组织名+邮箱验证码（或备选 token/服务令牌）；手动模式重新
-    # 粘贴/导入 wg-quick。失败保留旧配置、不重启服务。
+    # 存量 Zero Trust/manual 状态迁移：rebuild 直接改免费临时
+    # 账号重新注册（分流域名保留）；注册失败则落盘 free 未
+    # 就绪，可重试或 warp disable，不回退已取消的模式。
+    case "${CFG_WARP_MODE}" in
+        zero-trust|manual)
+            warn "WARP 该模式已在 v2.6.0 取消：将改用免费临时账号重新注册（分流域名 ${CFG_WARP_DOMAINS:-无} 保留）。"
+            CFG_WARP_MODE="free"
+            CFG_WARP_READY=0
+            ;;
+    esac
+    # 重新注册：重新生成密钥注册新临时账号替换旧配置
+    # （账号被回收/失效时用这个）。失败保留旧配置、不重启。
     confirm "确认重新注册 WARP（$(warp_mode_display)，生成新密钥注册新设备并替换旧配置；账号被回收/失效时用这个）？" || return 1
     begin_change
     install_traps
     local had_cred=0
     warp_cred_valid && had_cred=1
-    if warp_attempt_register "${interactive}"; then
+    if warp_attempt_register; then
         log "WARP 重新注册成功，旧配置已替换。"
         finish_change
     elif [ "${had_cred}" -eq 1 ]; then
         # 失败保留旧凭据与旧配置，不走 finish_change、不重启服务，
-        # 只落盘组织/邮箱等状态字段。
+        # 只落盘状态字段。
         CFG_WARP_READY=1
         warn "WARP 重新注册失败，旧配置保留并继续使用，服务未中断；稍后再试 singbox warp rebuild。"
         write_env_file
@@ -6435,15 +5581,18 @@ cmd_warp() {
 
 menu_warp() {
     while :; do
-        printf '\n'
+        printf '
+'
         warp_status_text
         cat <<'EOF'
-  1) 启用免费版
-  2) 启用 Zero Trust
-  3) 手动粘贴 wg-quick 配置启用
-  4) 改分流域名
-  5) 重新注册（新密钥注册新设备，失败保留旧配置）
-  6) 关闭 WARP
+  1) 启用
+
+  2) 改分流域名
+
+  3) 重新注册
+
+  4) 关闭
+
   0) 返回
 EOF
         local choice=""
@@ -6452,13 +5601,12 @@ EOF
         choice="$(normalize_number "${choice}")"
         case "${choice}" in
             1) CLI_WARP_MODE=""; menu_run cmd_warp_enable free "" ;;
-            2) CLI_WARP_MODE=""; menu_run cmd_warp_enable zero-trust "" ;;
-            3) CLI_WARP_MODE=""; CLI_WARP_WG_FILE=""; menu_run cmd_warp_enable manual "" ;;
-            4) menu_run cmd_warp_set_domains "" ;;
-            5) menu_run cmd_warp_rebuild ;;
-            6) menu_run cmd_warp_disable ;;
+            2) menu_run cmd_warp_set_domains "" ;;
+            3) menu_run cmd_warp_rebuild ;;
+            4) menu_run cmd_warp_disable ;;
             0|'') return 0 ;;
-            *) printf '输入不合法，请重选。\n' ;;
+            *) printf '输入不合法，请重选。
+' ;;
         esac
         [ -f "${ENV_PATH}" ] || return 0
         read_env_file soft 2>/dev/null || return 0
@@ -6472,7 +5620,7 @@ cert_groups() {
     # 同主域名一张含两者。
     if separate_camo_cert; then
         printf 'camo|%s|%s|%s\n' "${CFG_CAMO_DOMAIN}" "${CAMO_CERT_PATH}" "${CAMO_KEY_PATH}"
-        # CDN 已禁用时不签/不续 CDN 证书（域名只是保留待重新启用）。
+        # CDN 未启用时不签/不续 CDN 证书。
         if feature_enabled cdn; then
             printf 'cdn|%s|%s|%s\n' "${CFG_CDN_DOMAIN}" "${CERT_PATH}" "${KEY_PATH}"
         fi
@@ -6729,7 +5877,7 @@ write_singbox_config() {
       { \"auth_user\": [\"$(json_escape "${name}")\"], \"outbound\": \"$(json_escape "${name}")\" }"
             sep=","
         fi
-        # 零绑定（或只绑已禁用协议）的出站仅存储，不进配置：
+        # 零绑定（或只绑已删除协议残留）的出站仅存储，不进配置：
         # 没有入站用户能路由到它，写进去只会暴露凭据面。
         if [ "${name}" != "direct" ] \
             && [ -n "$(outbound_bindings "${name}")" ]; then
@@ -7992,6 +7140,7 @@ print_client_info() {
                         local uuid
                         uuid="$(cred_field "${name}" uuid)"
                         links="${links}
+
 vless://${uuid}@${link_addr}:${CFG_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${CFG_REALITY_TARGET}&fp=chrome&pbk=${CFG_REALITY_PUBLIC_KEY}&sid=${CFG_REALITY_SHORT_ID}&type=tcp&headerType=none#${nname}"
                         yaml="${yaml}
   - name: ${nname}
@@ -8013,6 +7162,7 @@ vless://${uuid}@${link_addr}:${CFG_PORT}?encryption=none&flow=xtls-rprx-vision&s
                         local pw
                         pw="$(cred_field "${name}" anytls_password)"
                         links="${links}
+
 anytls://$(url_encode "${pw}")@${link_addr}:${CFG_ANYTLS_PORT}/?sni=${CFG_CAMO_DOMAIN}&fp=chrome#${nname}"
                         yaml="${yaml}
   - name: ${nname}
@@ -8029,9 +7179,11 @@ anytls://$(url_encode "${pw}")@${link_addr}:${CFG_ANYTLS_PORT}/?sni=${CFG_CAMO_D
                         hpw="$(cred_field "${name}" hy2_password)"
                         if [ "${CFG_HY2_OBFS}" = "1" ] && [ -n "${CFG_HY2_OBFS_PASSWORD}" ]; then
                             links="${links}
+
 hysteria2://$(url_encode "${hpw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_CAMO_DOMAIN}&obfs=salamander&obfs-password=$(url_encode "${CFG_HY2_OBFS_PASSWORD}")#${nname}"
                         else
                             links="${links}
+
 hysteria2://$(url_encode "${hpw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_CAMO_DOMAIN}#${nname}"
                         fi
                         yaml="${yaml}
@@ -8054,6 +7206,7 @@ hysteria2://$(url_encode "${hpw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_CAMO_DOMA
                             "2022-blake3-aes-128-gcm:${CFG_SS_SERVER_PSK}:${ss_user}" \
                             | openssl base64 -A | tr '+/' '-_' | tr -d '=')"
                         links="${links}
+
 ss://${ss_userinfo}@${link_addr}:${CFG_SS_PORT}#${nname}"
                         yaml="${yaml}
   - name: ${nname}
@@ -8078,6 +7231,7 @@ ss://${ss_userinfo}@${link_addr}:${CFG_SS_PORT}#${nname}"
             enc_path="$(url_encode "${CFG_CDN_PATH}")"
             nname="$(node_name CDN "${name}" "")"
             links="${links}
+
 vless://${cdn_uuid}@${CFG_CDN_PREFERRED_DOMAIN}:443?encryption=none&security=tls&sni=${CFG_CDN_DOMAIN}&fp=chrome&type=ws&host=${CFG_CDN_DOMAIN}&path=${enc_path}#${nname}"
             yaml="${yaml}
   - name: ${nname}
@@ -8103,22 +7257,26 @@ vless://${cdn_uuid}@${CFG_CDN_PREFERRED_DOMAIN}:443?encryption=none&security=tls
         cat <<EOF
 
 ==================== 节点池 ====================
+
 功能: ${CFG_FEATURES}
+
 出站绑定:
 EOF
         for name in $(all_outbound_names); do
-            printf '  %s -> %s\n' "${name}" "$(bindings_display "${name}")"
+            printf '\n  %s -> %s\n' "${name}" "$(bindings_display "${name}")"
         done
-        printf '只列实际绑定的组合；选哪个节点，流量就从哪个出站出去。\n'
-        printf '服务器地址为本机 IP（v4/v6 分开出节点），SNI/Host 为域名。\n'
-        feature_enabled camo && printf '伪装站: https://%s/\n' "${CFG_CAMO_DOMAIN}"
-        feature_enabled reality && printf 'Reality SNI: %s（域名能不能用请导入节点实测）\n' "${CFG_REALITY_TARGET}"
+        printf '\n只列实际绑定的组合；选哪个节点，流量就从哪个出站出去。\n'
+        printf '\n服务器地址为本机 IP（v4/v6 分开出节点），SNI/Host 为域名。\n'
+        feature_enabled camo && printf '\n伪装站: https://%s/\n' "${CFG_CAMO_DOMAIN}"
+        feature_enabled reality && printf '\nReality SNI: %s（域名能不能用请导入节点实测）\n' "${CFG_REALITY_TARGET}"
         if feature_enabled cdn; then
-            printf 'CDN 节点: %s:443（优选域名，SNI/Host 为 %s；回源端口 %s）\n' \
+            printf '\nCDN 节点: %s:443（优选域名，SNI/Host 为 %s；回源端口 %s）\n' \
                 "${CFG_CDN_PREFERRED_DOMAIN}" "${CFG_CDN_DOMAIN}" "${CFG_CDN_ORIGIN_PORT}"
         fi
     fi
     if [ "${mode}" = "links" ] || [ "${mode}" = "all" ]; then
+        # 每条链接之间空一行便于逐条分辨/复制（show links 与
+        # 安装/修改完成输出同走此处）；YAML 不受影响。
         printf '\n--- 节点链接 ---%s\n' "${links}"
         if [ -z "${links}" ]; then
             printf '（节点池为空：没有任何出站绑定入站协议。用 singbox set-binding <出站名> <协议列表|all> 绑定后，这里会出现对应节点。）\n'
@@ -8143,8 +7301,11 @@ EOF
         cat <<'EOF'
 
 导入说明:
+
 - Clash Verge: YAML 片段加进配置（Mihomo 需较新版本）。
+
 - v2rayN / Shadowrocket / Anywhere: 导入节点链接（需较新版本）。
+
 - 地址用 IP、SNI 用域名，做链式代理时不用解析入口域名。
 EOF
     fi
@@ -8243,7 +7404,7 @@ service_state() {
     unit_state is-active "$1" '未知'
 }
 
-status_summary() {
+status_summary_lines() {
     printf 'singbox-lite 脚本 %s / sing-box %s\n' \
         "${SCRIPT_VERSION}" "${CFG_VERSION:-未知}"
     local nginx_ver
@@ -8266,7 +7427,7 @@ status_summary() {
     fi
     feature_enabled anytls && printf 'AnyTLS 端口: %s（TLS SNI 为伪装域名）\n' "${CFG_ANYTLS_PORT}"
     feature_enabled ss2022 && printf 'SS2022 端口: %s/TCP+UDP\n' "${CFG_SS_PORT}"
-    # 已禁用功能的域名只是保留待重启用，状态摘要不显示以免误以为在用。
+    # 未启用功能的域名不显示（删除即清，旧版本残留也不误导）。
     if feature_enabled camo && [ -n "${CFG_CAMO_DOMAIN}" ]; then
         printf '伪装域名: %s\n' "${CFG_CAMO_DOMAIN}"
     fi
@@ -8280,7 +7441,7 @@ status_summary() {
         printf '%s: %s\n' "${svc}" "$(service_state "${svc}")"
     done
     # 只显示当前证书组的证书：分主域名合并回同主域名后残留的
-    # 旧 camo-cert.pem（或禁用功能后保留的旧证书）不在当前组
+    # 旧 camo-cert.pem（或删除功能后残留的旧证书）不在当前组
     # 里，显示出来会误以为仍在用/仍续期。
     local cert cert_seen=" " _cert_group _cert_domains _cert_key
     while IFS='|' read -r _cert_group _cert_domains cert _cert_key; do
@@ -8314,6 +7475,11 @@ EOF_CERTS
         || { [ -n "${now6}" ] && [ "${now6}" != "${CFG_PUBLIC_IPV6}" ]; }; then
         warn "公网 IP 已变化（现 IPv4=${now4:-${CFG_PUBLIC_IPV4:-无}} IPv6=${now6:-${CFG_PUBLIC_IPV6:-无}}），DDNS 会更新 DNS，节点链接地址需重新导入（查看现有节点）。"
     fi
+}
+
+status_summary() {
+    # 状态汇总行间空一行便于阅读（内容不变）。
+    status_summary_lines | awk 'NR > 1 { print "" } { print }'
 }
 
 # ---------- 变更事务（备份/回滚） ----------
@@ -9015,8 +8181,8 @@ EOF_GROUPS
 ${current}
 EOF_CUR
         if [ "${belongs}" -eq 0 ]; then
+            # 无影响的内部动作，不打印提醒徒增担心。
             rm -rf "${dir}"
-            log "已清理旧 acme 注册 ${domain}（SAN: ${reg_set}，不再属于当前证书组，避免续期覆盖现证书）。"
         fi
     done <<EOF_DIRS
 ${dirs}
@@ -9528,7 +8694,7 @@ prompt_zones() {
             return 0
         fi
         printf '伪装站与 CDN 选了同一个主域名 %s，分开签证书无意义。\n' "${CFG_ZONE}"
-        printf '  1) 重选伪装主域名\n  2) 改为同一主域名\n  0) 返回\n选择: '
+        printf '  1) 重选伪装主域名\n\n  2) 改为同一主域名\n\n  0) 返回\n选择: '
         local choice=""
         prompt_read choice || return 1
         choice="$(normalize_number "${choice}")"
@@ -9559,7 +8725,7 @@ probe_selected_zones_or_retry() {
             ask_yes_no "继续？（y=改好权限后重新判断或换 Token；n=返回不留文件）" n || yn=$?
             [ "${yn}" -eq 0 ] || return 1
             local choice=""
-            printf '1) 已改好权限，重新判断\n2) 重新输入 Token\n0) 返回\n选择: '
+            printf '  1) 已改好权限，重新判断\n\n  2) 重新输入 Token\n\n  0) 返回\n选择: '
             prompt_read choice || return 1
             choice="$(normalize_number "${choice}")"
             case "${choice}" in
@@ -9600,12 +8766,19 @@ prompt_features_interactive() {
     while :; do
         cat <<'EOF'
 选择要安装的协议（可多选，逗号或空格分隔；默认一个都不选）:
+
   1) reality  VLESS+Reality（SNI 用你输入的域名，不扫描）
+
   2) anytls   AnyTLS（正规证书）
+
   3) hy2      Hysteria2（UDP，正规证书，混淆默认开）
+
   4) cdn      VLESS+WS 套 Cloudflare CDN 回源
+
   5) ss2022   SS2022 入站（入口机可启用；中转站只装它）
+
   6) camo     伪装站（公司内部门户页）
+
   0) 返回
 EOF
         local answer="" picked="" token
@@ -9941,12 +9114,8 @@ apply_cli_install_defaults() {
         case "${wm}" in
             off|none|0)
                 CFG_WARP_ENABLED=0; INSTALL_WARP_PRESET=1 ;;
-            free|zero-trust|manual|zt|teams)
-                [ "${wm}" = "zt" ] && wm="zero-trust"
-                [ "${wm}" = "teams" ] && wm="zero-trust"
+            free)
                 CFG_WARP_ENABLED=1; CFG_WARP_MODE="${wm}"; CFG_WARP_READY=0
-                [ -n "${CLI_WARP_ORG}" ] && CFG_WARP_ORG="${CLI_WARP_ORG}"
-                [ -n "${CLI_WARP_EMAIL}" ] && CFG_WARP_EMAIL="${CLI_WARP_EMAIL}"
                 if [ -n "${CLI_WARP_DOMAINS}" ]; then
                     CFG_WARP_DOMAINS="$(normalize_warp_domains "${CLI_WARP_DOMAINS}" 2>/dev/null || printf '')"
                 fi
@@ -9958,6 +9127,8 @@ apply_cli_install_defaults() {
                     CFG_WARP_ENABLED=0; CFG_WARP_MODE=""
                 fi
                 ;;
+            zero-trust|zt|teams|manual)
+                warn "--warp ${CLI_WARP_MODE}：该模式已在 v2.6.0 取消，只保留免费临时账号，将在下面交互选择 WARP。" ;;
             *) warn "--warp ${CLI_WARP_MODE} 不合法，将在下面交互选择 WARP。" ;;
         esac
     fi
@@ -10243,7 +9414,7 @@ interactive_install_input() {
     else
         prompt_outbounds_interactive || return 1
     fi
-    # 6) 可选 WARP 域名分流（命令行预设则跳过；ZT token 注册前才问）
+    # 6) 可选 WARP 域名分流（命令行预设则跳过）
     if [ "${INSTALL_WARP_PRESET}" -ne 1 ]; then
         prompt_warp_install || return 1
     fi
@@ -10268,7 +9439,7 @@ print_install_summary() {
         fi
     fi
     if [ "${CFG_WARP_ENABLED}" = "1" ]; then
-        log "  WARP: $(warp_mode_display)${CFG_WARP_ORG:+（组织 ${CFG_WARP_ORG}）}，direct 用户分流域名 ${CFG_WARP_DOMAINS}（注册失败不阻断，可后补 rebuild）"
+        log "  WARP: $(warp_mode_display)，direct 用户分流域名 ${CFG_WARP_DOMAINS}（注册失败不阻断，可后补 rebuild）"
     else
         log "  WARP: 不启用"
     fi
@@ -10284,11 +9455,17 @@ install_summary_modify() {
     while :; do
         cat <<'EOF'
 修改哪一项？
+
   1) 协议
+
   2) 端口
+
   3) 域名前缀 / Reality 域名
+
   4) 自定义出站（重新添加，清空已有）
+
   5) WARP
+
   0) 返回汇总
 EOF
         local choice=""
@@ -10335,7 +9512,7 @@ install_summary_and_confirm() {
             if [ "${INSTALL_INTERACTIVE}" -ne 1 ]; then
                 die "${perr}"
             fi
-            printf '  1) 修改端口\n  0) 取消安装\n选择: '
+            printf '  1) 修改端口\n\n  0) 取消安装\n选择: '
             local pchoice=""
             prompt_read pchoice || return 1
             pchoice="$(normalize_number "${pchoice}")"
@@ -10349,7 +9526,7 @@ install_summary_and_confirm() {
             confirm "确认安装？" || return 1
             return 0
         fi
-        printf '  1) 确认安装\n  2) 返回修改\n  0) 取消安装\n选择 [1]: '
+        printf '  1) 确认安装\n\n  2) 返回修改\n\n  0) 取消安装\n选择 [1]: '
         local choice=""
         prompt_read choice || return 1
         choice="$(normalize_number "${choice}")"
@@ -10529,55 +9706,17 @@ install_prevalidate_noninteractive() {
     warp_mode="$(printf '%s' "${warp_mode}" | tr 'A-Z' 'a-z')"
     case "${warp_mode}" in
         ''|off|none|0) ;;
-        free|zero-trust|manual|zt|teams)
+        zero-trust|zt|teams|manual)
+            problems+=("WARP 该模式已在 v2.6.0 取消，只保留免费临时账号，请改用 free") ;;
+        free)
             local warp_domains_in="${CLI_WARP_DOMAINS:-$(input_value WARP_DOMAINS)}"
             if [ -z "${warp_domains_in}" ]; then
                 problems+=("启用 WARP 缺少 --warp-domains / WARP_DOMAINS")
             elif ! (normalize_warp_domains "${warp_domains_in}") >/dev/null 2>&1; then
                 problems+=("WARP 分流域名不合法: ${warp_domains_in}（如 *.example.com,example.org）")
             fi
-            local warp_email_in="${CLI_WARP_EMAIL:-$(input_value WARP_EMAIL)}"
-            if [ -n "${warp_email_in}" ] \
-                && ! validate_email "${warp_email_in}"; then
-                problems+=("WARP_EMAIL 不合法: ${warp_email_in}")
-            fi
-            case "${CLI_WARP_ZT_METHOD:-$(input_value WARP_ZT_METHOD)}" in
-                ''|otp|token|service-token) ;;
-                *) problems+=("WARP_ZT_METHOD 不合法（可选 otp/token/service-token）") ;;
-            esac
-            case "${warp_mode}" in
-                zero-trust|zt|teams)
-                    local warp_org_in
-                    warp_org_in="$(printf '%s' "${CLI_WARP_ORG:-$(input_value WARP_ORG)}" \
-                        | tr 'A-Z' 'a-z')"
-                    warp_org_in="${warp_org_in%.cloudflareaccess.com}"
-                    case "${warp_org_in}" in
-                        '')
-                            problems+=("Zero Trust WARP 缺少 --warp-org / WARP_ORG") ;;
-                        *[!a-z0-9-]*|-*|*-)
-                            problems+=("WARP_ORG 不合法: ${warp_org_in}（小写字母/数字/连字符）") ;;
-                    esac
-                    ;;
-                manual)
-                    local wg_file_in="${CLI_WARP_WG_FILE:-$(input_value WARP_WG_FILE)}"
-                    if [ -n "${wg_file_in}" ]; then
-                        if [ ! -r "${wg_file_in}" ]; then
-                            problems+=("WARP wg-quick 文件读不到: ${wg_file_in}")
-                        else
-                            local wg_tmp
-                            wg_tmp="$(mktemp "${TMPDIR:-/tmp}/singbox-lite-wgcheck.XXXXXX")"
-                            chmod 600 "${wg_tmp}"
-                            if ! warp_parse_wg_quick "${wg_file_in}" \
-                                    "${wg_tmp}" >/dev/null 2>&1; then
-                                problems+=("WARP wg-quick 文件字段校验不通过: ${wg_file_in}（逐字段检查 PrivateKey/Address/Endpoint/Reserved 等）")
-                            fi
-                            rm -f "${wg_tmp}"
-                        fi
-                    fi
-                    ;;
-            esac
             ;;
-        *) problems+=("WARP_MODE 不合法: ${warp_mode}（free/zero-trust/manual/off）") ;;
+        *) problems+=("WARP_MODE 不合法: ${warp_mode}（free/off）") ;;
     esac
     # 出站预校验（名字/文件/JSON/绑定），不等装到一半才发现
     if [ -n "${CLI_OUTBOUND_SPECS+x}" ] && [ "${#CLI_OUTBOUND_SPECS[@]}" -gt 0 ]; then
@@ -10777,7 +9916,7 @@ cmd_install() {
     # WARP 注册放在二进制就位后（WG 密钥优先 sing-box 生成；ZT token
     # 此时才问，避开 60 秒过期）。失败只标记未就绪，不阻断安装。
     if [ "${CFG_WARP_ENABLED}" = "1" ]; then
-        if ! warp_attempt_register "${INSTALL_INTERACTIVE}"; then
+        if ! warp_attempt_register; then
             warn "WARP 注册未成功，安装继续：装好后运行 singbox warp rebuild 重试，或 singbox warp disable 关闭。"
         fi
     fi
@@ -10902,9 +10041,9 @@ DOCTOR_FAIL=0
 doctor_report() {
     # $1 pass|warn|fail, $2 项目, $3 详情
     case "$1" in
-        pass) DOCTOR_PASS=$((DOCTOR_PASS + 1)); printf '✓ %s：%s\n' "$2" "$3" ;;
-        warn) DOCTOR_WARN=$((DOCTOR_WARN + 1)); printf '⚠ %s：%s\n' "$2" "$3" ;;
-        *)    DOCTOR_FAIL=$((DOCTOR_FAIL + 1)); printf '✗ %s：%s\n' "$2" "$3" ;;
+        pass) DOCTOR_PASS=$((DOCTOR_PASS + 1)); printf '✓ %s：%s\n\n' "$2" "$3" ;;
+        warn) DOCTOR_WARN=$((DOCTOR_WARN + 1)); printf '⚠ %s：%s\n\n' "$2" "$3" ;;
+        *)    DOCTOR_FAIL=$((DOCTOR_FAIL + 1)); printf '✗ %s：%s\n\n' "$2" "$3" ;;
     esac
 }
 
@@ -11250,19 +10389,18 @@ doctor_clock() {
 }
 
 doctor_cdn_origin_exposure() {
-    # CDN 回源端口独立时脚本自动放行的是全网规则：任何人可绕过
-    # CDN 直连源站回源端口（仍需秘密 WS 路径+凭据，但失去 CDN
-    # 层防护且暴露源站）。限 CF IP 段需持续维护 CF 网段表
-    # （脚本不自动维护，避免网段过期误伤回源），doctor 警告+
-    # 防火墙提醒/README 明示，由用户在安全组/防火墙手动收紧。
+    # CDN 回源端口已决定全网开放（不维护 Cloudflare IP 段限制，
+    # 网段表过期误伤回源的代价大于收益）；防护靠秘密 WS 路径
+    # +UUID 凭据，非秘密路径只返回伪装站/404。doctor 如实说明，
+    # 不再警告/提示收紧。
     if ! feature_enabled cdn; then
         doctor_report pass "CDN 回源暴露" "未启用 CDN，不需要"
     elif [ "${CFG_CDN_ORIGIN_PORT}" = "${CFG_PORT}" ]; then
         doctor_report pass "CDN 回源暴露" \
-            "回源与主端口 ${CFG_PORT} 共用（该端口本就要服务直连，无法只限 Cloudflare IP 段）"
+            "回源与主端口 ${CFG_PORT} 共用、全网开放；防护靠秘密 WS 路径+UUID 凭据，非秘密路径只返回伪装站/404"
     else
-        doctor_report warn "CDN 回源暴露" \
-            "回源端口 ${CFG_CDN_ORIGIN_PORT}/TCP 独立于主端口，脚本自动放行的是全网规则；建议在云安全组/本机防火墙只放行 Cloudflare 回源 IP 段（https://www.cloudflare.com/ips/），不要全网放行，以免绕过 CDN 直连源站"
+        doctor_report pass "CDN 回源暴露" \
+            "回源端口 ${CFG_CDN_ORIGIN_PORT}/TCP 全网开放（已决定不限制 Cloudflare IP 段）；防护靠秘密 WS 路径+UUID 凭据，非秘密路径只返回伪装站/404"
     fi
 }
 
@@ -11496,10 +10634,10 @@ test_one_node() {
     end="$(date +%s)"; elapsed=$((end - start))
     rm -rf "${dir}"
     if [ -n "${ip}" ]; then
-        printf '✓ %s：通，出口 IP %s，耗时 %ss\n' "${display}" "${ip}" "${elapsed}"
+        printf '✓ %s：通，出口 IP %s，耗时 %ss\n\n' "${display}" "${ip}" "${elapsed}"
         return 0
     fi
-    printf '✗ %s：不通（连接/握手或出口查询失败），耗时 %ss\n' "${display}" "${elapsed}"
+    printf '✗ %s：不通（连接/握手或出口查询失败），耗时 %ss\n\n' "${display}" "${elapsed}"
     return 1
 }
 
@@ -11507,7 +10645,7 @@ test_nodes_run() {
     # 逐个测节点池每个绑定组合（含 v4/v6 变体与 CDN 优选域名）。
     [ -x "${BIN_PATH}" ] || die "找不到 sing-box 二进制 ${BIN_PATH}，无法自测。"
     local total=0 passed=0 proto name display variants variant suffix addr nname
-    printf '节点连通性自测（本机 sing-box 客户端逐个连接，目标为公网 IP 查询服务）\n'
+    printf '节点连通性自测（本机 sing-box 客户端逐个连接，目标为公网 IP 查询服务）\n\n'
     for proto in reality anytls hy2 ss2022; do
         feature_enabled "${proto}" || continue
         case "${proto}" in
@@ -11522,7 +10660,7 @@ test_nodes_run() {
             [ -n "${CFG_PUBLIC_IPV6}" ] && variants="${variants} v6:${CFG_PUBLIC_IPV6}"
             if [ -z "${variants}" ]; then
                 # 无公网 IP 时不拿 127.0.0.1 冒充节点地址测出假通。
-                printf '⚠ %s-%s：无公网 IP 记录，跳过（不测 127.0.0.1；先运行 singbox ddns 或 repair 更新公网 IP）\n' \
+                printf '⚠ %s-%s：无公网 IP 记录，跳过（不测 127.0.0.1；先运行 singbox ddns 或 repair 更新公网 IP）\n\n' \
                     "${display}" "${name}"
                 continue
             fi
@@ -11606,9 +10744,13 @@ menu_logs() {
         cat <<'EOF'
 
 查看日志:
+
   1) sing-box
+
   2) nginx
+
   3) DDNS / 证书续期
+
   0) 返回
 EOF
         printf '选择: '
@@ -11636,7 +10778,9 @@ menu_show_nodes() {
         cat <<'EOF'
 
 查看现有节点:
+
   1) 节点链接
+
   2) Clash YAML
 EOF
         if [ "${CFG_FEATURES}" = "ss2022" ]; then
@@ -11711,7 +10855,7 @@ cmd_add_outbound() {
     if [ "${bindings_given}" -eq 1 ]; then
         bindings="$(normalize_bindings "${bindings}")" \
             || die "绑定协议不合法，已取消添加。"
-        stored_bindings="$(merge_disabled_bindings "${name}" "${bindings}")"
+        stored_bindings="${bindings}"
     fi
     if [ "${exists}" -eq 1 ]; then
         confirm "出站 ${name} 已存在，覆盖它？（凭据保留$([ "${bindings_given}" -eq 1 ] && printf '，绑定改为 %s' "${bindings:-未绑定（仅存储）}" || printf '，绑定保留 %s' "$(bindings_display "${name}")")）" || return 1
@@ -11758,7 +10902,7 @@ cmd_edit_outbound() {
     if [ "${bindings_given}" -eq 1 ]; then
         normalized_bindings="$(normalize_bindings "${bindings}")" \
             || die "绑定协议不合法，已取消。"
-        normalized_bindings="$(merge_disabled_bindings "${name}" "${normalized_bindings}")"
+        
     fi
     log "将编辑中转出站 ${name}: ${otype} -> $(outbound_endpoint_display "${file}")，绑定 $([ "${bindings_given}" -eq 1 ] && printf '%s' "${normalized_bindings:-未绑定（仅存储）}" || bindings_display "${name}")"
     confirm "确认编辑出站 ${name}？（节点凭据保留，只换出站参数$([ "${bindings_given}" -eq 1 ] && printf '与绑定')）" || return 1
@@ -11802,8 +10946,8 @@ cmd_set_binding() {
     fi
     bindings="$(normalize_bindings "${bindings}")" || die "绑定协议不合法，已取消。"
     local stored_bindings
-    stored_bindings="$(merge_disabled_bindings "${name}" "${bindings}")"
-    confirm "确认把出站 ${name} 的绑定改为 ${bindings:-未绑定（仅存储）}？（解绑组合节点消失但凭据保留，新绑组合生成凭据；已禁用协议的旧绑定保留、重新启用恢复，none 连禁用绑定一并清）" || return 1
+    stored_bindings="${bindings}"
+    confirm "确认把出站 ${name} 的绑定改为 ${bindings:-未绑定（仅存储）}？（解绑组合节点消失但凭据保留，新绑组合生成凭据；none 清空绑定仅存储）" || return 1
     begin_change
     install_traps
     gen_credentials "${name}" "${stored_bindings}"
@@ -11902,18 +11046,12 @@ ensure_cf_for_feature() {
 }
 
 prompt_new_feature_bindings() {
-    # $1: 新协议。direct 始终绑全部（含新协议，只补凭据）；
-    # 旧绑定里含该协议的中转出站（禁用期间保留）自动恢复，
-    # 不再询问；其余问绑定哪些中转出站；非交互用 --bind 指定
-    # 中转出站名列表，--bind none / --bind= 表示新协议不绑定
-    # 任何新中转出站（旧绑定恢复不受影响）。
+    # $1: 新协议。direct 始终绑全部（含新协议，生成新凭据）；
+    # 中转出站问绑定哪些（删除协议时绑定已清，不自动恢复旧
+    # 绑定）；非交互用 --bind 指定中转出站名列表，
+    # --bind none / --bind= 表示新协议不绑定任何中转出站。
     local proto="$1" name
     gen_credentials direct
-    for name in $(outbound_names); do
-        if outbound_stored_bound_to "${name}" "${proto}"; then
-            gen_credentials "${name}"
-        fi
-    done
     if [ "${CLI_BIND_SET}" -eq 1 ]; then
         case "$(printf '%s' "${CLI_BIND_FEATURES}" | tr 'A-Z' 'a-z' | tr -d '[:space:]')" in
             ''|none) return 0 ;;
@@ -11938,9 +11076,6 @@ prompt_new_feature_bindings() {
     fi
     if [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ]; then
         for name in $(outbound_names); do
-            if outbound_stored_bound_to "${name}" "${proto}"; then
-                continue
-            fi
             local yn=0
             ask_yes_no "新协议 ${proto} 绑定中转出站 ${name}？" n || yn=$?
             if [ "${yn}" -eq 2 ]; then
@@ -11994,6 +11129,131 @@ enable_new_listener_checks() {
     if feature_enabled hy2 && [ "${old_hy2}" -eq 0 ]; then
         check_port_free "${INTERNAL_HTTP_PORT}" tcp "Hy2 masquerade 内部伪装站"
     fi
+}
+
+
+purge_feature_credentials() {
+    # $1 协议。真删除：清所有出站（含 direct 与孤儿凭据文件）
+    # 该协议的凭据字段，并从存储绑定中移除该协议。
+    local feature="$1" field="" file name
+    case "${feature}" in
+        reality) field="uuid" ;;
+        anytls) field="anytls_password" ;;
+        hy2) field="hy2_password" ;;
+        cdn) field="cdn_uuid" ;;
+        ss2022) field="ss_user_psk" ;;
+        camo) return 0 ;;
+        *) return 0 ;;
+    esac
+    [ -d "${CREDENTIALS_DIR}" ] || return 0
+    # 全局 set -f：glob 须在子 shell 局部开启列文件。
+    local files
+    files="$(set +f; printf '%s\n' "${CREDENTIALS_DIR}"/*.json)"
+    for file in ${files}; do
+        [ -e "${file}" ] || continue
+        name="$(basename "${file}" .json)"
+        jq --arg f "${field}" --arg proto "${feature}" --arg name "${name}" '
+            .[$f] = ""
+            | if $name == "direct" then .bindings = "all"
+              else .bindings = (
+                ((.bindings // "") | split(",") | map(select(. != "" and . != $proto and . != "none"))) as $b
+                | if ($b | length) == 0 then "none" else ($b | join(",")) end)
+              end' "${file}" > "${file}.tmp" || return 1
+        chmod 600 "${file}.tmp"
+        mv "${file}.tmp" "${file}"
+    done
+}
+
+purge_feature_state() {
+    # $1 功能。真删除：清该功能在状态文件中的配置/秘密，
+    # 重新添加时走全新默认/重新输入/新凭据，不恢复旧节点。
+    case "$1" in
+        reality)
+            CFG_REALITY_TARGET=""; CFG_REALITY_UUID=""
+            CFG_REALITY_PRIVATE_KEY=""; CFG_REALITY_PUBLIC_KEY=""
+            CFG_REALITY_SHORT_ID="" ;;
+        anytls)
+            CFG_ANYTLS_PORT="${DEFAULT_ANYTLS_PORT}" ;;
+        hy2)
+            CFG_HY2_OBFS=1; CFG_HY2_OBFS_PASSWORD="" ;;
+        cdn)
+            CFG_CDN_PREFIX=""; CFG_CDN_DOMAIN=""; CFG_CDN_PATH=""
+            CFG_CDN_ORIGIN_PORT=""
+            CFG_CDN_PREFERRED_DOMAIN="${DEFAULT_CDN_PREFERRED_DOMAIN}" ;;
+        ss2022)
+            CFG_SS_PORT=""; CFG_SS_SERVER_PSK=""; CFG_SS_ALLOW_IP="" ;;
+        camo)
+            CFG_CAMO_PREFIX=""; CFG_CAMO_DOMAIN=""
+            CFG_CAMO_COMPANY=""; CFG_CAMO_THEME=""
+            CFG_CAMO_NEWS_DAYS=""; CFG_CAMO_UPTIME=""
+            CFG_CAMO_EMPLOYEES=""; CFG_CAMO_OFFICES=""; CFG_CAMO_EXT=""
+            if ! feature_enabled cdn; then
+                # 无 CDN 时主域名只是为伪装站选的，一并清；
+                # 有 CDN 时主域名归 CDN 保留。
+                CFG_ZONE=""; CFG_ZONE_ID=""
+            fi
+            CFG_CAMO_ZONE=""; CFG_CAMO_ZONE_ID=""
+            CFG_SEPARATE_CAMO_ZONE=0 ;;
+    esac
+}
+
+delete_feature_cf_cleanup() {
+    # $1 功能 $2 被删域名 $3 该域名 zone 名 $4 是否恢复主 zone SSL
+    # $5 是否恢复伪装 zone SSL。真删除的 Cloudflare 清理：
+    # CDN 删 Origin/Cache 规则 + DNS；camo 删 DNS；不再有橙云
+    # 域名时恢复 zone SSL 原值。best-effort：失败警告列手动
+    # 清理项，不阻断本机删除（与卸载清理同口径）。
+    local feature="$1" domain="$2" zone_name="$3"
+    local restore_main_ssl="$4" restore_camo_ssl="$5"
+    local failures="" zone_id="" main_zone_id="" camo_zone_id=""
+    if [ -z "${domain}" ] && [ "${restore_main_ssl}" -ne 1 ] \
+        && [ "${restore_camo_ssl}" -ne 1 ]; then
+        return 0
+    fi
+    if [ -z "${CFG_TOKEN}" ]; then
+        warn "无 Cloudflare Token，跳过 Cloudflare 清理。请手动清理: ${domain:+DNS 记录 ${domain}；}$([ "${feature}" = "cdn" ] && printf 'Origin/Cache 规则 singbox_lite_cdn_origin_*/singbox_lite_cdn_cache_*；')zone SSL 原值 主=${CFG_SSL_ORIGINAL:-未改} 伪装=${CFG_CAMO_SSL_ORIGINAL:-未改}。"
+        return 0
+    fi
+    if [ -n "${zone_name}" ]; then
+        zone_id="$( (cf_zone_id_for "${zone_name}") 2>/dev/null )" || zone_id=""
+        [ -n "${zone_id}" ] || failures="${failures} 域名${domain}的zone查询"
+    fi
+    if [ "${feature}" = "cdn" ] && [ -n "${zone_id}" ]; then
+        ( cf_remove_cdn_rules "${zone_id}" ) \
+            || failures="${failures} Origin/Cache规则删除"
+    fi
+    if [ -n "${domain}" ] && [ -n "${zone_id}" ]; then
+        ( cf_delete_domain_records "${zone_id}" "${domain}" ) \
+            || failures="${failures} DNS记录${domain}"
+    elif [ -n "${domain}" ]; then
+        failures="${failures} DNS记录${domain}"
+    fi
+    if [ "${restore_main_ssl}" -eq 1 ] && [ "${CFG_SSL_CHANGED}" = "1" ]; then
+        if [ -n "${CFG_ZONE}" ]; then
+            main_zone_id="$( (cf_zone_id_for "${CFG_ZONE}") 2>/dev/null )" || main_zone_id=""
+        fi
+        if [ -n "${main_zone_id}" ] \
+            && ( cf_restore_ssl_mode "${main_zone_id}" main ); then
+            CFG_SSL_CHANGED=0; CFG_SSL_ORIGINAL=""
+        else
+            failures="${failures} 主域名SSL恢复(${CFG_SSL_ORIGINAL})"
+        fi
+    fi
+    if [ "${restore_camo_ssl}" -eq 1 ] && [ "${CFG_CAMO_SSL_CHANGED}" = "1" ]; then
+        if [ -n "${CFG_CAMO_ZONE}" ]; then
+            camo_zone_id="$( (cf_zone_id_for "${CFG_CAMO_ZONE}") 2>/dev/null )" || camo_zone_id=""
+        fi
+        if [ -n "${camo_zone_id}" ] \
+            && ( cf_restore_ssl_mode "${camo_zone_id}" camo ); then
+            CFG_CAMO_SSL_CHANGED=0; CFG_CAMO_SSL_ORIGINAL=""
+        else
+            failures="${failures} 伪装域名SSL恢复(${CFG_CAMO_SSL_ORIGINAL})"
+        fi
+    fi
+    if [ -n "${failures}" ]; then
+        warn "Cloudflare 清理部分失败（Token 可能已失效/权限不足/网络不通），本机删除继续。需手动清理:${failures}。${domain:+DNS 域名: ${domain}；}$([ "${feature}" = "cdn" ] && printf '规则 ref: singbox_lite_cdn_origin_*、singbox_lite_cdn_cache_*。')"
+    fi
+    return 0
 }
 
 cmd_enable() {
@@ -12167,15 +11427,23 @@ cmd_enable() {
 }
 
 cmd_disable() {
+    # 真删除协议/功能（v2.6.0 起不再是禁用保留）：确认后彻底
+    # 删除其配置/凭据/绑定/节点，DNS/规则清理，证书按剩余
+    # 域名精确重签或清理，无反悔；需要时用 enable 重新添加
+    # （全新凭据/新节点，客户端须重新导入）。
     require_installed
     local feature="${1:-}"
-    [ -n "${feature}" ] || die "用法: $0 disable <reality|anytls|hy2|cdn|ss2022|camo>"
+    [ -n "${feature}" ] || die "用法: $0 disable <reality|anytls|hy2|cdn|ss2022|camo>（真删除，无反悔）"
     feature="$(printf '%s' "${feature}" | tr 'A-Z' 'a-z')"
+    case "${feature}" in
+        reality|anytls|hy2|cdn|ss2022|camo) ;;
+        *) die "未知功能: ${feature}（可选 reality/anytls/hy2/cdn/ss2022/camo）。" ;;
+    esac
     feature_enabled "${feature}" \
-        || die "功能 ${feature} 当前未启用。当前功能: ${CFG_FEATURES}"
+        || die "功能 ${feature} 当前未启用（已删除或从未添加）。当前功能: ${CFG_FEATURES}"
     if [ "${feature}" = "camo" ] \
         && { feature_enabled anytls || feature_enabled hy2; }; then
-        die "anytls/hy2 的 TLS 用伪装域名，不能单独禁用 camo。先禁用 anytls 与 hy2，或用 uninstall。"
+        die "anytls/hy2 的 TLS 用伪装域名，不能单独删除 camo。先删除 anytls 与 hy2，或用 uninstall。"
     fi
     local remaining
     remaining="$(printf '%s' ",${CFG_FEATURES}," \
@@ -12185,13 +11453,36 @@ cmd_disable() {
         case ",${remaining}," in *",${f},"*) has_proto=1 ;; esac
     done
     [ "${has_proto}" -eq 1 ] \
-        || die "不能禁用最后一个协议（只剩伪装站不算）。要全部移除请用 uninstall。"
-    # 证书组是否随禁用变化、剩余组是否需要重签/重新注册：
-    # 同主域名 camo+cdn 合并证书禁用其一后，现有证书 SAN 是
-    # 超集（doctor 判不精确）、旧合并注册 alt 残留被禁用域名，
-    # 只 cleanup 删注册会让续期/doctor 持续失败。须为剩余
-    # 域名重签（或复用备份的精确证书）并重新注册 acme。
-    # 分主域名禁用其一时剩余组证书/注册仍精确，只 cleanup。
+        || die "不能删除最后一个协议（只剩伪装站不算）。要全部移除请用 uninstall。"
+    # 删除前捕获 Cloudflare 清理信息（域名/zone/SSL 恢复口径）：
+    # cdn 删其 DNS+Origin/Cache 规则；camo 删其 DNS；
+    # 删后该 zone 不再有橙云域名时恢复 SSL 原值。
+    local del_domain="" del_zone="" restore_main_ssl=0 restore_camo_ssl=0
+    case "${feature}" in
+        cdn)
+            del_domain="${CFG_CDN_DOMAIN}"; del_zone="${CFG_ZONE}"
+            # 同主域名 camo 还在则主 zone 仍有橙云，不恢复；
+            # camo 分主域名或无 camo 时主 zone 无橙云域名，恢复。
+            if ! feature_enabled camo || separate_camo_zone_retained; then
+                restore_main_ssl=1
+            fi
+            ;;
+        camo)
+            del_domain="${CFG_CAMO_DOMAIN}"
+            if separate_camo_zone_retained; then
+                del_zone="${CFG_CAMO_ZONE}"; restore_camo_ssl=1
+            else
+                del_zone="${CFG_ZONE}"
+                feature_enabled cdn || restore_main_ssl=1
+            fi
+            ;;
+    esac
+    # 证书组是否随删除变化、剩余组是否需要重签/重新注册：
+    # 同主域名 camo+cdn 合并证书删其一后，现有证书 SAN 是
+    # 超集，须为剩余域名重签（或复用备份的精确证书）并重新
+    # 注册 acme；分主域名删其一时剩余组仍精确，只 cleanup
+    # 并删被删组的证书文件；删到无证书功能时清理全部注册
+    # 与证书文件（证书备份池保留，避免重复签发计 LE 限流）。
     local old_groups new_groups saved_features need_cert_fix=0
     old_groups="$(cert_groups)"
     saved_features="${CFG_FEATURES}"
@@ -12202,25 +11493,40 @@ cmd_disable() {
         need_cert_fix=1
     fi
     CFG_FEATURES="${saved_features}"
-    local cert_note="证书保留"
-    [ "${need_cert_fix}" -eq 1 ] \
-        && cert_note="剩余域名证书将重签或复用备份精确证书并重新注册续期（可能计入 Let's Encrypt 限流）"
-    confirm "确认禁用功能 ${feature}？（凭据/绑定/DNS 保留，重新 enable 恢复原节点；${cert_note}）" || return 1
+    local cert_note="不涉及证书"
+    if [ "${need_cert_fix}" -eq 1 ]; then
+        cert_note="剩余域名证书将重签或复用备份精确证书并重新注册续期（可能计入 Let's Encrypt 限流）"
+    elif [ "${old_groups}" != "${new_groups}" ]; then
+        cert_note="被删功能的证书文件清理（证书备份池保留）"
+    fi
+    local cf_note=""
+    [ -n "${del_domain}" ] && cf_note="；删除 DNS 记录 ${del_domain}$([ "${feature}" = "cdn" ] && printf ' 与 Origin/Cache 规则')"
+    confirm "确认彻底删除功能 ${feature}？（其配置/凭据/绑定/节点全部删除、无反悔，重新添加是全新凭据、客户端须重新导入${cf_note}；${cert_note}）" || return 1
     begin_change
     install_traps
     CFG_FEATURES="$(normalize_features "${remaining}")"
+    delete_feature_cf_cleanup "${feature}" "${del_domain}" "${del_zone}" \
+        "${restore_main_ssl}" "${restore_camo_ssl}"
+    purge_feature_credentials "${feature}"
+    purge_feature_state "${feature}"
     if [ "${need_cert_fix}" -eq 1 ]; then
-        # 为剩余域名重签/复用精确证书 + 重新注册 acme；
-        # issue_certs 末尾会清理旧合并注册（事务内，失败回滚）。
         ensure_acme
         issue_certs
     else
-        # 证书组随禁用缩小：清理不再属于当前组的旧 acme 注册
-        # （事务内，finish 失败回滚会恢复 acme 快照）。
         cleanup_stale_acme_registrations
     fi
+    # 删不再属于当前证书组的证书文件（合并证书剩余组共用
+    # CERT_PATH 时保留；备份池不在此列）。
+    local keep_certs=" " _g _d _cert _key
+    while IFS='|' read -r _g _d _cert _key; do
+        [ -n "${_cert}" ] && keep_certs="${keep_certs}${_cert} ${_key} "
+    done <<EOF_KEEP
+$(cert_groups)
+EOF_KEEP
+    case "${keep_certs}" in *" ${CERT_PATH} "*) ;; *) rm -f "${CERT_PATH}" "${KEY_PATH}" ;; esac
+    case "${keep_certs}" in *" ${CAMO_CERT_PATH} "*) ;; *) rm -f "${CAMO_CERT_PATH}" "${CAMO_KEY_PATH}" ;; esac
     finish_change
-    log "功能 ${feature} 已禁用。当前功能: ${CFG_FEATURES}（凭据/绑定/DNS 保留）"
+    log "功能 ${feature} 已彻底删除。当前功能: ${CFG_FEATURES}（配置/凭据/绑定/节点已清；重新添加用 enable，将生成全新凭据）"
     print_client_info
 }
 
@@ -13094,6 +12400,12 @@ migrate_state() {
     # NODE_DOMAIN 在此废弃并提示。
     read_env_file
     migrate_legacy_node_domain
+    if [ "${CFG_WARP_ENABLED}" = "1" ]; then
+        case "${CFG_WARP_MODE}" in
+            zero-trust|manual)
+                warn "WARP 该模式已在 v2.6.0 取消，存量状态未迁移、WARP 未生效（direct 全部直连）：运行 singbox warp rebuild 改免费临时账号重新注册（分流域名保留），或 singbox warp disable 关闭。" ;;
+        esac
+    fi
     write_env_file || die "状态迁移写入失败（见上）。"
     warn "脚本已更新：如需应用新架构（AnyTLS 独立端口 ${CFG_ANYTLS_PORT}、TLS 改伪装域名），请运行 singbox repair 或在修改菜单做一次变更，之后重新导入 AnyTLS/Hy2 节点。"
 }
@@ -13872,16 +13184,27 @@ menu_modify() {
         cat <<'EOF'
 
 修改:
+
   1) 增删协议
+
   2) 出站管理（添加多条/编辑/删除/改绑定）
+
   3) 改主端口 / AnyTLS 端口
+
   4) 改 CDN 回源端口 / 优选域名
+
   5) 改 Reality 域名
+
   6) 改伪装/CDN 名称或主域名
+
   7) 更换 Cloudflare API Token
+
   8) 重置凭据（含 CDN 秘密路径）
+
   9) 改节点名前缀
+
  10) WARP 域名分流（开关/改域名/换模式/重建）
+
   0) 返回
 EOF
         local choice="" answer=""
@@ -13904,7 +13227,7 @@ EOF
                     "$(feature_enabled ss2022 && printf ' [已启用]')"
                 printf '  6) camo（伪装站 https://%s/）%s\n' "${CFG_CAMO_DOMAIN:-未定}" \
                     "$(feature_enabled camo && printf ' [已启用]')"
-                printf '输入协议编号切换启用/禁用（未启用选=启用，已启用选=禁用；0 返回）: '
+                printf '输入协议编号增删（未启用选=添加，已启用选=彻底删除、无反悔；0 返回）: '
                 prompt_read answer || continue
                 local feat=""
                 case "$(printf '%s' "${answer}" | tr -d '[:space:]')" in
@@ -13926,17 +13249,28 @@ EOF
                     ob_names+=("${ob_name}")
                 done
                 if [ "${#ob_names[@]}" -gt 0 ]; then
-                    printf '中转出站编号: '
+                    printf '中转出站编号:\n'
                     local ob_i
                     for ob_i in "${!ob_names[@]}"; do
-                        printf '%d=%s ' "$((ob_i + 1))" "${ob_names[${ob_i}]}"
+                        printf '\n%3d) %s\n' "$((ob_i + 1))" "${ob_names[${ob_i}]}"
                     done
                     printf '\n'
                 fi
                 cat <<'EOF'
-  1) 添加出站  2) 编辑出站  3) 删除出站  4) 改绑定（仅中转出站）  0) 返回
+  1) 添加出站
+
+  2) 编辑出站
+
+  3) 删除出站
+
+  4) 改绑定（仅中转出站）
+
+  0) 返回
+
   添加/编辑可输入节点链接（ss/socks/http/vless/vmess/trojan/hy2/tuic/anytls）
+
   或 outbound JSON 文件路径 / 直接粘贴 JSON。
+
   direct 始终绑全部协议；中转出站添加时可回车不绑定（仅存储），改绑定回车/none 清空。
 EOF
                 printf '选择: '
@@ -13983,7 +13317,7 @@ EOF
                 esac
                 ;;
             3)
-                printf '1) 改主端口（当前 %s）  2) 改 AnyTLS 端口（当前 %s）  0) 返回: ' \
+                printf '  1) 改主端口（当前 %s）\n\n  2) 改 AnyTLS 端口（当前 %s）\n\n  0) 返回\n选择: ' \
                     "${CFG_PORT}" "${CFG_ANYTLS_PORT}"
                 prompt_read answer || continue
                 if [ "${answer}" = "1" ]; then
@@ -13999,7 +13333,7 @@ EOF
                 fi
                 ;;
             4)
-                printf '1) 改回源端口（当前 %s）  2) 改优选域名（当前 %s）  0) 返回: ' \
+                printf '  1) 改回源端口（当前 %s）\n\n  2) 改优选域名（当前 %s）\n\n  0) 返回\n选择: ' \
                     "${CFG_CDN_ORIGIN_PORT:-未启用}" "${CFG_CDN_PREFERRED_DOMAIN}"
                 prompt_read answer || continue
                 if [ "${answer}" = "1" ]; then
@@ -14021,7 +13355,7 @@ EOF
                     && menu_run cmd_set_reality_domain "${answer}"
                 ;;
             6)
-                printf '改哪个？1) camo（当前 %s） 2) cdn（当前 %s） 0) 返回: ' \
+                printf '改哪个？\n\n  1) camo（当前 %s）\n\n  2) cdn（当前 %s）\n\n  0) 返回\n选择: ' \
                     "${CFG_CAMO_DOMAIN:-无}" "${CFG_CDN_DOMAIN:-无}"
                 prompt_read answer || continue
                 case "${answer}" in
@@ -14041,7 +13375,7 @@ EOF
                 ;;
             7) menu_run cmd_set_token ;;
             8)
-                printf '重置范围: 1) reality 2) anytls 3) hy2 4) cdn 5) ss2022 6) cdn-path 7) all [7]（0 返回）: '
+                printf '重置范围:\n\n  1) reality\n\n  2) anytls\n\n  3) hy2\n\n  4) cdn\n\n  5) ss2022\n\n  6) cdn-path\n\n  7) all（默认）\n\n  0) 返回\n选择 [7]: '
                 prompt_read answer || continue
                 case "${answer}" in
                     1) answer="reality" ;; 2) answer="anytls" ;;
@@ -14080,17 +13414,27 @@ menu_installed() {
             read_env_file soft 2>/dev/null \
                 || { log "状态文件已变化/版本不兼容，请退出后重新运行 singbox。"; return 0; }
         fi
-        printf '\n'
-        status_summary
+        # 首页只留简短一行（版本+协议），完整状态汇总点
+        # 「查看脚本设置/状态」再显示，不进菜单就刷一大段。
+        printf '\nsingbox-lite %s，协议: %s\n' \
+            "${SCRIPT_VERSION}" "${CFG_FEATURES}"
         cat <<'EOF'
-
   1) 查看现有节点
+
   2) 更新
+
   3) 修改
+
   4) 卸载
+
   5) 健康自检（doctor）
+
   6) 节点连通性自测
+
   7) 查看日志
+
+  8) 查看脚本设置/状态
+
   0) 退出
 EOF
         local choice=""
@@ -14108,6 +13452,7 @@ EOF
             5) doctor_run || true ;;
             6) test_nodes_run || true ;;
             7) menu_logs || true ;;
+            8) printf '\n'; status_summary ;;
             0|'') return 0 ;;
             *) printf '输入不合法，请重选。\n' ;;
         esac
@@ -14121,7 +13466,9 @@ menu_partial() {
     while :; do
         cat <<'EOF'
   1) 修复（按保存状态补完）
+
   2) 卸载清理（清干净后重新安装）
+
   0) 退出
 EOF
         local choice=""
@@ -14151,8 +13498,7 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
                        [--anytls-port 端口] [--cdn-origin-port 端口|random]
                        [--outbound name=file:reality,anytls]
                        [--node-name-prefix 前缀|none]
-                       [--warp free|zero-trust|manual|off --warp-domains 域名列表
-                        --warp-org 组织名 --warp-email 邮箱] [--yes]
+                       [--warp free|off --warp-domains 域名列表] [--yes]
                                         （--outbound 不写绑定 = 仅存储不绑定）
                                         安装（默认协议全不选，至少选一个协议）
   ./install.sh install-relay [端口] [--yes]
@@ -14177,17 +13523,17 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
   ./install.sh update-script [--yes]    更新脚本本身（${DEFAULT_UPDATE_URL}）
   ./install.sh uninstall [--yes] [--delete-dns] [--keep-cert|--full]
                                         默认普通卸载（保留证书备份）；--full 全量卸载连证书备份/acme 数据一起删；
-                                        --delete-dns 按保留域名标记清 DNS/规则/SSL（禁用证书功能后仍有效），
+                                        --delete-dns 按保留域名标记清 DNS/规则/SSL（旧版本禁用保留的域名仍有效），
                                         Token 失效时降级只清本地并列手动清理清单
   ./install.sh enable <功能> [--bind 出站名列表|none] [--yes]
-  ./install.sh disable <功能> [--yes]   凭据/绑定/DNS/证书保留
+  ./install.sh disable <功能> [--yes]   真删除：配置/凭据/绑定/节点全清、无反悔（delete 同效）
   ./install.sh add-outbound <name> <文件|节点链接> [--bind reality,anytls|all|none] [--yes]
                                         新出站不带 --bind 时交互问绑定（回车不绑）、--yes 默认仅存储；覆盖已有不带 --bind 保留原绑定
   ./install.sh edit-outbound <name> <文件|节点链接> [--bind ...|none] [--yes]
                                         不带 --bind 保留原绑定；--bind none 清空
   ./install.sh set-binding <name> [reality,anytls|all|none] [--bind ...] [--yes]
                                         仅中转出站；none 清空绑定仅存储；不带绑定参数交互询问，
-                                        非交互报错（不擅自清空）；已禁用协议旧绑定保留、重启用恢复；
+                                        非交互报错（不擅自清空）；删除协议即清其绑定；
                                         零绑定出站仅存储不进 sing-box 配置
                                         outbound JSON 含 detour/tls.insecure/*_path/私网 server/未知字段时
                                         须确认：交互逐项问，非交互 --yes 视为确认，无 --yes 拒绝
@@ -14203,17 +13549,13 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
   ./install.sh reset-credentials [协议|cdn-path|all] [出站名] [--yes]
                                         带出站名只重置该出站凭据；不带才连带轮换共享密钥
                                         （Reality 密钥对/Hy2 混淆/SS2022 服务器 PSK）
-  ./install.sh warp enable [--mode free|zero-trust|manual] [--org 组织名]
-                       [--email 邮箱] [--domains '*.example.com,example.org']
-                       [--wg-file 文件] [--yes]
-                                        启用 WARP 域名分流（默认关；ZT 输组织名+
-                                        邮箱收验证码，IdP 组织改粘贴 token/服务令牌）
+  ./install.sh warp enable [--domains *.example.com,...] [--yes]
+                                        启用 WARP（免费临时账号自动注册，傻瓜版唯一模式）
   ./install.sh warp disable [--yes]     关闭 WARP（凭据保留，卸载时删）
   ./install.sh warp set-domains <域名列表> [--yes]
-  ./install.sh warp rebuild [--org 组织名] [--email 邮箱] [--yes]
-                                        重新注册 WARP（别名 re-register；免费版新密钥
-                                        注册新账号，ZT 重新走邮箱验证码；失败保留旧配置
-                                        不中断服务）
+  ./install.sh warp rebuild [--yes]    重新注册 WARP（别名 re-register；新密钥
+                                        注册新临时账号；存量 Zero Trust/manual
+                                        状态由此迁移为免费版；失败保留旧配置）
   ./install.sh warp status              WARP 开关/模式/域名数/就绪状态
   ./install.sh set-node-name-prefix [前缀|auto|none] [--yes]
                                         不给参数/none = 清空；auto = 按公网 IP
@@ -14227,9 +13569,7 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
   REALITY_DOMAIN / PUBLIC_IPV4 / PUBLIC_IPV6
   NODE_NAME_PREFIX（未给则安装时自动生成国家-公司名首词；none = 无前缀）
   SS_PORT / SS_ALLOW_IP / HY2_OBFS（默认 1）/ ACME_EMAIL / FIREWALL_AUTO
-  WARP_MODE（free|zero-trust|manual|off，默认 off）/ WARP_DOMAINS
-  WARP_ORG / WARP_EMAIL（ZT 组织名与验证码邮箱）/ WARP_WG_FILE
-  WARP_ZT_TOKEN / WARP_ACCESS_CLIENT_ID+SECRET（ZT 非交互备选，只走环境变量）
+  WARP_MODE（free|off，默认 off）/ WARP_DOMAINS
 EOF
 }
 
@@ -14285,21 +13625,21 @@ cli_validate_opts() {
     local effective="$1" sub="${2:-}" allowed="" opt
     case "${effective}" in
         install)
-            allowed=" --with --port --anytls-port --cdn-origin-port --node-name-prefix --outbound --warp --org --warp-org --email --warp-email --domains --warp-domains --wg-file --zt-method --firewall-auto --yes " ;;
+            allowed=" --with --port --anytls-port --cdn-origin-port --node-name-prefix --outbound --warp --domains --warp-domains --firewall-auto --yes " ;;
         install-relay) allowed=" --yes " ;;
         update) allowed=" --all --yes " ;;
         update-all|update-script|update-nginx|repair) allowed=" --yes " ;;
         uninstall) allowed=" --yes --delete-dns --keep-cert --full " ;;
         enable) allowed=" --bind --anytls-port --cdn-origin-port --yes " ;;
         add-outbound|edit-outbound|set-binding) allowed=" --bind --yes " ;;
-        disable|remove-outbound|set-port|set-anytls-port|\
+        disable|delete|remove-outbound|set-port|set-anytls-port|\
         set-cdn-origin-port|set-cdn-preferred-domain|set-reality-domain|\
         set-domain|set-token|reset-credentials|set-node-name-prefix)
             allowed=" --yes " ;;
         warp)
             case "${sub}" in
                 enable|rebuild|re-register)
-                    allowed=" --mode --org --warp-org --email --warp-email --domains --warp-domains --wg-file --zt-method --yes " ;;
+                    allowed=" --mode --domains --warp-domains --yes " ;;
                 disable|set-domains) allowed=" --yes " ;;
                 *) allowed=" " ;;
             esac
@@ -14390,7 +13730,7 @@ main() {
                 if [ $# -ge 2 ]; then
                     case "$2" in --*) ;; *) shift; cmd_arg2="$1" ;; esac
                 fi ;;
-            remove-outbound|enable|disable|set-port|set-anytls-port|set-cdn-origin-port|\
+            remove-outbound|enable|disable|delete|set-port|set-anytls-port|set-cdn-origin-port|\
             set-cdn-preferred-domain|set-reality-domain)
                 cli_set_cmd "$1"
                 cmd="$1"; shift
@@ -14480,35 +13820,17 @@ main() {
                 cli_check_value --outbound "${1#--outbound=}"
                 CLI_OUTBOUND_SPECS+=("${1#--outbound=}") ;;
             --warp) cli_seen_opt --warp; shift
-                [ $# -gt 0 ] || die "用法: --warp free|zero-trust|manual|off"
+                [ $# -gt 0 ] || die "用法: --warp free|off"
                 cli_check_value --warp "$1"; CLI_WARP_MODE="$1" ;;
             --warp=*) cli_seen_opt --warp
                 cli_check_value --warp "${1#--warp=}"
                 CLI_WARP_MODE="${1#--warp=}" ;;
             --mode) cli_seen_opt --mode; shift
-                [ $# -gt 0 ] || die "用法: --mode free|zero-trust|manual"
+                [ $# -gt 0 ] || die "用法: --mode free"
                 cli_check_value --mode "$1"; CLI_WARP_MODE="$1" ;;
             --mode=*) cli_seen_opt --mode
                 cli_check_value --mode "${1#--mode=}"
                 CLI_WARP_MODE="${1#--mode=}" ;;
-            --org|--warp-org) cli_seen_opt "$1"; local opt_name="$1"; shift
-                [ $# -gt 0 ] || die "用法: --org <组织名>"
-                cli_check_value "${opt_name}" "$1"; CLI_WARP_ORG="$1" ;;
-            --org=*) cli_seen_opt --org
-                cli_check_value --org "${1#--org=}"
-                CLI_WARP_ORG="${1#--org=}" ;;
-            --warp-org=*) cli_seen_opt --warp-org
-                cli_check_value --warp-org "${1#--warp-org=}"
-                CLI_WARP_ORG="${1#--warp-org=}" ;;
-            --email|--warp-email) cli_seen_opt "$1"; local opt_name="$1"; shift
-                [ $# -gt 0 ] || die "用法: --email <邮箱>"
-                cli_check_value "${opt_name}" "$1"; CLI_WARP_EMAIL="$1" ;;
-            --email=*) cli_seen_opt --email
-                cli_check_value --email "${1#--email=}"
-                CLI_WARP_EMAIL="${1#--email=}" ;;
-            --warp-email=*) cli_seen_opt --warp-email
-                cli_check_value --warp-email "${1#--warp-email=}"
-                CLI_WARP_EMAIL="${1#--warp-email=}" ;;
             --domains|--warp-domains) cli_seen_opt "$1"; local opt_name="$1"; shift
                 [ $# -gt 0 ] || die "用法: --domains '*.example.com,example.org'"
                 cli_check_value "${opt_name}" "$1"; CLI_WARP_DOMAINS="$1" ;;
@@ -14518,18 +13840,7 @@ main() {
             --warp-domains=*) cli_seen_opt --warp-domains
                 cli_check_value --warp-domains "${1#--warp-domains=}"
                 CLI_WARP_DOMAINS="${1#--warp-domains=}" ;;
-            --wg-file) cli_seen_opt --wg-file; shift
-                [ $# -gt 0 ] || die "用法: --wg-file <wg-quick配置文件>"
-                cli_check_value --wg-file "$1"; CLI_WARP_WG_FILE="$1" ;;
-            --wg-file=*) cli_seen_opt --wg-file
-                cli_check_value --wg-file "${1#--wg-file=}"
-                CLI_WARP_WG_FILE="${1#--wg-file=}" ;;
-            --zt-method) cli_seen_opt --zt-method; shift
-                [ $# -gt 0 ] || die "用法: --zt-method otp|token|service-token"
-                cli_check_value --zt-method "$1"; CLI_WARP_ZT_METHOD="$1" ;;
-            --zt-method=*) cli_seen_opt --zt-method
-                cli_check_value --zt-method "${1#--zt-method=}"
-                CLI_WARP_ZT_METHOD="${1#--zt-method=}" ;;
+
             --firewall-auto) cli_seen_opt --firewall-auto; FIREWALL_AUTO_CLI=1 ;;
             --yes|-y) cli_seen_opt --yes repeatable; ASSUME_YES=1 ;;
             --all) cli_seen_opt --all; UPDATE_ALL=1 ;;
@@ -14619,7 +13930,7 @@ main() {
         test-nodes) cmd_test_nodes ;;
         logs) cmd_logs "${cmd_arg:-singbox}" "${cmd_arg2:-50}" ;;
         enable) cmd_enable "${cmd_arg}" ;;
-        disable) cmd_disable "${cmd_arg}" ;;
+        disable|delete) cmd_disable "${cmd_arg}" ;;
         add-outbound) cmd_add_outbound "${cmd_arg}" "${cmd_arg2}" ;;
         edit-outbound) cmd_edit_outbound "${cmd_arg}" "${cmd_arg2}" ;;
         set-binding)
