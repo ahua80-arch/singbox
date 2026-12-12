@@ -951,8 +951,8 @@ sing-box 更新中断 trap 回滚旧二进制/配置并清理
 v2.5.8 小修（规则集比对归一化加 jq 键排序，键序不同不误判并发冲突；归一化异常判不等，不再双 null 误判相等），
 本地单元/mock 测试 679 项全过。
 
-v2.4.3（RC）双机实测通过（v2.5.8 的修复尚未上
-测试机复验，部署后建议跑 doctor/test-nodes 确认）：真双机中转（AnyTLS/Hy2 经中转机出口
+v2.4.3（RC）双机实测通过；v2.5.8 已部署入口机，
+doctor/test-nodes 正常（v2.5.x 修复未做双机全量复验）：真双机中转（AnyTLS/Hy2 经中转机出口
 IP 正确、跨机 UDP 通、两台互绑）、全出站类型流量（脚本建
 Reality/SS2022 节点 + 模拟入站 AnyTLS/Hy2/Trojan/VMess/VLESS-WS/
 TUIC/SOCKS/HTTP，逐个作上游出站出口 IP 正确）、WARP 免费版真实
