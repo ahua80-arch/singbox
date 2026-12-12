@@ -4,7 +4,7 @@
 Origin Rule 与 ACME DNS-01 证书签发。一台入口机可同时跑多个协议，
 节点按「协议 × 出站」组合生成，用哪个节点就是哪个出站（直连或经中转 VPS）。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.3.8
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.3.9
 - 支持系统：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
 - 不使用 Docker，不带面板；装好后用快捷命令 `singbox` 管理
 - 模型是要么安装、要么卸载：没有备份/恢复、订阅链接、流量统计、
@@ -29,7 +29,10 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
    只剩伪装域名 + CDN 域名（不装 CDN 就一个）。
 4. 多选要装的协议：**默认全不选**，至少选一个协议（只选伪装站不算）。
    选 AnyTLS / Hy2 会自动带上伪装站（其 TLS 用伪装域名，网页常开）。
-5. 伪装 / CDN 名称只输前缀（如 `www`），脚本自动拼接所选域名；
+5. 伪装 / CDN 名称只输前缀，脚本自动拼接所选域名。伪装站先抽取
+   伪装公司名（如 Harborlight Technologies），前缀默认公司名首词
+   小写（`harborlight`，完整域名 `harborlight.<主域名>`），回车接受
+   或输入自定义（改前缀不影响公司名）；CDN 前缀默认 `cdn`。
    Reality 域名由用户完整输入；AnyTLS 独立端口默认 8443。
 6. 节点名前缀选项式询问：`1` 自动生成「国家代码-公司名首词」
    （如 `SG-ZENIX`，节点名 `SG-ZENIX-AnyTLS-direct-v4`，显示探测
@@ -80,7 +83,9 @@ bash install.sh install --yes \
 `--anytls-port`（默认 8443）、`--cdn-origin-port`、
 `--cdn-preferred-domain`、`--node-name-prefix`、
 `--public-ipv4/--public-ipv6`、`--firewall-auto`、`--ss-port`、
-`--ss-allow-ip`。完整列表见 `bash install.sh --help`。
+`--ss-allow-ip`。完整列表见 `bash install.sh --help`。非交互未给
+`CAMO_PREFIX`（也未给 `CAMO_DOMAIN`）时，伪装前缀同样默认伪装
+公司名首词小写；给了则用给定的。
 
 ## 协议与端口
 
@@ -253,6 +258,9 @@ CDN 前缀或主域名、换 Cloudflare Token（验证通过才替换）、重�
   同样选项式（`1` 自动生成 / `2` 自定义 / `3` 无前缀 / `0` 返回）；
   命令行 `singbox set-node-name-prefix auto|none|自定义` 不变，
   不给参数即清空；首尾连字符/空格自动去掉
+- 伪装域名前缀默认与伪装公司名同步（公司名首词小写，如
+  Harborlight Technologies -> `harborlight`）；存量安装不改域名/公司，
+  `set-domain camo` / 修改菜单改伪装前缀时会提示同步前缀，不强制。
   （不会出现双连字符）。状态摘要显示当前前缀。
 - `singbox status` 独立输出状态摘要（与菜单顶部一致，非交互可用）；
   `repair` / `ddns` / `renew-cert` 亦可命令行直接跑，见 `--help`。

@@ -24,7 +24,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="2.3.8"
+SCRIPT_VERSION="2.3.9"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -1415,7 +1415,7 @@ validate_cfg_domains() {
     fi
     if feature_enabled camo; then
         [ -n "${CFG_CAMO_DOMAIN}" ] \
-            || die "伪装域名缺失（anytls/hy2 的 TLS 也用它）：给 CAMO_PREFIX（如 www）或 CAMO_DOMAIN。"
+            || die "伪装域名缺失（anytls/hy2 的 TLS 也用它）：给 CAMO_PREFIX（不给则默认伪装公司名首词）或 CAMO_DOMAIN。"
         domain_in_zone "${CFG_CAMO_DOMAIN}" "${CFG_CAMO_ZONE}" \
             || die "伪装域名 (${CFG_CAMO_DOMAIN}) 不在伪装主域名 (${CFG_CAMO_ZONE}) 之下。"
     fi
@@ -1503,6 +1503,15 @@ load_input() {
     if feature_enabled cdn; then
         local origin_spec="${CLI_CDN_ORIGIN_PORT:-$(input_value CDN_ORIGIN_PORT)}"
         CFG_CDN_ORIGIN_PORT="$(resolve_cdn_origin_port "${origin_spec}")" || return 1
+    fi
+    # 非交互未给伪装前缀/完整域名时：先抽伪装公司，前缀默认公司名
+    # 首词小写（如 Harborlight Technologies -> harborlight），与伪装站
+    # 公司名同步；给了 CAMO_PREFIX/CAMO_DOMAIN 则用给定的。
+    if feature_enabled camo && [ -z "${CFG_CAMO_PREFIX}" ] \
+        && [ -z "${CFG_CAMO_DOMAIN}" ]; then
+        ensure_camo_identity
+        CFG_CAMO_PREFIX="$(camo_company_prefix)"
+        log "伪装站公司 ${CFG_CAMO_COMPANY}，伪装前缀默认 ${CFG_CAMO_PREFIX}（未给 CAMO_PREFIX）。"
     fi
     local p
     for p in "${CFG_CAMO_PREFIX}" "${CFG_CDN_PREFIX}"; do
@@ -2858,6 +2867,27 @@ ensure_camo_identity() {
     if ! printf '%s' "${CFG_CAMO_EXT:-}" | grep -qE '^[0-9]{4}$'; then
         CFG_CAMO_EXT="$(random_range 1000 9999)"
     fi
+}
+
+camo_company_prefix() {
+    # 伪装公司名首词小写作子域名前缀（如 Harborlight Technologies
+    # -> harborlight），与伪装站公司名同步。只清洗不抽取：调用方先
+    # ensure_camo_identity 确定公司（存量 set-domain 提示不擅自抽新公司）。
+    local first="${CFG_CAMO_COMPANY%% *}"
+    first="$(printf '%s' "${first}" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9-')"
+    while [ "${first#-}" != "${first}" ]; do first="${first#-}"; done
+    while [ "${first%-}" != "${first}" ]; do first="${first%-}"; done
+    if [ -z "${first}" ] || ! validate_prefix "${first}"; then
+        first="www"
+    fi
+    printf '%s' "${first}"
+}
+
+camo_prefix_sync_hint() {
+    # set-domain camo 时提示可与伪装公司名同步（不强制）。公司名
+    # 未存（存量旧状态）时不提示、不抽取，避免擅自换伪装身份。
+    [ -n "${CFG_CAMO_COMPANY:-}" ] || return 0
+    log "提示: 伪装站公司 ${CFG_CAMO_COMPANY}，与公司名同步的前缀为 $(camo_company_prefix)（可不采用，不影响公司名）。"
 }
 
 # 无 JS 兜底日期：生成时按当天减 N 天写进 span，JS 打开时再覆盖为最新。
@@ -4482,6 +4512,28 @@ prompt_prefix() {
     done
 }
 
+prompt_camo_prefix() {
+    # $1 伪装主域名。先抽取/确定伪装公司（存入 CFG_CAMO_* 待用状态，
+    # 随安装 write_env_file 持久化），前缀默认公司名首词小写。
+    # 直接写 CFG_CAMO_PREFIX（不用命令替换，避免子 shell 丢公司名）；
+    # 用户改前缀不影响公司名。
+    ensure_camo_identity
+    local zone="$1" default answer=""
+    default="$(camo_company_prefix)"
+    while :; do
+        printf '伪装站公司 %s，前缀默认 %s（完整域名 %s.%s；@ 表示主域名本身），回车接受或输入自定义: ' \
+            "${CFG_CAMO_COMPANY}" "${default}" "${default}" "${zone}" >&2
+        read -r answer || true
+        [ -n "${answer}" ] || answer="${default}"
+        answer="$(normalize_domain "${answer}")"
+        if validate_prefix "${answer}"; then
+            CFG_CAMO_PREFIX="${answer}"
+            return 0
+        fi
+        printf '前缀不合法（小写字母/数字/连字符/点），请重输。\n' >&2
+    done
+}
+
 prompt_bindings() {
     # $1: 出站名。问绑定已建的哪些入站协议（编号或协议名，单选/多选；
     # all=全部；直接回车 / none = 不绑定，仅存储出站，之后再绑才生成节点）。
@@ -4711,7 +4763,7 @@ interactive_install_input() {
         CFG_CDN_ORIGIN_PORT="$(resolve_cdn_origin_port "${origin_answer}")"
     fi
     if feature_enabled camo; then
-        CFG_CAMO_PREFIX="$(prompt_prefix "伪装站" "${CFG_CAMO_ZONE}" "www")"
+        prompt_camo_prefix "${CFG_CAMO_ZONE}"
     fi
     if feature_enabled reality; then
         while :; do
@@ -4783,7 +4835,7 @@ install_summary_and_confirm() {
     feature_enabled hy2 && log "  Hysteria2: UDP ${CFG_PORT}（正规证书，混淆 $([ "${CFG_HY2_OBFS}" = "1" ] && printf '开' || printf '关')）"
     feature_enabled cdn && log "  CDN: ${CFG_CDN_DOMAIN} 橙云回源端口 ${CFG_CDN_ORIGIN_PORT}，客户端 ${CFG_CDN_PREFERRED_DOMAIN}:443"
     feature_enabled ss2022 && log "  SS2022: TCP+UDP ${CFG_SS_PORT:-随机}（中转站用）"
-    feature_enabled camo && log "  伪装站: https://${CFG_CAMO_DOMAIN}/（公司内部门户页）"
+    feature_enabled camo && log "  伪装站: https://${CFG_CAMO_DOMAIN}/（${CFG_CAMO_COMPANY:-公司}内部门户页，前缀 ${CFG_CAMO_PREFIX}）"
     needs_cf_cert && log "  主域名: ${CFG_ZONE}；伪装主域名: ${CFG_CAMO_ZONE}$(separate_camo_cert && printf '（证书分开签）')"
     if feature_enabled camo; then
         if [ "$(domain_proxied)" = "true" ]; then
@@ -5352,8 +5404,15 @@ cmd_enable() {
             fi
             if feature_enabled camo && [ -z "${CFG_CAMO_DOMAIN}" ] \
                 && [ -z "${CFG_CAMO_PREFIX}" ]; then
-                CFG_CAMO_PREFIX="$(prompt_prefix "伪装站" "${CFG_CAMO_ZONE}" "www")"
+                prompt_camo_prefix "${CFG_CAMO_ZONE}"
             fi
+        fi
+        # 非交互后补启用伪装相关功能且未给前缀：默认公司名首词
+        if feature_enabled camo && [ -z "${CFG_CAMO_DOMAIN}" ] \
+            && [ -z "${CFG_CAMO_PREFIX}" ]; then
+            ensure_camo_identity
+            CFG_CAMO_PREFIX="$(camo_company_prefix)"
+            log "伪装站公司 ${CFG_CAMO_COMPANY}，伪装前缀默认 ${CFG_CAMO_PREFIX}（未给 CAMO_PREFIX）。"
         fi
     fi
     if [ "${feature}" = "anytls" ]; then
@@ -5689,6 +5748,7 @@ cmd_set_domain() {
         zone="$(normalize_domain "${zone}")"
         validate_hostname "${zone}" || die "主域名不合法: ${zone}"
     fi
+    [ "${kind}" = "camo" ] && camo_prefix_sync_hint
     confirm "确认把 ${kind} 域名从 ${old_domain:-无} 改为 ${prefix}.${zone:-$([ "${kind}" = "camo" ] && printf '%s' "${CFG_CAMO_ZONE}" || printf '%s' "${CFG_ZONE}")}？（建新 DNS、重签证书；客户端须重新导入）"
     begin_change
     trap on_exit_trap EXIT INT TERM
@@ -6521,6 +6581,7 @@ EOF
                 printf '改哪个？camo/cdn: '
                 read -r answer || true
                 local prefix="" zone=""
+                [ "${answer}" = "camo" ] && camo_prefix_sync_hint
                 printf '新前缀（只输前缀）: '
                 read -r prefix || true
                 printf '新主域名（回车不换）: '
@@ -6660,7 +6721,8 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
 
 非交互输入（环境变量优先，其次 .env）:
   CLOUDFLARE_TOKEN / ZONE_NAME / CAMO_ZONE_NAME（伪装分主域名时）
-  CAMO_PREFIX / CDN_PREFIX（只输前缀；或 CAMO_DOMAIN/CDN_DOMAIN 完整域名）
+  CAMO_PREFIX / CDN_PREFIX（只输前缀；或 CAMO_DOMAIN/CDN_DOMAIN 完整域名；
+                        CAMO_PREFIX 不给则默认伪装公司名首词小写）
   FEATURES / SINGBOX_PORT / ANYTLS_PORT / CDN_ORIGIN_PORT / CDN_PREFERRED_DOMAIN
   REALITY_DOMAIN / PUBLIC_IPV4 / PUBLIC_IPV6
   NODE_NAME_PREFIX（未给则安装时自动生成国家-公司名首词；none = 无前缀）

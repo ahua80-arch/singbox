@@ -1793,5 +1793,71 @@ printf '%s' "${PTY_OUT}" | grep -q '输入不合法' \
     && ok "修改菜单前缀非法重选、0 返回不改" || bad "菜单前缀返回: ${PTY_OUT}"
 
 
+# ---- v2.3.9 伪装域名前缀与伪装公司名同步 ----
+CFG_CAMO_COMPANY="Harborlight Technologies"
+[ "$(camo_company_prefix)" = "harborlight" ] \
+    && ok "公司名首词小写作伪装前缀" || bad "公司首词前缀: $(camo_company_prefix)"
+CFG_CAMO_COMPANY=""; [ "$(camo_company_prefix)" = "www" ] \
+    && ok "无公司名时前缀回退 www（不擅自抽取）" || bad "无公司名前缀回退"
+# 交互询问：回车接受默认、自定义覆盖且不影响公司名、非法重输
+CFG_CAMO_COMPANY="Harborlight Technologies"; CFG_CAMO_PREFIX=""
+prompt_camo_prefix example.com <<<"" 2>"${TMP}/camo-prompt.log"
+[ "${CFG_CAMO_PREFIX}" = "harborlight" ] \
+    && [ "${CFG_CAMO_COMPANY}" = "Harborlight Technologies" ] \
+    && grep -q '伪装站公司 Harborlight Technologies，前缀默认 harborlight' \
+        "${TMP}/camo-prompt.log" \
+    && ok "交互伪装前缀回车默认公司首词" || bad "交互默认前缀: ${CFG_CAMO_PREFIX}"
+prompt_camo_prefix example.com <<<"portal" 2>/dev/null
+[ "${CFG_CAMO_PREFIX}" = "portal" ] \
+    && [ "${CFG_CAMO_COMPANY}" = "Harborlight Technologies" ] \
+    && ok "交互伪装前缀自定义不影响公司名" || bad "交互自定义前缀: ${CFG_CAMO_PREFIX}"
+prompt_camo_prefix example.com <<EOF 2>/dev/null
+bad prefix
+intranet
+EOF
+[ "${CFG_CAMO_PREFIX}" = "intranet" ] \
+    && ok "交互伪装前缀非法重输" || bad "交互非法前缀重输: ${CFG_CAMO_PREFIX}"
+# set-domain 提示（只提示不强制；无公司名不抽取）
+CFG_CAMO_COMPANY="Harborlight Technologies"
+camo_prefix_sync_hint > "${TMP}/camo-hint.log"
+grep -q '与公司名同步的前缀为 harborlight' "${TMP}/camo-hint.log" \
+    && ok "set-domain camo 同步提示" || bad "set-domain 同步提示"
+CFG_CAMO_COMPANY=""
+camo_prefix_sync_hint > "${TMP}/camo-hint2.log"
+[ ! -s "${TMP}/camo-hint2.log" ] && [ -z "${CFG_CAMO_COMPANY}" ] \
+    && ok "存量无公司名时不提示不抽取" || bad "存量无公司名提示"
+# 非交互：未给 CAMO_PREFIX 默认公司首词；给了用给定的；给完整域名不覆盖
+cat > "${TMP}/camo-default.env" <<'EOF'
+CLOUDFLARE_TOKEN=test-token
+ZONE_NAME=example.com
+FEATURES=anytls
+EOF
+( SINGBOX_ENV_FILE="${TMP}/camo-default.env" load_input >/dev/null \
+    && [ -n "${CFG_CAMO_COMPANY}" ] \
+    && [ "${CFG_CAMO_PREFIX}" = "$(camo_company_prefix)" ] \
+    && [ "${CFG_CAMO_DOMAIN}" = "${CFG_CAMO_PREFIX}.example.com" ] ) \
+    && ok "非交互未给伪装前缀默认公司首词" || bad "非交互默认伪装前缀"
+cat > "${TMP}/camo-given.env" <<'EOF'
+CLOUDFLARE_TOKEN=test-token
+ZONE_NAME=example.com
+CAMO_PREFIX=portal
+FEATURES=anytls
+EOF
+( SINGBOX_ENV_FILE="${TMP}/camo-given.env" load_input >/dev/null \
+    && [ "${CFG_CAMO_PREFIX}" = "portal" ] \
+    && [ "${CFG_CAMO_DOMAIN}" = "portal.example.com" ] ) \
+    && ok "非交互给定伪装前缀用给定的" || bad "非交互给定伪装前缀"
+cat > "${TMP}/camo-domain.env" <<'EOF'
+CLOUDFLARE_TOKEN=test-token
+ZONE_NAME=example.com
+CAMO_DOMAIN=intranet.example.com
+FEATURES=anytls
+EOF
+( SINGBOX_ENV_FILE="${TMP}/camo-domain.env" load_input >/dev/null \
+    && [ "${CFG_CAMO_DOMAIN}" = "intranet.example.com" ] \
+    && [ -z "${CFG_CAMO_PREFIX}" ] ) \
+    && ok "非交互给完整伪装域名不覆盖" || bad "非交互完整伪装域名"
+
+
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]
