@@ -27,7 +27,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="2.4.2"
+SCRIPT_VERSION="2.4.3"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -6638,7 +6638,11 @@ ip_query_via_socks() {
     # $1 本地 socks 端口；依次试多个 IP 查询服务，输出出口 IP。
     local port="$1" url ip
     for url in https://api.ipify.org https://icanhazip.com https://ifconfig.me/ip; do
-        ip="$(curl -fsS --noproxy '*' --socks5-hostname "127.0.0.1:${port}" \
+        # 必须走 socks5-hostname 远程解析；不能带 --noproxy '*'（会绕过
+        # SOCKS 直连、出口恒为本机 IP 造成假阳性），并清掉 no_proxy 环境
+        # 变量防止目标域名被判为直连。
+        ip="$(unset no_proxy NO_PROXY; curl -fsS \
+            --socks5-hostname "127.0.0.1:${port}" \
             --connect-timeout 3 --max-time "${SINGBOX_LITE_TEST_TIMEOUT:-8}" \
             "${url}" 2>/dev/null | tr -d '[:space:]' || true)"
         if validate_ipv4 "${ip}" || validate_ipv6 "${ip}"; then

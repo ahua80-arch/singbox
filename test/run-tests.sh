@@ -2416,6 +2416,21 @@ if [ "${TEST_NODES_RC}" -ne 0 ] \
     ok "test-nodes 不通退出码非零"
 else bad "test-nodes 不通 rc=${TEST_NODES_RC}"; fi
 unset -f curl
+# 回归（v2.4.3）：ip_query_via_socks 不得带 --noproxy '*' 绕过 SOCKS 直连
+# （曾造成 test-nodes/doctor WARP 出口假阳性）；socks 端口无效必须失败。
+if sed -n '/^ip_query_via_socks()/,/^}/p' "${SCRIPT_DIR}/install.sh" \
+    | grep -v '^[[:space:]]*#' | grep -q -- '--noproxy'; then
+    bad "ip_query_via_socks 仍带 --noproxy（绕过 SOCKS）"
+else
+    ok "ip_query_via_socks 不带 --noproxy"
+fi
+DEAD_SOCKS_PORT="$(python3 -c 'import socket
+s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+if SINGBOX_LITE_TEST_TIMEOUT=2 ip_query_via_socks "${DEAD_SOCKS_PORT}" >/dev/null 2>&1; then
+    bad "ip_query_via_socks 无效 socks 端口应失败（假阳性）"
+else
+    ok "ip_query_via_socks 无效 socks 端口失败"
+fi
 # logs 命令与菜单（mock journalctl）
 journalctl() { printf 'journalctl %s\n' "$*"; }
 LOGS_OUT="$(cmd_logs nginx 20)"

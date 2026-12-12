@@ -8,7 +8,7 @@ Origin Rule 与 ACME DNS-01 证书签发。一台入口机可同时跑多个协�
 
 本项目主要由 Muse AI 协助设计、编写与测试，需求与取舍由作者决定。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.4.2
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.4.3
 - 支持系统：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
 - 不使用 Docker，不带面板；装好后用快捷命令 `singbox` 管理
 - 模型是要么安装、要么卸载：没有备份/恢复、订阅链接、流量统计、
@@ -278,7 +278,13 @@ Cloudflare 出口 IP 访问某些站点（解锁效果不保证，见下代价�
 分流域名支持通配与精确两种，逗号/空格分隔，小写规范化去重：
 
 - `*.example.com`：只匹配子域（`api.example.com`），不含裸域本身；
-- `example.com`：只匹配裸域本身。
+- `example.com`：只匹配裸域本身，**不覆盖任何子域名**
+  （`api.example.com` 不会命中）。
+
+想让某站点及其子域名都走 WARP，要两个都写：
+`example.com,*.example.com`。只写精确域名是最常见的漏配——
+网站实际请求多在 `www.`/`api.` 等子域名上，不带 `*.` 前缀
+就不会分流。
 
 三种模式（安装时选项式询问，默认不启用；修改菜单第 10 项
 「WARP 域名分流」或命令行随时开关/改域名/换模式/重新注册）：
