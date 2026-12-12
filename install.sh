@@ -24,7 +24,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="2.3.6"
+SCRIPT_VERSION="2.3.7"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -1456,7 +1456,7 @@ load_input() {
     [ -z "${CFG_PUBLIC_IPV6}" ] || validate_ipv6 "${CFG_PUBLIC_IPV6}" \
         || die "PUBLIC_IPV6 不合法: ${CFG_PUBLIC_IPV6}"
     # 节点名前缀：--node-name-prefix / NODE_NAME_PREFIX 给定用给定，
-    # none（或显式空值）= 无前缀；未给则安装时自动生成国家-ASN
+    # none（或显式空值）= 无前缀；未给则安装时自动生成国家-公司名首词
     # （见 cmd_install 公网 IP 探测后），此处只记录是否已指定。
     local prefix_raw="" prefix_given=0
     if [ "${CLI_NODE_NAME_PREFIX_SET}" -eq 1 ]; then
@@ -3377,18 +3377,35 @@ normalize_node_name_prefix() {
 }
 
 hostname_prefix() {
-    # 国家/ASN 查不到时的回退前缀：主机名清洗为合法前缀
+    # 国家/公司查不到时的回退前缀：主机名清洗为合法前缀
     local h
     h="$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)"
     h="$(printf '%s' "${h}" | tr -c 'A-Za-z0-9_-' '-' | cut -c1-32)"
     normalize_node_name_prefix "${h}"
 }
 
+org_first_word() {
+    # $1 org 字符串（ipinfo 形如 "AS209604 ZENIX VERI ..."，
+    # ipapi 形如 "ZENIX VERI ..."）-> 公司名首词清洗结果：
+    # 去掉开头的 AS 号，取首词，只留字母数字、转大写、截断 12 位。
+    # 首词为空 / 纯数字 / 过短（<2 位）时输出空，调用方回退 AS 号。
+    local org="$1" word=""
+    org="$(printf '%s' "${org}" | sed -E 's/^[[:space:]]*[Aa][Ss][0-9]+[[:space:]]+//')"
+    word="$(printf '%s' "${org}" | awk '{print $1}')"
+    word="$(printf '%s' "${word}" | tr -cd 'A-Za-z0-9' | tr 'a-z' 'A-Z' | cut -c1-12)"
+    if [ "${#word}" -lt 2 ] || printf '%s' "${word}" | grep -Eq '^[0-9]+$'; then
+        return 0
+    fi
+    printf '%s' "${word}"
+}
+
 auto_node_name_prefix() {
-    # 自动生成节点名前缀「国家代码-ASN」（如 HK-AS12345），多台 VPS
-    # 导入同一客户端时可区分。用本机公网 IP 查常规 IP 信息服务
-    # （ipapi.co / ipinfo.io），短超时、失败不阻断：查不到回退主机名。
-    local ip="" json="" country="" asn=""
+    # 自动生成节点名前缀「国家代码-公司名首词」（如 SG-ZENIX），多台
+    # VPS 导入同一客户端时可区分。公司首词查不到/不合法时回退
+    # 「国家-ASN」（如 SG-AS209604）。用本机公网 IP 查常规 IP 信息
+    # 服务（ipapi.co / ipinfo.io），短超时、失败不阻断：都查不到
+    # 回退主机名。
+    local ip="" json="" country="" asn="" org="" company=""
     ip="${CFG_PUBLIC_IPV4:-}"
     [ -n "${ip}" ] || ip="$(detect_public_ipv4 2>/dev/null || true)"
     if [ -z "${ip}" ]; then
@@ -3403,36 +3420,41 @@ auto_node_name_prefix() {
                 | jq -r '.country_code // empty' 2>/dev/null || true)"
             asn="$(printf '%s' "${json}" \
                 | jq -r '.asn // empty' 2>/dev/null || true)"
+            org="$(printf '%s' "${json}" \
+                | jq -r '.org // empty' 2>/dev/null || true)"
+            company="$(org_first_word "${org}")"
         fi
         if ! printf '%s' "${country}" | grep -Eq '^[A-Za-z]{2}$' \
-            || ! printf '%s' "${asn}" | grep -Eiq 'AS[0-9]+'; then
+            || [ -z "${company}" ]; then
             json="$(curl -fsS --connect-timeout 3 --max-time 6 \
                 "https://ipinfo.io/${ip}/json" 2>/dev/null || true)"
             if [ -n "${json}" ]; then
-                local c2 a2
+                local c2 a2 o2
                 c2="$(printf '%s' "${json}" \
                     | jq -r '.country // empty' 2>/dev/null || true)"
                 a2="$(printf '%s' "${json}" \
                     | jq -r '.org // empty' 2>/dev/null || true)"
+                o2="$(org_first_word "${a2}")"
                 printf '%s' "${c2}" | grep -Eq '^[A-Za-z]{2}$' && country="${c2}"
                 printf '%s' "${a2}" | grep -Eiq 'AS[0-9]+' && asn="${a2}"
+                [ -n "${o2}" ] && company="${o2}"
             fi
         fi
     fi
     country="$(printf '%s' "${country}" | tr 'a-z' 'A-Z')"
     asn="$(printf '%s' "${asn}" | grep -Eio 'AS[0-9]+' | head -n 1 \
         | tr 'a-z' 'A-Z' || true)"
-    local prefix=""
-    if printf '%s' "${country}" | grep -Eq '^[A-Z]{2}$' && [ -n "${asn}" ]; then
-        prefix="${country}-${asn}"
+    local prefix="" tag="${company:-${asn}}"
+    if printf '%s' "${country}" | grep -Eq '^[A-Z]{2}$' && [ -n "${tag}" ]; then
+        prefix="${country}-${tag}"
     elif printf '%s' "${country}" | grep -Eq '^[A-Z]{2}$'; then
         prefix="${country}"
-    elif [ -n "${asn}" ]; then
-        prefix="${asn}"
+    elif [ -n "${tag}" ]; then
+        prefix="${tag}"
     fi
     if [ -z "${prefix}" ]; then
         prefix="$(hostname_prefix)"
-        [ -n "${prefix}" ] && warn "国家/ASN 查询失败，节点名前缀回退为本机主机名 ${prefix}，可在修改菜单改名。"
+        [ -n "${prefix}" ] && warn "国家/公司查询失败，节点名前缀回退为本机主机名 ${prefix}，可在修改菜单改名。"
     fi
     normalize_node_name_prefix "${prefix}"
 }
@@ -4668,7 +4690,7 @@ interactive_install_input() {
             die "入口 IP 不合法: ${CFG_SS_ALLOW_IP}"
         fi
     fi
-    # 节点名前缀默认自动生成国家-ASN（多台 VPS 导入时可区分），
+    # 节点名前缀默认自动生成国家-公司名首词（多台 VPS 导入时可区分），
     # 回车接受，可改自定义（如 HK-01），none 表示无前缀。
     local prefix_suggested prefix_answer=""
     prefix_suggested="$(auto_node_name_prefix)"
@@ -4794,7 +4816,7 @@ cmd_install() {
     if needs_cf_cert && [ -z "${CFG_PUBLIC_IPV4}" ] && [ -z "${CFG_PUBLIC_IPV6}" ]; then
         die "探测不到公网 IP，无法建 DNS 记录。用 PUBLIC_IPV4/PUBLIC_IPV6 手动指定后重试。"
     fi
-    # 未指定节点名前缀时自动生成国家-ASN（存量安装不走这里，不改名）
+    # 未指定节点名前缀时自动生成国家-公司名首词（存量安装不走这里，不改名）
     if [ "${CFG_NODE_NAME_PREFIX_SET}" -ne 1 ]; then
         CFG_NODE_NAME_PREFIX="$(auto_node_name_prefix)"
         CFG_NODE_NAME_PREFIX_SET=1
@@ -5499,7 +5521,7 @@ cmd_set_reality_domain() {
 cmd_set_node_name_prefix() {
     require_installed
     # 无参数/空参数/none = 清空前缀，必须可靠成功（菜单回车清空同理）；
-    # auto = 按本机公网 IP 重新探测生成国家-ASN 前缀。
+    # auto = 按本机公网 IP 重新探测生成国家-公司名首词前缀。
     local prefix
     case "$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')" in
         auto) prefix="$(auto_node_name_prefix)" ;;
@@ -6463,7 +6485,7 @@ EOF
                 cmd_reset_credentials "${answer:-all}"
                 ;;
             9)
-                printf '新节点名前缀（当前 %s；auto 自动生成国家-ASN，回车/none 清空）: ' \
+                printf '新节点名前缀（当前 %s；auto 自动生成国家-公司名首词，回车/none 清空）: ' \
                     "${CFG_NODE_NAME_PREFIX:-无}"
                 read -r answer || true
                 cmd_set_node_name_prefix "${answer}"
@@ -6590,14 +6612,14 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
   ./install.sh reset-credentials [协议|cdn-path|all] [出站名] [--yes]
   ./install.sh set-node-name-prefix [前缀|auto|none] [--yes]
                                         不给参数/none = 清空；auto = 按公网 IP
-                                        自动生成国家-ASN 前缀（如 HK-AS12345）
+                                        自动生成国家-公司名首词前缀（如 SG-ZENIX）
 
 非交互输入（环境变量优先，其次 .env）:
   CLOUDFLARE_TOKEN / ZONE_NAME / CAMO_ZONE_NAME（伪装分主域名时）
   CAMO_PREFIX / CDN_PREFIX（只输前缀；或 CAMO_DOMAIN/CDN_DOMAIN 完整域名）
   FEATURES / SINGBOX_PORT / ANYTLS_PORT / CDN_ORIGIN_PORT / CDN_PREFERRED_DOMAIN
   REALITY_DOMAIN / PUBLIC_IPV4 / PUBLIC_IPV6
-  NODE_NAME_PREFIX（未给则安装时自动生成国家-ASN；none = 无前缀）
+  NODE_NAME_PREFIX（未给则安装时自动生成国家-公司名首词；none = 无前缀）
   SS_PORT / SS_ALLOW_IP / HY2_OBFS（默认 1）/ ACME_EMAIL / FIREWALL_AUTO
 EOF
 }

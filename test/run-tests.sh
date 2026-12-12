@@ -1610,19 +1610,19 @@ else bad "普通卸载完成提示: ${UN_OUT}"; fi
 ASSUME_YES=0
 
 
-# ---- v2.3.6 节点名前缀自动生成国家-ASN ----
+# ---- v2.3.7 节点名前缀自动生成国家-公司名首词 ----
 CFG_PUBLIC_IPV4="203.0.113.10"; CFG_PUBLIC_IPV6=""
 AUTO_OUT="$(
     curl() {
         case "$*" in
-            *ipapi.co*) printf '{"country_code":"hk","asn":"AS12345"}' ;;
+            *ipapi.co*) printf '{"country_code":"sg","asn":"AS209604","org":"Zenix Veri Merkezleri"}' ;;
             *) return 1 ;;
         esac
     }
     auto_node_name_prefix 2>/dev/null
 )"
-[ "${AUTO_OUT}" = "HK-AS12345" ] \
-    && ok "auto 前缀 ipapi 国家-ASN" || bad "auto 前缀 ipapi: ${AUTO_OUT}"
+[ "${AUTO_OUT}" = "SG-ZENIX" ] \
+    && ok "auto 前缀 ipapi 国家-公司首词" || bad "auto 前缀 ipapi: ${AUTO_OUT}"
 AUTO_OUT="$(
     curl() {
         case "$*" in
@@ -1633,8 +1633,26 @@ AUTO_OUT="$(
     }
     auto_node_name_prefix 2>/dev/null
 )"
-[ "${AUTO_OUT}" = "JP-AS6789" ] \
-    && ok "auto 前缀 ipapi 失败回退 ipinfo" || bad "auto 前缀 ipinfo: ${AUTO_OUT}"
+[ "${AUTO_OUT}" = "JP-EXAMPLE" ] \
+    && ok "auto 前缀 ipapi 失败回退 ipinfo 公司首词" || bad "auto 前缀 ipinfo: ${AUTO_OUT}"
+# 首词清洗：标点去除/大写/截断；纯数字或过短回退 ASN
+[ "$(org_first_word 'Cloudflare, Inc.')" = "CLOUDFLARE" ] \
+    && ok "org 首词去标点大写" || bad "org 首词清洗: $(org_first_word 'Cloudflare, Inc.')"
+[ "$(org_first_word 'AS209604 ZENIX VERI')" = "ZENIX" ] \
+    && ok "org 首词去 AS 号" || bad "org 首词去 AS 号"
+[ -z "$(org_first_word '12345 Networks')" ] && [ -z "$(org_first_word 'A Networks')" ] \
+    && ok "org 首词纯数字/过短判空" || bad "org 首词判空"
+AUTO_OUT="$(
+    curl() {
+        case "$*" in
+            *ipapi.co*) printf '{"country_code":"HK","asn":"AS12345","org":"12345 Networks"}' ;;
+            *) return 1 ;;
+        esac
+    }
+    auto_node_name_prefix 2>/dev/null
+)"
+[ "${AUTO_OUT}" = "HK-AS12345" ] \
+    && ok "auto 前缀公司首词不合法回退 ASN" || bad "auto 前缀回退 ASN: ${AUTO_OUT}"
 AUTO_OUT="$(
     curl() { return 1; }
     hostname() { printf 'my-vps-01\n'; }
@@ -1673,21 +1691,21 @@ ASSUME_YES=1
 CFG_PUBLIC_IPV4="203.0.113.10"; CFG_PUBLIC_IPV6=""; write_env_file
 curl() {
     case "$*" in
-        *ipapi.co*) printf '{"country_code":"SG","asn":"AS9999"}' ;;
+        *ipapi.co*) printf '{"country_code":"SG","asn":"AS209604","org":"ZENIX VERI"}' ;;
         *) return 1 ;;
     esac
 }
 cmd_set_node_name_prefix auto >/dev/null 2>&1
-[ "${CFG_NODE_NAME_PREFIX}" = "SG-AS9999" ] \
+[ "${CFG_NODE_NAME_PREFIX}" = "SG-ZENIX" ] \
     && ok "set-node-name-prefix auto 重新探测" || bad "set auto: ${CFG_NODE_NAME_PREFIX}"
 unset -f curl
 cmd_set_node_name_prefix none >/dev/null 2>&1
 [ -z "${CFG_NODE_NAME_PREFIX}" ] \
     && ok "set-node-name-prefix none 清空" || bad "set none 清空"
 # status 显示当前前缀
-CFG_NODE_NAME_PREFIX="HK-AS12345"
+CFG_NODE_NAME_PREFIX="SG-ZENIX"
 STATUS_OUT="$(status_summary 2>/dev/null)"
-printf '%s' "${STATUS_OUT}" | grep -q '节点名前缀: HK-AS12345' \
+printf '%s' "${STATUS_OUT}" | grep -q '节点名前缀: SG-ZENIX' \
     && ok "status 显示节点名前缀" || bad "status 前缀行"
 CFG_NODE_NAME_PREFIX="hk1"; write_env_file
 

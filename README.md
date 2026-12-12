@@ -4,7 +4,7 @@
 Origin Rule 与 ACME DNS-01 证书签发。一台入口机可同时跑多个协议，
 节点按「协议 × 出站」组合生成，用哪个节点就是哪个出站（直连或经中转 VPS）。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.3.6
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.3.7
 - 支持系统：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
 - 不使用 Docker，不带面板；装好后用快捷命令 `singbox` 管理
 - 模型是要么安装、要么卸载：没有备份/恢复、订阅链接、流量统计、
@@ -31,11 +31,12 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
    选 AnyTLS / Hy2 会自动带上伪装站（其 TLS 用伪装域名，网页常开）。
 5. 伪装 / CDN 名称只输前缀（如 `www`），脚本自动拼接所选域名；
    Reality 域名由用户完整输入；AnyTLS 独立端口默认 8443。
-6. 节点名前缀默认自动生成「国家代码-ASN」（如 `HK-AS12345`，
-   节点名 `HK-AS12345-AnyTLS-direct-v4`），多台 VPS 导入同一客户端
+6. 节点名前缀默认自动生成「国家代码-公司名首词」（如 `SG-ZENIX`，
+   节点名 `SG-ZENIX-AnyTLS-direct-v4`），多台 VPS 导入同一客户端
    可区分；回车接受，可改自定义（如 `HK-01`），输入 `none` 无前缀。
-   国家 / ASN 用本机公网 IP 查询 ipapi.co / ipinfo.io（常规 IP 信息
-   服务，只发本机公网 IP），查不到回退主机名、不阻断安装。
+   国家 / 公司用本机公网 IP 查询 ipapi.co / ipinfo.io（常规 IP 信息
+   服务，只发本机公网 IP）；公司首词查不到或不合法时回退
+   「国家-ASN」（如 `SG-AS209604`），都查不到回退主机名、不阻断安装。
 7. 问「是否有自定义出站（中转）？」：没有（回车）则全部 `direct`
    出站跳过；有则逐条输入节点链接（见下「出站与节点池」链接类型表）
    或 outbound JSON（文件路径 / 直接粘贴），出站名默认
@@ -176,7 +177,7 @@ Full (Strict)，脚本会自动设置并记录原值（伪装分主域名时两�
 - 服务端按入站用户凭据（`auth_user`）路由到同名出站，没有全局切换；
   未匹配用户直接拒绝，内网 / 保留地址段一律拦截。
 - 节点服务器地址用本机公网 IPv4 / IPv6（有哪个出哪个，名称带
-  `-v4` / `-v6` 后缀，前带节点名前缀，默认自动生成国家-ASN），
+  `-v4` / `-v6` 后缀，前带节点名前缀，默认自动生成国家-公司名首词），
   SNI / Host 仍为域名，
   导入 v2rayN 等客户端做链式代理时不会产生 DNS 解析问题。
   CDN 节点例外，用优选域名。公网 IP 变化后节点链接需重新导入，
@@ -243,8 +244,9 @@ CDN 前缀或主域名、换 Cloudflare Token（验证通过才替换）、重�
   统一走容错入口：重启前 `systemctl reset-failed`、unit 关闭
   start-limit（`StartLimitIntervalSec=0`）、重启后轮询等待 active，
   快速连续修改不再误报失败。删除出站失败会报服务状态与回滚结果。
-- 节点名前缀安装时默认自动生成「国家代码-ASN」（如 `HK-AS12345`，
-  用本机公网 IP 查 ipapi.co / ipinfo.io，查不到回退主机名）；
+- 节点名前缀安装时默认自动生成「国家代码-公司名首词」
+  （如 `SG-ZENIX`，用本机公网 IP 查 ipapi.co / ipinfo.io；
+  公司首词查不到/不合法回退「国家-ASN」，都查不到回退主机名）；
   非交互未给 `--node-name-prefix` / `NODE_NAME_PREFIX` 同样自动生成，
   给 `none` 表示无前缀。存量安装升级不自动改名。修改菜单或
   `singbox set-node-name-prefix auto` 可重新探测生成，自定义直接给
