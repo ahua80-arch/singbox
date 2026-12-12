@@ -920,8 +920,8 @@ V261_PREFIX="${V261_PREFIX}" python3 - <<'PYEOF' && ok "v2.6.1 子菜单空行�
 import os
 proto, add, dele, prefix = (os.environ[k] for k in
     ("V261_PROTO", "V261_ADD", "V261_DEL", "V261_PREFIX"))
-assert "协议: reality,anytls,hy2,cdn,camo\n\n  1) 查看现有节点" in proto
-assert "当前功能: reality,anytls,hy2,cdn,camo\n\n  1) 增加协议" in proto
+assert "协议: reality,anytls,hy2,cdn（含伪装站）\n\n  1) 查看现有节点" in proto
+assert "当前协议: reality,anytls,hy2,cdn（含伪装站）\n\n  1) 增加协议" in proto
 assert "1) 增加协议\n\n  2) 删除协议" in proto
 assert "0) 退出\n\n选择:" in proto
 assert "已安装:" in add and "可增加:" in add
@@ -929,9 +929,10 @@ assert "可删除（彻底删除、无反悔）:" in dele
 assert "改节点名前缀" in prefix and ":\n\n  1)" in prefix
 assert "0) 返回\n\n选择:" in prefix
 PYEOF
-# 增加列表不含已安装、删除列表只含已安装（按当前 CFG_FEATURES 核对）
+# 增加列表不含已安装、删除列表只含已安装（按当前 CFG_FEATURES 核对；
+# 伪装站 camo 不是协议，不进增删列表）
 V261_LIST_OK=1
-for f in reality anytls hy2 cdn ss2022 camo; do
+for f in reality anytls hy2 cdn ss2022; do
     if feature_enabled "${f}"; then
         printf '%s' "${V261_ADD}" | grep -qE "^  [0-9]+\) ${f}（" && V261_LIST_OK=0
         printf '%s' "${V261_DEL}" | grep -qE "^  [0-9]+\) ${f}（" || V261_LIST_OK=0
@@ -943,6 +944,14 @@ done
 [ "${V261_LIST_OK}" -eq 1 ] \
     && ok "v2.6.1 增加只列未安装/删除只列已安装" \
     || bad "v2.6.1 增删列表: add=${V261_ADD} del=${V261_DEL}"
+# v2.6.2 伪装站不进增删列表，协议行只注明含伪装站
+if ! printf '%s' "${V261_ADD}" | grep -qE '^  [0-9]+\) camo（' \
+    && ! printf '%s' "${V261_DEL}" | grep -qE '^  [0-9]+\) camo（' \
+    && ! printf '%s' "${V261_DEL}" | grep -q '伪装站 https://' \
+    && printf '%s' "${V261_ADD}" | grep -q '已安装: reality,anytls,hy2,cdn（含伪装站）' \
+    && [ "$(protocols_display)" = "reality,anytls,hy2,cdn（含伪装站）" ]; then
+    ok "v2.6.2 增删列表移除camo且协议行注明含伪装站"
+else bad "v2.6.2 camo列表: add=${V261_ADD} del=${V261_DEL} display=$(protocols_display)"; fi
 
 # ---- 脚本自更新下载校验（file:// 测试通道）----
 cat > "${TMP}/new-install.sh" <<'EOF'
@@ -3339,6 +3348,91 @@ else bad "v2.6.0 cmd_enable ss2022应成功: $(cat "${TMP}/v260-reenable-ss.log"
 CFG_FEATURES="reality,anytls,hy2,cdn,camo"
 CFG_SS_SERVER_PSK="cDJwc2VydmVycHNr"; write_env_file
 gen_credentials relay-p2 "anytls,hy2"
+# v2.6.2 删 anytls/hy2 不连带删伪装站/证书/DNS：伪装站是
+# TLS 基础，只在卸载或明确 disable camo 时才清
+# 分主域名场景：伪装证书是独立证书对，删协议后须原样保留
+CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.org"; CFG_SEPARATE_CAMO_ZONE=1
+CFG_CAMO_PREFIX="www"; CFG_CDN_PREFIX="cdn"
+CFG_CAMO_DOMAIN="www.example.org"; CFG_CDN_DOMAIN="cdn.example.com"
+make_test_cert "${CERT_PATH}" "${KEY_PATH}" 365 cdn.example.com
+make_test_cert "${CAMO_CERT_PATH}" "${CAMO_KEY_PATH}" 365 www.example.org
+V262_CERT_SUM="$(sha256sum "${CERT_PATH}" | awk '{print $1}')"
+V262_CAMO_CERT_SUM="$(sha256sum "${CAMO_CERT_PATH}" | awk '{print $1}')"
+rm -f "${TMP}/v262-dns-deleted"
+write_env_file
+if ( cf_delete_domain_records() { printf '%s\n' "$2" >> "${TMP}/v262-dns-deleted"; }
+     ASSUME_YES=1 cmd_disable anytls ) >"${TMP}/v262-delete-anytls.log" 2>&1 \
+    && ( cf_delete_domain_records() { printf '%s\n' "$2" >> "${TMP}/v262-dns-deleted"; }
+         ASSUME_YES=1 cmd_disable hy2 ) >"${TMP}/v262-delete-hy2.log" 2>&1; then
+    read_env_file
+    if [ "${CFG_FEATURES}" = "reality,cdn,camo" ] \
+        && feature_enabled camo \
+        && [ "${CFG_CAMO_DOMAIN}" = "www.example.org" ] \
+        && [ -f "${CERT_PATH}" ] && [ -f "${KEY_PATH}" ] \
+        && [ -f "${CAMO_CERT_PATH}" ] && [ -f "${CAMO_KEY_PATH}" ] \
+        && [ "$(sha256sum "${CERT_PATH}" | awk '{print $1}')" = "${V262_CERT_SUM}" ] \
+        && [ "$(sha256sum "${CAMO_CERT_PATH}" | awk '{print $1}')" = "${V262_CAMO_CERT_SUM}" ] \
+        && [ ! -e "${TMP}/v262-dns-deleted" ]; then
+        ok "v2.6.2 删anytls/hy2保留伪装站证书DNS"
+    else bad "v2.6.2 删anytls/hy2保留: feat=${CFG_FEATURES} camo=${CFG_CAMO_DOMAIN} dns=$(cat "${TMP}/v262-dns-deleted" 2>/dev/null) log=$(cat "${TMP}/v262-delete-anytls.log" "${TMP}/v262-delete-hy2.log")"; fi
+else bad "v2.6.2 删anytls/hy2应成功: $(cat "${TMP}/v262-delete-anytls.log" "${TMP}/v262-delete-hy2.log" 2>/dev/null)"; fi
+# 恢复后续测试预期状态（凭据/绑定/域名/证书一并恢复）
+CFG_FEATURES="reality,anytls,hy2,cdn,camo"
+CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.com"; CFG_SEPARATE_CAMO_ZONE=0
+CFG_CAMO_PREFIX="www"; CFG_CDN_PREFIX="cdn"
+CFG_CAMO_DOMAIN="www.example.com"; CFG_CDN_DOMAIN="cdn.example.com"
+CFG_HY2_OBFS_PASSWORD="p2-obfs-pw"
+make_test_cert "${CERT_PATH}" "${KEY_PATH}" 365 www.example.com \
+    www.example.com,cdn.example.com
+cp "${CERT_PATH}" "${CAMO_CERT_PATH}"; cp "${KEY_PATH}" "${CAMO_KEY_PATH}"
+write_env_file
+gen_credentials direct all
+gen_credentials relay-p2 "anytls,hy2"
+cmd_set_binding relay-p2 "anytls,hy2" >/dev/null 2>&1
+# v2.6.2 改伪装/CDN 域名删旧 DNS/旧登记，确认文案明示无反悔
+if grep -q '老站脚本内所有数据及 Cloudflare 上数据（旧 DNS 记录、旧证书登记等）将一并删除、无反悔' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '伪装站/证书/DNS 保留不连带删除' "${SCRIPT_DIR}/install.sh" \
+    && ! grep -q '旧域名 DNS 保留待手动清理' "${SCRIPT_DIR}/install.sh" \
+    && ! grep -q '旧域名 .* 的 DNS 记录保留' "${SCRIPT_DIR}/install.sh"; then
+    ok "v2.6.2 改域名确认明示删旧数据无反悔"
+else bad "v2.6.2 改域名确认文案"; fi
+rm -f "${TMP}/v262-old-dns-deleted"
+if ( ensure_cf_for_feature() { CFG_ZONE_ID="zone-main"; CFG_CAMO_ZONE_ID="zone-main"; }
+     cf_check_dns_conflicts() { :; }
+     cf_upsert_domain_ips() { :; }
+     cf_set_cdn_rules() { :; }
+     cf_ensure_ssl_strict_for_proxied() { :; }
+     ensure_acme() { :; }
+     issue_certs() { :; }
+     begin_change() { :; }
+     install_traps() { :; }
+     finish_change() { :; }
+     print_client_info() { :; }
+     cf_zone_id_for() { printf 'zone-%s' "$1"; }
+     cf_delete_domain_records() { printf '%s %s\n' "$1" "$2" >> "${TMP}/v262-old-dns-deleted"; }
+     ASSUME_YES=1 cmd_set_domain camo harbor ) >"${TMP}/v262-setdomain-camo.log" 2>&1 \
+    && ( ensure_cf_for_feature() { CFG_ZONE_ID="zone-main"; CFG_CAMO_ZONE_ID="zone-main"; }
+         cf_check_dns_conflicts() { :; }
+         cf_upsert_domain_ips() { :; }
+         cf_set_cdn_rules() { :; }
+         cf_ensure_ssl_strict_for_proxied() { :; }
+         ensure_acme() { :; }
+         issue_certs() { :; }
+         begin_change() { :; }
+         install_traps() { :; }
+         finish_change() { :; }
+         print_client_info() { :; }
+         cf_zone_id_for() { printf 'zone-%s' "$1"; }
+         cf_delete_domain_records() { printf '%s %s\n' "$1" "$2" >> "${TMP}/v262-old-dns-deleted"; }
+         ASSUME_YES=1 cmd_set_domain cdn cdnnew ) >"${TMP}/v262-setdomain-cdn.log" 2>&1; then
+    if grep -qx 'zone-main www.example.com' "${TMP}/v262-old-dns-deleted" \
+        && grep -qx 'zone-main cdn.example.com' "${TMP}/v262-old-dns-deleted" \
+        && grep -q '旧域名 www.example.com 的 DNS 记录与旧证书登记已删除' "${TMP}/v262-setdomain-camo.log" \
+        && grep -q '旧域名 cdn.example.com 的 DNS 记录与旧证书登记已删除' "${TMP}/v262-setdomain-cdn.log" \
+        && ! grep -qi '手动删除\|手动清理' "${TMP}/v262-setdomain-camo.log" "${TMP}/v262-setdomain-cdn.log"; then
+        ok "v2.6.2 改伪装/CDN域名直接删旧DNS不提示手动删"
+    else bad "v2.6.2 改域名删旧DNS: deleted=$(cat "${TMP}/v262-old-dns-deleted" 2>/dev/null) log=$(cat "${TMP}/v262-setdomain-camo.log" "${TMP}/v262-setdomain-cdn.log")"; fi
+else bad "v2.6.2 cmd_set_domain应成功: $(cat "${TMP}/v262-setdomain-camo.log" "${TMP}/v262-setdomain-cdn.log" 2>/dev/null)"; fi
 
 # 20) 重置单出站不连带共享轮换/其它出站
 read_env_file
@@ -3890,9 +3984,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.6.1"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.6.1' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.6.1" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.6.2"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.6.2' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.6.2" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----

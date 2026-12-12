@@ -33,7 +33,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.6.1"
+SCRIPT_VERSION="2.6.2"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -666,6 +666,21 @@ enabled_protocols() {
     for f in ${PROTOCOL_FEATURES}; do
         feature_enabled "${f}" && printf '%s\n' "${f}"
     done
+}
+
+protocols_display() {
+    # 协议列表展示：伪装站 camo 不是协议，不混进协议清单；
+    # 已启用时只在末尾注明（含伪装站），随 anytls/hy2 自动存在。
+    local f out=""
+    for f in ${PROTOCOL_FEATURES}; do
+        feature_enabled "${f}" && out="${out:+${out},}${f}"
+    done
+    [ -n "${out}" ] || out="无"
+    if feature_enabled camo; then
+        printf '%s（含伪装站）' "${out}"
+    else
+        printf '%s' "${out}"
+    fi
 }
 
 needs_cf_cert() {
@@ -7412,7 +7427,7 @@ status_summary_lines() {
     local nginx_ver
     nginx_ver="$(nginx_current_version)"
     [ -n "${nginx_ver}" ] && printf 'nginx 版本: %s\n' "${nginx_ver}"
-    printf '已装协议: %s\n' "${CFG_FEATURES}"
+    printf '已装协议: %s\n' "$(protocols_display)"
     local name
     for name in $(all_outbound_names); do
         printf '出站 %s 绑定: %s\n' "${name}" "$(bindings_display "${name}")"
@@ -11435,7 +11450,9 @@ cmd_disable() {
     # 真删除协议/功能（v2.6.0 起不再是禁用保留）：确认后彻底
     # 删除其配置/凭据/绑定/节点，DNS/规则清理，证书按剩余
     # 域名精确重签或清理，无反悔；需要时用 enable 重新添加
-    # （全新凭据/新节点，客户端须重新导入）。
+    # （全新凭据/新节点，客户端须重新导入）。伪装站是 TLS
+    # 基础：删 anytls/hy2 等协议不连带删伪装站/证书/DNS，
+    # 只在卸载或明确 disable camo 时才清。
     require_installed
     local feature="${1:-}"
     [ -n "${feature}" ] || die "用法: $0 disable <reality|anytls|hy2|cdn|ss2022|camo>（真删除，无反悔）"
@@ -11504,9 +11521,14 @@ cmd_disable() {
     elif [ "${old_groups}" != "${new_groups}" ]; then
         cert_note="被删功能的证书文件清理（证书备份池保留）"
     fi
-    local cf_note=""
+    local cf_note="" retain_note=""
     [ -n "${del_domain}" ] && cf_note="；删除 DNS 记录 ${del_domain}$([ "${feature}" = "cdn" ] && printf ' 与 Origin/Cache 规则')"
-    confirm "确认彻底删除功能 ${feature}？（其配置/凭据/绑定/节点全部删除、无反悔，重新添加是全新凭据、客户端须重新导入${cf_note}；${cert_note}）" || return 1
+    case "${feature}" in
+        anytls|hy2)
+            feature_enabled camo \
+                && retain_note="；伪装站/证书/DNS 保留不连带删除" ;;
+    esac
+    confirm "确认彻底删除功能 ${feature}？（其配置/凭据/绑定/节点全部删除、无反悔，重新添加是全新凭据、客户端须重新导入${cf_note}${retain_note}；${cert_note}）" || return 1
     begin_change
     install_traps
     CFG_FEATURES="$(normalize_features "${remaining}")"
@@ -11921,7 +11943,15 @@ cmd_set_domain() {
     if [ "${kind}" = "cdn" ] || [ "$(domain_proxied)" = "true" ]; then
         ssl_note="；橙云 zone SSL 确保 Full Strict"
     fi
-    if ! confirm "确认把 ${kind} 域名从 ${old_domain:-无} 改为 ${new_domain}？（建新 DNS、重签证书${ssl_note}；客户端须重新导入；旧域名 DNS 保留待手动清理）"; then
+    # 改域名即删旧站数据：旧 DNS/旧证书登记（CDN 另含旧 zone
+    # 规则）一并删除、无反悔，不保留、不提示手动删；确认前明示。
+    local confirm_msg=""
+    if [ "${kind}" = "camo" ]; then
+        confirm_msg="确认把伪装站域名从 ${old_domain:-无} 改为 ${new_domain}？（老站脚本内所有数据及 Cloudflare 上数据（旧 DNS 记录、旧证书登记等）将一并删除、无反悔；建新 DNS、重签证书${ssl_note}；客户端须重新导入）"
+    else
+        confirm_msg="确认把 CDN 域名从 ${old_domain:-无} 改为 ${new_domain}？（旧 DNS 记录、旧证书登记等 Cloudflare 上旧数据将一并删除、无反悔；建新 DNS、重签证书${ssl_note}；客户端须重新导入）"
+    fi
+    if ! confirm "${confirm_msg}"; then
         CFG_CAMO_ZONE="${old_camo_zone}"; CFG_ZONE="${old_main_zone}"
         CFG_SEPARATE_CAMO_ZONE="${old_sep}"
         CFG_CAMO_PREFIX="${old_camo_prefix}"; CFG_CDN_PREFIX="${old_cdn_prefix}"
@@ -11965,8 +11995,36 @@ cmd_set_domain() {
         rm -f "${CAMO_CERT_PATH}" "${CAMO_KEY_PATH}" \
             "${CAMO_CERT_PATH}.tmp" "${CAMO_KEY_PATH}.tmp"
     fi
+    # 旧证书登记一并清（issue_certs 已清一遍，这里显式再清，
+    # 确保旧域名登记不残留续期）；旧站页面由 finish_change
+    # 按新域名重写覆盖。
+    cleanup_stale_acme_registrations
+    # 旧 DNS 记录直接删除（事务内，失败回滚恢复旧记录与旧
+    # 配置）：不保留、不提示手动删。CDN 换 zone 时旧 zone 的
+    # 自有 Origin/Cache 规则一并删（同 zone 已被新规则覆盖）。
+    if [ -n "${old_domain}" ] && [ "${old_domain}" != "${new_domain}" ]; then
+        local old_zone_id=""
+        if [ "${old_zone}" = "${zone}" ]; then
+            if [ "${kind}" = "camo" ] && separate_camo_zone; then
+                old_zone_id="${CFG_CAMO_ZONE_ID}"
+            else
+                old_zone_id="${CFG_ZONE_ID}"
+            fi
+        fi
+        [ -n "${old_zone_id}" ] \
+            || old_zone_id="$(cf_zone_id_for "${old_zone}")" \
+            || die "查询旧域名 ${old_domain} 所在 zone（${old_zone}）失败，改域名已取消、旧数据未动。"
+        [ -n "${old_zone_id}" ] \
+            || die "查不到旧域名 ${old_domain} 所在 zone（${old_zone}），改域名已取消、旧数据未动。"
+        if [ "${kind}" = "cdn" ] && [ "${old_zone}" != "${zone}" ]; then
+            cf_remove_cdn_rules "${old_zone_id}" \
+                || die "删除旧 CDN 域名 ${old_domain} 的 Origin/Cache 规则失败，改域名已回滚。"
+        fi
+        cf_delete_domain_records "${old_zone_id}" "${old_domain}" \
+            || die "删除旧域名 ${old_domain} 的 DNS 记录失败，改域名已回滚。"
+    fi
     finish_change
-    log "${kind} 域名已更新为 ${new_domain}。旧域名 ${old_domain} 的 DNS 记录保留，如不需要请到 Cloudflare 手动删除。"
+    log "${kind} 域名已更新为 ${new_domain}。旧域名 ${old_domain} 的 DNS 记录与旧证书登记已删除。"
     print_client_info
 }
 
@@ -13189,17 +13247,17 @@ menu_protocol_label() {
         cdn) printf 'cdn（回源端口 %s/TCP，客户端 %s:443）' \
             "${CFG_CDN_ORIGIN_PORT:-随机}" "${CFG_CDN_PREFERRED_DOMAIN}" ;;
         ss2022) printf 'ss2022（端口 %s/TCP+UDP）' "${CFG_SS_PORT:-随机}" ;;
-        camo) printf 'camo（伪装站 https://%s/）' "${CFG_CAMO_DOMAIN:-未定}" ;;
     esac
 }
 
 menu_add_remove_protocol() {
     # 增删拆开：先选增加/删除；增加只列未安装（并提示已安装），
-    # 删除只列已安装。编号为当前列表序号。
+    # 删除只列已安装。编号为当前列表序号。伪装站 camo 不是
+    # 协议、不进增删列表，随 anytls/hy2 自动存在。
     local mode="" answer="" feat="" i
-    local all_feats=(reality anytls hy2 cdn ss2022 camo)
+    local all_feats=(reality anytls hy2 cdn ss2022)
     local listed=()
-    printf '\n当前功能: %s\n\n' "${CFG_FEATURES}"
+    printf '\n当前协议: %s\n\n' "$(protocols_display)"
     printf '  1) 增加协议\n\n'
     printf '  2) 删除协议\n\n'
     printf '  0) 返回\n\n'
@@ -13208,7 +13266,7 @@ menu_add_remove_protocol() {
     mode="$(normalize_number "${mode}")"
     case "${mode}" in
         1)
-            printf '\n已安装: %s\n\n' "${CFG_FEATURES}"
+            printf '\n已安装: %s\n\n' "$(protocols_display)"
             for feat in "${all_feats[@]}"; do
                 feature_enabled "${feat}" || listed+=("${feat}")
             done
@@ -13470,7 +13528,7 @@ menu_installed() {
         # 首页只留简短一行（版本+协议），完整状态汇总点
         # 「查看脚本设置/状态」再显示，不进菜单就刷一大段。
         printf '\nsingbox-lite %s，协议: %s\n\n' \
-            "${SCRIPT_VERSION}" "${CFG_FEATURES}"
+            "${SCRIPT_VERSION}" "$(protocols_display)"
         cat <<'EOF'
   1) 查看现有节点
 

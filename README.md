@@ -7,7 +7,7 @@ Origin Rule 与 ACME DNS-01 证书。一台入口机可同时跑多个协议；
 
 本项目主要由 Muse AI 协助设计、编写与测试，需求与取舍由作者决定。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.6.1（RC2）
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.6.2（RC2）
 - 支持：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
 - 不使用 Docker、不带面板；装好后用快捷命令 `singbox` 管理
 - 模型是要么安装、要么卸载：没有备份/恢复、订阅、流量统计、
@@ -73,7 +73,9 @@ bash install.sh install --yes \
 - 查看节点默认只出链接（每条空一行）；YAML 用 `singbox show yaml`，
   全量 `singbox show all`。中转 outbound JSON 只在纯中转机显示。
 - 修改：增删协议（先选增加/删除，增加只列未安装并提示已安装、
-  删除只列已安装）、出站管理与绑定、改端口/域名/前缀/凭据、
+  删除只列已安装；伪装站不是协议、不进增删列表，随 AnyTLS/Hy2
+  自动存在，协议行只注明「含伪装站」）、出站管理与绑定、
+  改端口/域名/前缀/凭据、
   换 Token、WARP 管理。能编号就不打关键词；无效序号提示重输。
 - `singbox doctor` 只读自检服务/端口/证书/DDNS/黄云/时钟/伪装站/
   WARP/资源，逐项 ✓/⚠/✗；`singbox test-nodes` 逐个实连节点池
@@ -173,8 +175,14 @@ singbox warp status
 ## 修改、卸载与证书
 
 - 增删协议真增删：删除即清配置/凭据/绑定/节点、无反悔，
-  重新添加全新凭据须重新导入；anytls/hy2 在时不能删 camo；
-  最后一个协议只能卸载。删 cdn/camo 同步删 DNS/规则。
+  重新添加全新凭据须重新导入；伪装站随 AnyTLS/Hy2 自动存在、
+  不单独增删，删 AnyTLS/Hy2 等协议不连带删伪装站/证书/DNS
+  （只在卸载或明确操作时才清）；最后一个协议只能卸载。
+  删 cdn 同步删其 DNS/规则。
+- 改伪装/CDN 域名：确认前明示老站脚本内数据及 Cloudflare
+  上旧数据（旧 DNS 记录、旧证书登记，CDN 换 zone 另含旧规则）
+  一并删除、无反悔；确认后直接删，不保留、不提示手动删，
+  旧站页面按新域名重写。删除失败则整次改域名回滚。
 - 每次修改备份 → 变更 → 校验 → 重启，失败/中断自动回滚
   （含 Cloudflare 补偿；apt 包、已签证书限流等无法撤销项会明示）。
 - 卸载两种：普通（默认，保留证书备份到
