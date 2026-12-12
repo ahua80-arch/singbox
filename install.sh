@@ -27,7 +27,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="2.4.0"
+SCRIPT_VERSION="2.4.1"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -62,7 +62,13 @@ SERVICE_USER="singboxlite"
 OS_RELEASE_FILE="${SINGBOX_LITE_OS_RELEASE:-/etc/os-release}"
 GITHUB_API_LATEST="https://api.github.com/repos/SagerNet/sing-box/releases/latest"
 CF_API_BASE="${SINGBOX_CF_API_BASE:-https://api.cloudflare.com/client/v4}"
-WARP_API_BASE="${SINGBOX_WARP_API_BASE:-https://api.cloudflareclient.com/v0a2158}"
+WARP_API_HOST="${SINGBOX_WARP_API_HOST:-https://api.cloudflareclient.com}"
+# WARP 注册无公开的客户端版本查询接口：内置已知版本候选（新→旧），
+# 注册被版本相关错误拒绝时自动换下一候选重试，成功版本存状态优先用。
+# 格式: 接口路径|CF-Client-Version|User-Agent
+WARP_CLIENT_CANDIDATES="v0a5641|a-6.38.9-5641|1.1.1.1/6.38.9-5641 (Android 16.0.0)
+v0a2158|a-7.21-0721|okhttp/3.12.1
+v0a2158|a-6.10-2158|okhttp/3.12.1"
 ACME_VERSION="3.1.8"
 ACME_TARBALL_URL="https://github.com/acmesh-official/acme.sh/archive/refs/tags/${ACME_VERSION}.tar.gz"
 DEFAULT_CDN_PREFERRED_DOMAIN="cf.877774.xyz"
@@ -136,7 +142,7 @@ reset_cfg() {
     CFG_SEPARATE_CAMO_ZONE=0
     CFG_CAMO_COMPANY="" CFG_CAMO_THEME=""
     CFG_WARP_ENABLED=0 CFG_WARP_MODE="" CFG_WARP_ORG="" CFG_WARP_EMAIL=""
-    CFG_WARP_DOMAINS="" CFG_WARP_READY=0
+    CFG_WARP_DOMAINS="" CFG_WARP_READY=0 CFG_WARP_CLIENT=""
     CFG_CAMO_NEWS_DAYS="" CFG_CAMO_UPTIME="" CFG_CAMO_EMPLOYEES=""
     CFG_CAMO_OFFICES="" CFG_CAMO_EXT=""
 }
@@ -1656,6 +1662,7 @@ WARP_ORG=${CFG_WARP_ORG}
 WARP_EMAIL=${CFG_WARP_EMAIL}
 WARP_DOMAINS=${CFG_WARP_DOMAINS}
 WARP_READY=${CFG_WARP_READY}
+WARP_CLIENT=${CFG_WARP_CLIENT}
 EOF
     chmod 600 "${tmp}"
     mv "${tmp}" "${ENV_PATH}"
@@ -1720,6 +1727,7 @@ read_env_file() {
             WARP_EMAIL) CFG_WARP_EMAIL="${value}" ;;
             WARP_DOMAINS) CFG_WARP_DOMAINS="${value}" ;;
             WARP_READY) CFG_WARP_READY="${value}" ;;
+            WARP_CLIENT) CFG_WARP_CLIENT="${value}" ;;
         esac
     done < "${ENV_PATH}"
     [ -n "${CFG_CDN_PREFERRED_DOMAIN}" ] \
@@ -2621,17 +2629,31 @@ warp_parse_endpoint() {
     printf '%s %s' "${addr}" "${port}"
 }
 
-warp_register_api() {
-    # $1 模式 free|zero-trust，$2 JWT（zero-trust 时），$3 WG 公钥。
-    # 成功输出注册响应 JSON；失败返回 1 并把原因写 stderr（不含凭据）。
-    # 接口为 WARP 客户端非官方接口，参数与公开实现（wgcf /
-    # warp_wireguard_gen）一致；ZT 认证头 CF-Access-Jwt-Assertion，
-    # 可用 SINGBOX_WARP_ZT_HEADER 覆盖（未实测真实 ZT 注册）。
-    local mode="$1" jwt="${2:-}" pubkey="$3" body
+warp_client_candidates() {
+    # 输出候选行（接口路径|客户端版本|UA）：上次成功版本优先，其后内置新→旧，去重。
+    # 环境变量 SINGBOX_WARP_API_BASE / SINGBOX_WARP_CLIENT_VERSION 显式指定时只用它。
+    if [ -n "${SINGBOX_WARP_API_BASE:-${WARP_API_BASE:-}}" ] || [ -n "${SINGBOX_WARP_CLIENT_VERSION:-}" ]; then
+        local base="${SINGBOX_WARP_API_BASE:-${WARP_API_BASE:-${WARP_API_HOST}/v0a2158}}"
+        printf '%s|%s|%s\n' "${base##*/}" \
+            "${SINGBOX_WARP_CLIENT_VERSION:-a-6.10-2158}" \
+            "${SINGBOX_WARP_USER_AGENT:-okhttp/3.12.1}"
+        return 0
+    fi
+    { [ -n "${CFG_WARP_CLIENT:-}" ] && printf '%s\n' "${CFG_WARP_CLIENT}"
+      printf '%s\n' "${WARP_CLIENT_CANDIDATES}"; } | awk '!seen[$0]++'
+}
+
+warp_register_api_once() {
+    # $1 模式，$2 JWT，$3 公钥，$4 候选行。成功输出响应 JSON；
+    # 失败返回码: 2=版本相关拒绝可换候选重试，1=其他失败。原因写 stderr。
+    local mode="$1" jwt="$2" pubkey="$3" cand="$4" body
+    local api_path client_version user_agent
+    api_path="${cand%%|*}"; cand="${cand#*|}"
+    client_version="${cand%%|*}"; user_agent="${cand#*|}"
     if [ "${mode}" = "zero-trust" ]; then
         body="$(jq -cn --arg key "${pubkey}" '{
-            fcm_token: "", install_id: "", key: $key,
-            locale: "en_US", model: "PC",
+            key: $key, install_id: "", fcm_token: "",
+            type: "Android", locale: "en_US", model: "PC",
             name: "singbox-lite", serial_number: ""
         }')" || return 1
     else
@@ -2646,14 +2668,13 @@ warp_register_api() {
             tos: $tos, model: "PC", type: "Android", locale: "en_US"
         }')" || return 1
     fi
-    local tmp_cfg tmp_out http_code response
+    local tmp_cfg tmp_out http_code response base_url
     tmp_cfg="$(mktemp "${TMPDIR:-/tmp}/singbox-lite-warp.XXXXXX")"
     tmp_out="$(mktemp "${TMPDIR:-/tmp}/singbox-lite-warpout.XXXXXX")"
     chmod 600 "${tmp_cfg}"
     {
-        printf 'header = "CF-Client-Version: %s"\n' \
-            "${SINGBOX_WARP_CLIENT_VERSION:-a-6.10-2158}"
-        printf 'header = "User-Agent: okhttp/3.12.1"\n'
+        printf 'header = "CF-Client-Version: %s"\n' "${client_version}"
+        printf 'header = "User-Agent: %s"\n' "${user_agent}"
         printf 'header = "Content-Type: application/json"\n'
         printf 'header = "Accept: application/json"\n'
         if [ "${mode}" = "zero-trust" ]; then
@@ -2661,13 +2682,18 @@ warp_register_api() {
                 "${SINGBOX_WARP_ZT_HEADER:-CF-Access-Jwt-Assertion}" "${jwt}"
         fi
     } > "${tmp_cfg}"
+    if [ -n "${SINGBOX_WARP_API_BASE:-${WARP_API_BASE:-}}" ]; then
+        base_url="${SINGBOX_WARP_API_BASE:-${WARP_API_BASE}}"
+    else
+        base_url="${WARP_API_HOST}/${api_path}"
+    fi
     local curl_args=(-sS --connect-timeout 10 --max-time 30
         -K "${tmp_cfg}" -X POST -o "${tmp_out}" -w '%{http_code}'
         --data "${body}")
-    case "${WARP_API_BASE}" in
+    case "${base_url}" in
         https://*) curl_args+=(--tlsv1.2 --tls-max 1.2) ;;
     esac
-    http_code="$(curl "${curl_args[@]}" "${WARP_API_BASE}/reg" 2>/dev/null \
+    http_code="$(curl "${curl_args[@]}" "${base_url}/reg" 2>/dev/null \
         || printf '000')"
     response="$(cat "${tmp_out}" 2>/dev/null || true)"
     rm -f "${tmp_cfg}" "${tmp_out}"
@@ -2682,8 +2708,16 @@ warp_register_api() {
             err="$(printf '%s' "${response}" \
                 | jq -r '.errors[]? | "\(.code // ""): \(.message // "")"' \
                     2>/dev/null | head -n 2 | tr '\n' ';' || true)"
-            printf 'WARP 注册被拒绝（HTTP %s%s）。' "${http_code}" \
-                "${err:+，${err}}" >&2
+            printf 'WARP 注册被拒绝（HTTP %s，客户端版本 %s%s）。' \
+                "${http_code}" "${client_version}" "${err:+，${err}}" >&2
+            # 版本相关拒绝：429（不像官方客户端）/404（接口路径淘汰）/
+            # 426，或错误信息提及版本升级——换下一候选重试。
+            case "${http_code}" in
+                429|404|426) return 2 ;;
+            esac
+            case "$(printf '%s' "${err}" | tr 'A-Z' 'a-z')" in
+                *version*|*upgrade*|*outdated*|*client*) return 2 ;;
+            esac
             if [ "${mode}" = "zero-trust" ]; then
                 printf 'ZT token 约 60 秒过期，过期请重新打开组织登录页取新 token 再重试。' >&2
             fi
@@ -2696,6 +2730,32 @@ warp_register_api() {
         return 1
     }
     printf '%s' "${response}"
+}
+
+warp_register_api() {
+    # $1 模式 free|zero-trust，$2 JWT（zero-trust 时），$3 WG 公钥。
+    # 依次用候选客户端版本注册；成功把候选存 CFG_WARP_CLIENT（随状态持久化）。
+    local mode="$1" jwt="$2" pubkey="$3" cand resp rc
+    while IFS= read -r cand; do
+        [ -n "${cand}" ] || continue
+        resp="$(warp_register_api_once "${mode}" "${jwt}" "${pubkey}" "${cand}")"
+        rc=$?
+        if [ "${rc}" -eq 0 ]; then
+            # 本函数在命令替换子 shell 里跑，成功候选经文件回传父 shell
+            printf '%s' "${cand}" > "${TMPDIR:-/tmp}/singbox-lite-warp-client-$$" 2>/dev/null || true
+            printf '%s' "${resp}"
+            return 0
+        fi
+        if [ "${rc}" -eq 2 ]; then
+            printf ' 换客户端版本重试…' >&2
+            continue
+        fi
+        return 1
+    done <<EOF
+$(warp_client_candidates)
+EOF
+    printf 'WARP 注册所有客户端版本候选均被拒绝，接口可能已变更；可手动粘贴 wg-quick 配置，或等脚本更新候选版本。' >&2
+    return 1
 }
 
 warp_cred_from_response() {
@@ -2754,9 +2814,14 @@ warp_register() {
     }
     priv="${keypair% *}"; pub="${keypair#* }"
     log "正在注册 WARP 设备（$(warp_mode_display "${mode}")）..."
+    rm -f "${TMPDIR:-/tmp}/singbox-lite-warp-client-$$"
     if ! resp="$(warp_register_api "${mode}" "${jwt}" "${pub}")"; then
         printf '\n' >&2
         return 1
+    fi
+    if [ -r "${TMPDIR:-/tmp}/singbox-lite-warp-client-$$" ]; then
+        CFG_WARP_CLIENT="$(cat "${TMPDIR:-/tmp}/singbox-lite-warp-client-$$")"
+        rm -f "${TMPDIR:-/tmp}/singbox-lite-warp-client-$$"
     fi
     make_tmp
     tmp_cred="${TMP_DIR}/warp-cred-$$.json"

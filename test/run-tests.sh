@@ -1935,6 +1935,8 @@ class H(BaseHTTPRequestHandler):
         if self.path.endswith("/fail/reg"):
             return self.send_html('{"errors":[{"code":1,"message":"boom"}]}', 500)
         if self.path.endswith("/reg"):
+            if self.headers.get("CF-Client-Version") == "a-6.38.9-5641":
+                return self.send_html('{"errors":[{"code":429,"message":"client version outdated"}]}', 429)
             if self.headers.get("CF-Access-Jwt-Assertion") == "bad.jwt.token":
                 return self.send_html('{"errors":[{"code":401,"message":"bad jwt"}]}', 401)
             resp = {
@@ -2055,6 +2057,31 @@ cred = json.load(open(sys.argv[2]))
 assert cred["reserved"] == [1, 2, 3] and cred["endpoint_port"] == 2408
 assert cred["addresses"] == ["172.16.0.2/32", "2606:4700:110::2/128"], cred
 PYEOF
+
+
+# 客户端版本候选：最新被 429 拒后自动换下一候选，成功版本存状态
+WARP_API_BASE_SAVED2="${WARP_API_BASE}"; WARP_API_BASE=""
+WARP_API_HOST="http://127.0.0.1:${WARP_MOCK_PORT}"
+CFG_WARP_CLIENT=""; CFG_WARP_READY=0; rm -f "${WARP_CRED_PATH}"
+: > "${TMP}/warp-requests.log"
+warp_attempt_register 0 >/dev/null 2>&1
+[ "${CFG_WARP_READY}" = "1" ] \
+    && [ "${CFG_WARP_CLIENT}" = "v0a2158|a-7.21-0721|okhttp/3.12.1" ] \
+    && ok "WARP 版本候选重试+成功版本存状态" || bad "WARP 版本候选重试: ${CFG_WARP_CLIENT}"
+python3 - "${TMP}/warp-requests.log" <<'PYEOF' && ok "WARP 重试请求顺序新到旧" || bad "WARP 重试顺序"
+import json, sys
+reqs=[json.loads(l) for l in open(sys.argv[1]) if '"path"' in l]
+reg=[r for r in reqs if r["path"].endswith("/reg")]
+assert reg[0]["path"].endswith("/v0a5641/reg"), reg
+assert reg[0]["headers"]["cf-client-version"]=="a-6.38.9-5641"
+assert reg[1]["path"].endswith("/v0a2158/reg"), reg
+assert reg[1]["headers"]["cf-client-version"]=="a-7.21-0721"
+PYEOF
+# 上次成功版本优先：候选表第一行即存的版本
+[ "$(warp_client_candidates | head -n1)" = "${CFG_WARP_CLIENT}" ] \
+    && ok "WARP 成功版本下次优先" || bad "WARP 成功版本优先"
+WARP_API_BASE="${WARP_API_BASE_SAVED2}"
+WARP_API_HOST="https://api.cloudflareclient.com"
 
 # 配置生成：endpoint + 路由顺序 私网->中转->WARP(direct)->direct->拒绝
 CFG_FEATURES="reality,anytls,hy2,cdn,camo"
