@@ -9,6 +9,8 @@ Origin Rule 与 ACME DNS-01 证书签发。一台入口机可同时跑多个协�
 本项目主要由 Muse AI 协助设计、编写与测试，需求与取舍由作者决定。
 
 - 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.4.3
+  （RC，Release Candidate）：功能已完整并双机实测通过，待客户端
+  导入与 Zero Trust WARP 实连确认后转正式版
 - 支持系统：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
 - 不使用 Docker，不带面板；装好后用快捷命令 `singbox` 管理
 - 模型是要么安装、要么卸载：没有备份/恢复、订阅链接、流量统计、
@@ -680,13 +682,24 @@ CF API 外：查看节点/YAML、合并更新、菜单、出站全类型链接�
 跳过、repair、伪装站/CDN 200、masquerade、未知 SNI 落伪装站，
 证书全程复用未重签，测后恢复原状），v2.3.5–v2.3.9（重启容错、
 `singbox status`、节点名前缀国家+公司首词选项式、伪装前缀默认
-公司名首词）已部署测试机。v2.4.0 新增可选 WARP 域名分流（免费版/Zero Trust 邮箱验证码/
-手动 wg-quick、重新注册），本地 mock 测试覆盖注册请求、OTP 表单
-流程、路由优先级与失败保留，未真注册、未上测试机。仍需验证：
-WARP 真实注册（免费版与 Zero Trust 验证码）与出口连通、新架构下 AnyTLS（8443）/
-Hy2 节点重新导入客户端实连、绑定中转节点实际连通、真双机中转
-（出口变中转 IP）、四客户端逐协议真机导入、IPv6 实机、已有系统
-nginx 共存、普通卸载+重装、生产部署。
+公司名首词）已部署测试机。v2.4.0 新增可选 WARP 域名分流（免费版/
+Zero Trust 邮箱验证码/手动 wg-quick、重新注册），v2.4.1 注册客户端
+版本候选自动重试，v2.4.2 健康自检 `doctor`、节点连通性自测
+`test-nodes`、日志查看 `logs`，v2.4.3 修复自测 SOCKS 代理绕过
+假阳性。本地单元/mock 测试 350 项全过。
+
+v2.4.3（RC）双机实测通过：真双机中转（AnyTLS/Hy2 经中转机出口
+IP 正确、跨机 UDP 通、两台互绑）、全出站类型流量（脚本建
+Reality/SS2022 节点 + 模拟入站 AnyTLS/Hy2/Trojan/VMess/VLESS-WS/
+TUIC/SOCKS/HTTP，逐个作上游出站出口 IP 正确）、WARP 免费版真实
+注册与出口（warp=on，direct 节点走 WARP、经中转节点不走）、普通
+卸载+重装+再卸载清理干净、无域名 Reality+SS2022 入口形态、
+`doctor`/`test-nodes`/`logs`。测后入口机恢复原状、第二台卸载干净，
+证书全程复用未重签。
+
+仍需验证：四客户端（v2rayN / Clash Verge / Shadowrocket / Anywhere）
+导入实连、Zero Trust WARP 邮箱验证码实连、全量卸载、改 CF API、
+IPv6 实机、生产部署。客户端导入与 Zero Trust 实连确认后转正式版。
 
 ## v2.3.0 迁移说明
 
