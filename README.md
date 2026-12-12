@@ -4,7 +4,7 @@
 Origin Rule 与 ACME DNS-01 证书签发。一台入口机可同时跑多个协议，
 节点按「协议 × 出站」组合生成，用哪个节点就是哪个出站（直连或经中转 VPS）。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.3.7
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.3.8
 - 支持系统：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
 - 不使用 Docker，不带面板；装好后用快捷命令 `singbox` 管理
 - 模型是要么安装、要么卸载：没有备份/恢复、订阅链接、流量统计、
@@ -31,9 +31,10 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
    选 AnyTLS / Hy2 会自动带上伪装站（其 TLS 用伪装域名，网页常开）。
 5. 伪装 / CDN 名称只输前缀（如 `www`），脚本自动拼接所选域名；
    Reality 域名由用户完整输入；AnyTLS 独立端口默认 8443。
-6. 节点名前缀默认自动生成「国家代码-公司名首词」（如 `SG-ZENIX`，
-   节点名 `SG-ZENIX-AnyTLS-direct-v4`），多台 VPS 导入同一客户端
-   可区分；回车接受，可改自定义（如 `HK-01`），输入 `none` 无前缀。
+6. 节点名前缀选项式询问：`1` 自动生成「国家代码-公司名首词」
+   （如 `SG-ZENIX`，节点名 `SG-ZENIX-AnyTLS-direct-v4`，显示探测
+   结果）、`2` 自定义（如 `HK-01`）、`3` 无前缀，回车默认 `1`。
+   多台 VPS 导入同一客户端可区分。
    国家 / 公司用本机公网 IP 查询 ipapi.co / ipinfo.io（常规 IP 信息
    服务，只发本机公网 IP）；公司首词查不到或不合法时回退
    「国家-ASN」（如 `SG-AS209604`），都查不到回退主机名、不阻断安装。
@@ -248,9 +249,10 @@ CDN 前缀或主域名、换 Cloudflare Token（验证通过才替换）、重�
   （如 `SG-ZENIX`，用本机公网 IP 查 ipapi.co / ipinfo.io；
   公司首词查不到/不合法回退「国家-ASN」，都查不到回退主机名）；
   非交互未给 `--node-name-prefix` / `NODE_NAME_PREFIX` 同样自动生成，
-  给 `none` 表示无前缀。存量安装升级不自动改名。修改菜单或
-  `singbox set-node-name-prefix auto` 可重新探测生成，自定义直接给
-  名字，不给参数 / `none` 即清空；首尾连字符/空格自动去掉
+  给 `none` 表示无前缀。存量安装升级不自动改名。修改菜单改前缀
+  同样选项式（`1` 自动生成 / `2` 自定义 / `3` 无前缀 / `0` 返回）；
+  命令行 `singbox set-node-name-prefix auto|none|自定义` 不变，
+  不给参数即清空；首尾连字符/空格自动去掉
   （不会出现双连字符）。状态摘要显示当前前缀。
 - `singbox status` 独立输出状态摘要（与菜单顶部一致，非交互可用）；
   `repair` / `ddns` / `renew-cert` 亦可命令行直接跑，见 `--help`。

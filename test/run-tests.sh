@@ -1710,5 +1710,88 @@ printf '%s' "${STATUS_OUT}" | grep -q '节点名前缀: SG-ZENIX' \
 CFG_NODE_NAME_PREFIX="hk1"; write_env_file
 
 
+# ---- v2.3.8 节点名前缀选项式询问（pty）----
+# 安装：回车默认 1 自动生成（显示探测结果）/ 2 自定义 / 3 无前缀 / 非法重选
+# 修改菜单：1 自动 / 2 自定义 / 3 无前缀 / 0 返回 / 非法重选
+cat > "${TMP}/prefix-menu-driver.sh" <<'DRIVER'
+#!/usr/bin/env bash
+export SINGBOX_LITE_PREFIX="$1"
+source "$2/install.sh"
+set +e
+auto_node_name_prefix() { printf 'SG-ZENIX'; }
+cmd_set_node_name_prefix() { printf 'SET:%s\n' "${1:-}"; }
+CFG_NODE_NAME_PREFIX="OLD"
+case "$3" in
+    install) prompt_node_name_prefix_install
+             printf 'RESULT:%s\n' "${CFG_NODE_NAME_PREFIX}" ;;
+    menu) menu_set_node_name_prefix; printf 'DONE\n' ;;
+esac
+DRIVER
+run_prefix_pty() {
+    # $1 install|menu, $2 输入（\n 分隔）；输出 pty 全文
+    python3 - "${TMP}" "${SCRIPT_DIR}" "$1" "$2" <<'PYEOF'
+import os, pty, select, sys, time
+tmp, script_dir, mode, inputs = sys.argv[1:5]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv("/bin/bash", ["bash", f"{tmp}/prefix-menu-driver.sh",
+                           f"{tmp}/prefix", script_dir, mode])
+out = b""
+def drain(wait=0.4):
+    global out
+    end = time.time() + wait
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if r:
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            out += chunk
+            end = time.time() + 0.2
+drain()
+for line in inputs.split("\\n"):
+    os.write(fd, (line + "\n").encode())
+    drain()
+try:
+    os.waitpid(pid, 0)
+except ChildProcessError:
+    pass
+sys.stdout.write(out.decode(errors="replace"))
+PYEOF
+}
+PTY_OUT="$(run_prefix_pty install '')"
+printf '%s' "${PTY_OUT}" | grep -q '1) 自动生成（SG-ZENIX）' \
+    && printf '%s' "${PTY_OUT}" | grep -q 'RESULT:SG-ZENIX' \
+    && ok "安装前缀回车默认自动生成" || bad "安装前缀默认: ${PTY_OUT}"
+PTY_OUT="$(run_prefix_pty install '2\nHK-01')"
+printf '%s' "${PTY_OUT}" | grep -q 'RESULT:HK-01' \
+    && ok "安装前缀选 2 自定义" || bad "安装前缀自定义: ${PTY_OUT}"
+PTY_OUT="$(run_prefix_pty install '3')"
+printf '%s' "${PTY_OUT}" | tr -d '\r' | grep -q 'RESULT:$' \
+    && ok "安装前缀选 3 无前缀" || bad "安装前缀无前缀: ${PTY_OUT}"
+PTY_OUT="$(run_prefix_pty install '9\n1')"
+printf '%s' "${PTY_OUT}" | grep -q '输入不合法' \
+    && printf '%s' "${PTY_OUT}" | grep -q 'RESULT:SG-ZENIX' \
+    && ok "安装前缀非法重选" || bad "安装前缀非法: ${PTY_OUT}"
+PTY_OUT="$(run_prefix_pty menu '1')"
+printf '%s' "${PTY_OUT}" | grep -q '改节点名前缀（当前 OLD）' \
+    && printf '%s' "${PTY_OUT}" | grep -q 'SET:auto' \
+    && ok "修改菜单前缀选 1 自动生成" || bad "菜单前缀自动: ${PTY_OUT}"
+PTY_OUT="$(run_prefix_pty menu '2\nJP-02')"
+printf '%s' "${PTY_OUT}" | grep -q 'SET:JP-02' \
+    && ok "修改菜单前缀选 2 自定义" || bad "菜单前缀自定义: ${PTY_OUT}"
+PTY_OUT="$(run_prefix_pty menu '3')"
+printf '%s' "${PTY_OUT}" | grep -q 'SET:none' \
+    && ok "修改菜单前缀选 3 无前缀" || bad "菜单前缀无前缀: ${PTY_OUT}"
+PTY_OUT="$(run_prefix_pty menu '9\n0')"
+printf '%s' "${PTY_OUT}" | grep -q '输入不合法' \
+    && ! printf '%s' "${PTY_OUT}" | grep -q 'SET:' \
+    && printf '%s' "${PTY_OUT}" | grep -q 'DONE' \
+    && ok "修改菜单前缀非法重选、0 返回不改" || bad "菜单前缀返回: ${PTY_OUT}"
+
+
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]

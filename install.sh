@@ -24,7 +24,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="2.3.7"
+SCRIPT_VERSION="2.3.8"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -3459,6 +3459,69 @@ auto_node_name_prefix() {
     normalize_node_name_prefix "${prefix}"
 }
 
+prompt_custom_node_name_prefix() {
+    # 自定义前缀输入（安装/修改菜单选项 2）：规范化后输出到 stdout，
+    # 提示走 stderr；不合法重输，回车视为未输入请重输（无前缀走选项 3）。
+    local answer=""
+    while :; do
+        printf '自定义节点名前缀（如 HK-01）: ' >&2
+        read -r answer || true
+        answer="$(normalize_node_name_prefix "${answer}")"
+        case "${answer}" in
+            '') printf '未输入，请重输（无前缀请返回选 3）。\n' >&2 ;;
+            *[!A-Za-z0-9_-]*)
+                printf '节点名前缀不合法: %s（字母/数字/连字符/下划线），请重输。\n' \
+                    "${answer}" >&2 ;;
+            *) printf '%s' "${answer}"; return 0 ;;
+        esac
+    done
+}
+
+prompt_node_name_prefix_install() {
+    # 安装时节点名前缀选项式询问：1 自动生成（显示探测结果）/
+    # 2 自定义 / 3 无前缀，回车默认 1。结果写入 CFG_NODE_NAME_PREFIX。
+    local suggested choice=""
+    suggested="$(auto_node_name_prefix)"
+    while :; do
+        printf '节点名前缀:\n'
+        printf '  1) 自动生成（%s）\n' "${suggested:-无}"
+        printf '  2) 自定义\n'
+        printf '  3) 无前缀\n'
+        printf '选择 [1]: '
+        read -r choice || true
+        case "${choice}" in
+            ''|1) CFG_NODE_NAME_PREFIX="${suggested}"; break ;;
+            2) CFG_NODE_NAME_PREFIX="$(prompt_custom_node_name_prefix)"; break ;;
+            3) CFG_NODE_NAME_PREFIX=""; break ;;
+            *) printf '输入不合法，请选 1/2/3。\n' ;;
+        esac
+    done
+    CFG_NODE_NAME_PREFIX_SET=1
+}
+
+menu_set_node_name_prefix() {
+    # 修改菜单改节点名前缀选项式：1 自动生成 / 2 自定义 / 3 无前缀 /
+    # 0 返回。选号后走 cmd_set_node_name_prefix（确认与落盘同命令行）。
+    local choice="" custom=""
+    while :; do
+        printf '改节点名前缀（当前 %s）:\n' "${CFG_NODE_NAME_PREFIX:-无}"
+        printf '  1) 自动生成（国家-公司名首词）\n'
+        printf '  2) 自定义\n'
+        printf '  3) 无前缀\n'
+        printf '  0) 返回\n'
+        printf '选择: '
+        read -r choice || true
+        case "${choice}" in
+            1) cmd_set_node_name_prefix auto; return 0 ;;
+            2) custom="$(prompt_custom_node_name_prefix)"
+               cmd_set_node_name_prefix "${custom}"; return 0 ;;
+            3) cmd_set_node_name_prefix none; return 0 ;;
+            0|'') return 0 ;;
+            *) printf '输入不合法，请选 1/2/3/0。\n' ;;
+        esac
+    done
+}
+
 node_name() {
     # $1 协议显示名, $2 出站名, $3 后缀（v4/v6/空）
     local prefix=""
@@ -4690,23 +4753,9 @@ interactive_install_input() {
             die "入口 IP 不合法: ${CFG_SS_ALLOW_IP}"
         fi
     fi
-    # 节点名前缀默认自动生成国家-公司名首词（多台 VPS 导入时可区分），
-    # 回车接受，可改自定义（如 HK-01），none 表示无前缀。
-    local prefix_suggested prefix_answer=""
-    prefix_suggested="$(auto_node_name_prefix)"
-    printf '节点名前缀 [%s]（回车接受自动生成，输入自定义如 HK-01，none 无前缀）: ' \
-        "${prefix_suggested:-无}"
-    read -r prefix_answer || true
-    case "$(printf '%s' "${prefix_answer}" | tr 'A-Z' 'a-z')" in
-        '') prefix_answer="${prefix_suggested}" ;;
-        none) prefix_answer="" ;;
-    esac
-    prefix_answer="$(normalize_node_name_prefix "${prefix_answer}")"
-    case "${prefix_answer}" in
-        *[!A-Za-z0-9_-]*) die "节点名前缀不合法: ${prefix_answer}（字母/数字/连字符/下划线）" ;;
-    esac
-    CFG_NODE_NAME_PREFIX="${prefix_answer}"
-    CFG_NODE_NAME_PREFIX_SET=1
+    # 节点名前缀选项式询问：1 自动生成国家-公司名首词（多台 VPS
+    # 导入时可区分）/ 2 自定义 / 3 无前缀，回车默认 1。
+    prompt_node_name_prefix_install
     derive_domains
     validate_cfg_domains
     # 4) 权限探针 + DNS 冲突提前查
@@ -6484,12 +6533,7 @@ EOF
                 read -r answer || true
                 cmd_reset_credentials "${answer:-all}"
                 ;;
-            9)
-                printf '新节点名前缀（当前 %s；auto 自动生成国家-公司名首词，回车/none 清空）: ' \
-                    "${CFG_NODE_NAME_PREFIX:-无}"
-                read -r answer || true
-                cmd_set_node_name_prefix "${answer}"
-                ;;
+            9) menu_set_node_name_prefix ;;
             0|'') return 0 ;;
             *) printf '输入不合法，请重选。\n' ;;
         esac
