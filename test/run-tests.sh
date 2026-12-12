@@ -3834,9 +3834,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.5.4"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.5.4' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.5.4" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.5.5"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.5.5' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.5.5" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -5180,6 +5180,7 @@ CFG_FEATURES="ss2022"; CFG_SS_PORT=23458
 CFG_SS_SERVER_PSK="dGVzdHBzay10ZXN0cHNrLXRlc3Rwc2s="
 CFG_SS_ALLOW_IP="203.0.113.1"; CFG_WARP_ENABLED=0; CFG_WARP_READY=0
 CFG_PUBLIC_IPV4="198.51.100.7"; CFG_PUBLIC_IPV6=""
+CFG_VERSION="1.14.9"
 gen_credentials direct all
 write_singbox_config "${CONFIG_PATH}"
 CFG_PUBLIC_IPV4="198.51.100.8"
@@ -5332,6 +5333,144 @@ assert "cmd_ddns() {\n    require_root" in s
 assert "cmd_renew_cert() {\n    require_root" in s
 load = s[s.index("load_input()"):s.index("validate_feature_selection()", s.index("load_input()"))] if "validate_feature_selection()" in s[s.index("load_input()"):] else s[s.index("load_input()"):s.index("load_input()")+6000]
 assert "normalize_cfg_ports" not in load
+PYEOF
+
+
+
+# ---- v2.5.5 八项修复回归 ----
+# 1) sing-box 版本条件输出 dns/resolver：1.11 省略、1.12+ 输出、
+#    探不到保守省略；三处生成点一致（主配置实际生成验证，
+#    临时客户端静态断言走同一 helper）
+printf '#!/bin/sh\nif [ "$1" = version ]; then echo "sing-box version 1.11.15"; fi\nexit 0\n' \
+    > "${TMP}/v255-sb111"; chmod +x "${TMP}/v255-sb111"
+printf '#!/bin/sh\nif [ "$1" = version ]; then echo "sing-box version 1.12.0"; fi\nexit 0\n' \
+    > "${TMP}/v255-sb112"; chmod +x "${TMP}/v255-sb112"
+CFG_FEATURES="ss2022"; CFG_SS_PORT=23461
+CFG_SS_SERVER_PSK="dGVzdHBzay10ZXN0cHNrLXRlc3Rwc2s="
+CFG_WARP_ENABLED=0; CFG_WARP_READY=0; CFG_SS_ALLOW_IP=""
+CFG_PUBLIC_IPV4="198.51.100.11"; CFG_PUBLIC_IPV6=""
+gen_credentials direct all
+V255_BIN_SAVE="${BIN_PATH}"; V255_VER_SAVE="${CFG_VERSION}"
+BIN_PATH="${TMP}/v255-sb111"; CFG_VERSION="1.11.15"
+write_singbox_config "${TMP}/v255-cfg111.json"
+BIN_PATH="${TMP}/v255-sb112"; CFG_VERSION="1.12.0"
+write_singbox_config "${TMP}/v255-cfg112.json"
+BIN_PATH="${TMP}/v255-no-such-bin"; CFG_VERSION=""
+write_singbox_config "${TMP}/v255-cfgunknown.json"
+BIN_PATH="${V255_BIN_SAVE}"; CFG_VERSION="${V255_VER_SAVE}"
+python3 - "${TMP}/v255-cfg111.json" "${TMP}/v255-cfg112.json" \
+    "${TMP}/v255-cfgunknown.json" <<'PYEOF' && V255_DNS_OK=1 || V255_DNS_OK=0
+import json, sys
+old, new, unknown = (json.load(open(f)) for f in sys.argv[1:4])
+assert "dns" not in old and "default_domain_resolver" not in old["route"], old
+assert new["dns"]["servers"] == [{"type": "local", "tag": "local"}], new["dns"]
+assert new["route"]["default_domain_resolver"] == "local"
+assert "dns" not in unknown and "default_domain_resolver" not in unknown["route"]
+PYEOF
+if [ "${V255_DNS_OK}" -eq 1 ] \
+    && [ "$(grep -c 'singbox_supports_modern_dns' "${SCRIPT_DIR}/install.sh")" -ge 4 ]; then
+    ok "v2.5.5 sing-box版本条件dns/resolver三处一致"
+else bad "v2.5.5 版本条件dns"; fi
+
+# 3) refresh 临时文件残留：白名单 + 刷新前清理
+mkdir -p "${ETC_DIR}"; rm -f "${ETC_DIR}/${MANAGED_MARKER}"
+printf 'x' > "${ETC_DIR}/.config.AbC123"
+printf 'x' > "${ETC_DIR}/.config-bak.XyZ789"
+printf 'foreign' > "${ETC_DIR}/keep-foreign.txt"
+remove_install_dirs >/dev/null 2>&1
+if [ ! -e "${ETC_DIR}/.config.AbC123" ] \
+    && [ ! -e "${ETC_DIR}/.config-bak.XyZ789" ] \
+    && [ -f "${ETC_DIR}/keep-foreign.txt" ]; then
+    ok "v2.5.5 refresh临时文件入卸载白名单"
+else bad "v2.5.5 refresh临时文件白名单"; fi
+
+# 5) wireguard CIDR 校验 + dangers 非标准私网/含空格分词安全
+cat > "${TMP}/v255-wg-badcidr.json" <<'EOF'
+{"type":"wireguard","private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+ "address":["172.16.0.2/99"],
+ "peers":[{"address":"203.0.113.20","port":51820,
+   "public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+   "allowed_ips":["0.0.0.0/0"]}]}
+EOF
+validate_outbound_json "${TMP}/v255-wg-badcidr.json" >/dev/null 2>&1 \
+    && bad "v2.5.5 wireguard非法CIDR应拒绝" || ok "v2.5.5 wireguard CIDR校验"
+sed -i 's|172.16.0.2/99|172.16.0.2/32|; s|0.0.0.0/0|10.0.0.0/08|' \
+    "${TMP}/v255-wg-badcidr.json"
+validate_outbound_json "${TMP}/v255-wg-badcidr.json" >/dev/null 2>&1 \
+    && bad "v2.5.5 wireguard前导零CIDR应拒绝" || ok "v2.5.5 wireguard CIDR前导零拒绝"
+cat > "${TMP}/v255-dangers.json" <<'EOF'
+{"type":"wireguard","private_key":"x","address":["172.16.0.2/32"],
+ "peers":[{"address":"203.0.113.20","port":51820,"public_key":"y",
+   "allowed_ips":["127.1/32","0x7f000001/32","10.0.0.0 /8","0.0.0.0/0"]}]}
+EOF
+V255_DANGERS="$(outbound_json_dangers "${TMP}/v255-dangers.json")"
+V255_DCOUNT="$(printf '%s\n' "${V255_DANGERS}" | grep -c 'allowed_ips=')"
+[ "${V255_DCOUNT}" -eq 2 ] \
+    && ok "v2.5.5 dangers非标准私网检出且含空格不分词" \
+    || bad "v2.5.5 dangers检出数=${V255_DCOUNT}: ${V255_DANGERS}"
+# 5) wireguard 展示 peers 地址 + UDP 原生
+cat > "${TMP}/v255-wg-show.json" <<'EOF'
+{"type":"wireguard","private_key":"x","address":["172.16.0.2/32"],
+ "peers":[{"address":"203.0.113.20","port":51820,"public_key":"y",
+   "allowed_ips":["0.0.0.0/0"]},
+  {"address":"203.0.113.21","port":51821,"public_key":"z",
+   "allowed_ips":["::/0"]}]}
+EOF
+if [ "$(outbound_endpoint_display "${TMP}/v255-wg-show.json")" = "203.0.*.*:51820（共 2 个 peer）" ] \
+    && [ "$(outbound_udp_note wireguard)" = "UDP 原生支持" ]; then
+    ok "v2.5.5 wireguard展示peers+UDP原生"
+else bad "v2.5.5 wireguard展示: $(outbound_endpoint_display "${TMP}/v255-wg-show.json")"; fi
+
+# 6) wg-quick / warp 凭据 CIDR 前导零拒绝
+cat > "${TMP}/v255-wg.conf" <<EOF
+[Interface]
+PrivateKey = ${WARP_KP253% *}
+Address = 172.16.0.3/08
+[Peer]
+PublicKey = bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=
+AllowedIPs = 0.0.0.0/0, ::/0
+Endpoint = engage.cloudflareclient.com:2408
+EOF
+warp_parse_wg_quick "${TMP}/v255-wg.conf" "${TMP}/v255-wg.json" >/dev/null 2>&1 \
+    && bad "v2.5.5 wg Address /08应拒绝" || ok "v2.5.5 wg-quick Address前导零拒绝"
+sed -i 's|172.16.0.3/08|010.0.0.3/32|' "${TMP}/v255-wg.conf"
+warp_parse_wg_quick "${TMP}/v255-wg.conf" "${TMP}/v255-wg.json" >/dev/null 2>&1 \
+    && bad "v2.5.5 wg Address 010应拒绝" || ok "v2.5.5 wg-quick Address段前导零拒绝"
+sed -i 's|010.0.0.3/32|172.16.0.3/32|; s|AllowedIPs = .*|AllowedIPs = 0.0.0.0/0, ::/0, 10.0.0.0/08|' \
+    "${TMP}/v255-wg.conf"
+warp_parse_wg_quick "${TMP}/v255-wg.conf" "${TMP}/v255-wg.json" >/dev/null 2>&1 \
+    && bad "v2.5.5 wg AllowedIPs /08应拒绝" || ok "v2.5.5 wg-quick AllowedIPs前导零拒绝"
+
+# 7) vmess 与普通链接单标签主机名一致接受、纯数字拒绝
+V255_VMESS_JSON='{"v":"2","ps":"vm255","add":"relay1","port":"443","id":"123e4567-e89b-12d3-a456-426614174000","aid":"0","net":"tcp","type":"none","host":"","path":"","tls":""}'
+V255_VMESS_B64="$(printf '%s' "${V255_VMESS_JSON}" | openssl base64 -A | tr '+/' '-_' | tr -d '=')"
+if parse_outbound_link "vmess://${V255_VMESS_B64}" "${TMP}/v255-vmess.json" >/dev/null 2>&1 \
+    && [ "$(jq -r '.server' "${TMP}/v255-vmess.json")" = "relay1" ] \
+    && parse_outbound_link "trojan://pw@relay1:443?sni=example.com#T255" \
+        "${TMP}/v255-trojan.json" >/dev/null 2>&1; then
+    ok "v2.5.5 vmess/普通链接单标签主机名一致"
+else bad "v2.5.5 单标签主机名一致性"; fi
+V255_VMESS_BAD="$(printf '%s' "${V255_VMESS_JSON}" | sed 's/"relay1"/"12345"/' \
+    | openssl base64 -A | tr '+/' '-_' | tr -d '=')"
+parse_outbound_link "vmess://${V255_VMESS_BAD}" "${TMP}/v255-vmess-bad.json" >/dev/null 2>&1 \
+    && bad "v2.5.5 vmess纯数字主机应拒绝" || ok "v2.5.5 vmess纯数字主机拒绝"
+
+# 2/4/8) 静态断言：require_root 在 acquire_lock 前、回滚条件清
+# CFG_USER_CREATED、warp rebuild 失败清 journal、refresh 清残留
+V255_INSTALL="${SCRIPT_DIR}/install.sh" python3 - <<'PYEOF' && ok "v2.5.5 root顺序/回滚标记/warp journal/refresh清残留" || bad "v2.5.5 静态断言"
+import os
+s = open(os.environ["V255_INSTALL"]).read()
+main = s[s.index('    install_traps\n    # 写命令先 require_root'):]
+assert main.index("require_root; acquire_lock") < main.index('case "${cmd}" in\n        install)')
+assert "show|list-outbounds|status|doctor|test-nodes|logs|check-update) ;;" in main
+rollback = s[s.index("rollback_change()"):s.index("finish_change()")]
+assert rollback.index('if [ "${CREATED_USER}" -eq 1 ]; then') \
+    < rollback.index("CFG_USER_CREATED=0")
+assert rollback.count("CFG_USER_CREATED=0") == 1
+rebuild = s[s.index("cmd_warp_rebuild()"):s.index("cmd_warp() {")]
+assert 'write_env_file\n        CHANGE_BACKUP=""\n        CF_JOURNAL_FILE=""' in rebuild
+refresh = s[s.index("refresh_config_for_public_ips()"):s.index("cmd_ddns_inner()")]
+assert 'for stale in "${cfg_dir}"/.config.* "${cfg_dir}"/.config-bak.*' in refresh
 PYEOF
 
 

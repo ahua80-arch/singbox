@@ -8,7 +8,7 @@ Origin Rule 与 ACME DNS-01 证书签发。一台入口机可同时跑多个协�
 
 本项目主要由 Muse AI 协助设计、编写与测试，需求与取舍由作者决定。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.5.4
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.5.5
   （RC，Release Candidate）：在 v2.4.3 双机实测基础上完成全脚本
   审查修复（P0–P3：事务回滚、输入校验、证书精确 SAN、权限探针、
   规则 ref 唯一化、unit 沙箱等）与剩余收尾（编号八进制、状态
@@ -897,10 +897,19 @@ AllowedIPs 前缀范围校验、节点链接 host 格式统一校验、
 WireGuard outbound 必需字段校验并改注入 endpoints、outbound
 危险扫描覆盖展开/mapped IPv6 与保留段、repair 回滚清理新建
 系统用户、ddns/renew-cert 统一 root 检查、load_input 删无效
-空转规范化、中转 outbound JSON 转义），本地单元/mock 测试
-测试 640 项全过。
+空转规范化、中转 outbound JSON 转义），v2.5.5 八项修复
+（dns/default_domain_resolver 按已装 sing-box 版本条件输出：
+1.12+ 才写、1.11.x 与版本探不到时省略不赌新字段，主配置与
+临时测试客户端三处一致；写命令先统一 root 提示再取运行锁，
+只读命令不取锁；DDNS 刷新临时文件残留入卸载白名单且刷新前
+清理；回滚只在本次新建用户时清用户创建标记；WireGuard
+address/allowed_ips CIDR 合法校验、危险扫描补非标准私网且
+分词安全、add/edit/list 展示 peers 地址、UDP 原生识别；
+wg-quick 与 WARP 凭据拦截 CIDR 前导零；vmess 与普通链接
+主机名校验统一；WARP 重新注册失败清 CF 补偿日志标记），
+本地单元/mock 测试 652 项全过。
 
-v2.4.3（RC）双机实测通过（v2.5.4 的修复尚未上
+v2.4.3（RC）双机实测通过（v2.5.5 的修复尚未上
 测试机复验，部署后建议跑 doctor/test-nodes 确认）：真双机中转（AnyTLS/Hy2 经中转机出口
 IP 正确、跨机 UDP 通、两台互绑）、全出站类型流量（脚本建
 Reality/SS2022 节点 + 模拟入站 AnyTLS/Hy2/Trojan/VMess/VLESS-WS/

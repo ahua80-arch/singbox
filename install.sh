@@ -33,7 +33,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.5.4"
+SCRIPT_VERSION="2.5.5"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -477,6 +477,58 @@ validate_hostname() {
     # label 级校验，末段不能纯数字（防把残缺 IP 当域名）。
     validate_dns_labels "$1" 1 || return 1
     case "${1##*.}" in ''|*[!0-9]*) return 0 ;; *) return 1 ;; esac
+}
+
+validate_link_host() {
+    # 节点链接服务器地址统一校验（parse_outbound_link 与
+    # parse_vmess_link 共用，行为一致）：合法 IPv4/IPv6、完整
+    # 主机名，或含字母的单标签主机名（如内网 relay1）；纯数字
+    # 单标签/残缺 IP 拒绝。调用方先去末尾点/IPv6 方括号。
+    validate_ipv4 "$1" || validate_ipv6 "$1" \
+        || validate_hostname "$1" \
+        || { validate_dns_labels "$1" 0 \
+             && case "$1" in *[A-Za-z]*) true ;; *) false ;; esac; }
+}
+
+validate_cidr() {
+    # 合法 CIDR 且无前导零歧义：前缀 /08、IPv4 段 010 这类
+    # 写法 sing-box 解析会失败或按八进制误读，一律拒绝；
+    # IPv6 组内前导零（0db8）是标准写法，允许。
+    local cidr="$1" ip prefix
+    case "${cidr}" in */*) ;; *) return 1 ;; esac
+    ip="${cidr%/*}"; prefix="${cidr##*/}"
+    case "${prefix}" in ''|*[!0-9]*|0?*) return 1 ;; esac
+    if validate_ipv4 "${ip}"; then
+        [ "${prefix}" -le 32 ]
+    elif validate_ipv6 "${ip}"; then
+        [ "${prefix}" -le 128 ]
+    else
+        return 1
+    fi
+}
+
+singbox_supports_modern_dns() {
+    # sing-box 1.12+ 才支持 dns.servers[].type=local 与
+    # route.default_domain_resolver。存量 1.11.x 先更新脚本、
+    # 未升级内核时无条件输出会让所有修改/DDNS 刷新在
+    # sing-box check 失败，故按已装二进制版本条件输出
+    # （主配置/临时测试客户端三处一致）。
+    # 探测顺序：已装二进制 version 输出 -> 状态文件记录版本；
+    # 都探不到时保守按旧版处理（省略新字段，旧语法新旧内核
+    # 都能解析），不拿未知版本赌新字段。
+    local v="" major minor rest
+    if [ -x "${BIN_PATH}" ]; then
+        v="$("${BIN_PATH}" version 2>/dev/null | head -n 1 \
+            | awk '{print $3}')"
+    fi
+    [ -n "${v}" ] || v="${CFG_VERSION:-}"
+    v="${v#v}"
+    major="${v%%.*}"; rest="${v#*.}"; minor="${rest%%.*}"
+    case "${major}" in ''|*[!0-9]*) return 1 ;; esac
+    case "${minor}" in ''|*[!0-9]*) return 1 ;; esac
+    major="$(normalize_number "${major}")"
+    minor="$(normalize_number "${minor}")"
+    [ "${major}" -gt 1 ] || { [ "${major}" -eq 1 ] && [ "${minor}" -ge 12 ]; }
 }
 
 validate_prefix() {
@@ -1590,13 +1642,20 @@ outbound_json_dangers() {
     # 全展开 IPv6、IPv4-mapped、0.0.0.0/8、192.0.0.0/24、
     # 224.0.0.0/4 等保留段（正则前缀匹配会漏报这些形式）。
     local aip
-    for aip in $(jq -r '(.peers // [])[]? | (.allowed_ips // [])[]?
-        | select(type == "string")' "${file}" 2>/dev/null); do
+    # 逐行读（不用未引用分词）：allowed_ips 含空格的字符串
+    # 不能被拆成两项漏检/误检；非标准 IPv4 形式（127.1、
+    # 0x7f000001 等）与 server 字段同强度一并检。
+    while IFS= read -r aip; do
+        [ -n "${aip}" ] || continue
         case "${aip}" in 0.0.0.0/0|::/0) continue ;; esac
-        if is_private_ip "${aip%/*}"; then
+        if is_private_ip "${aip%/*}" \
+            || nonstandard_ipv4_private "${aip%/*}"; then
             printf 'peers.allowed_ips=%s（经 WireGuard peer 可达私网/保留段）\n' "${aip}"
         fi
-    done
+    done <<EOF_AIP
+$(jq -r '(.peers // [])[]? | (.allowed_ips // [])[]?
+    | select(type == "string")' "${file}" 2>/dev/null)
+EOF_AIP
     local server
     server="$(jq -r '[.server // empty, .handshake.server // empty,
         (.peers[]?.address // empty)] | .[]' "${file}" 2>/dev/null)"
@@ -1739,6 +1798,18 @@ validate_outbound_json() {
                         and all(.[]; type=="string" and length>0))))' \
             "${file}" >/dev/null \
             || { printf '错误: wireguard outbound 需要 private_key、address[] 与 peers[]（每项含 address/port/public_key/allowed_ips[]）字段，将作为 sing-box endpoint 注入。\n' >&2; return 1; }
+        local wg_cidr
+        while IFS= read -r wg_cidr; do
+            [ -n "${wg_cidr}" ] || continue
+            validate_cidr "${wg_cidr}" || {
+                printf '错误: wireguard outbound 的 address/allowed_ips 不是合法 CIDR: %s（须为 IP/前缀，前缀不带前导零且 IPv4 ≤32、IPv6 ≤128）。\n' \
+                    "${wg_cidr}" >&2
+                return 1
+            }
+        done <<EOF_WG_CIDR
+$(jq -r '(.address[]?), (.peers[]?.allowed_ips[]?)
+    | select(type == "string")' "${file}" 2>/dev/null)
+EOF_WG_CIDR
     fi
     case "${otype}" in
         shadowsocks)
@@ -1761,12 +1832,33 @@ validate_outbound_json() {
 
 outbound_udp_note() {
     case "$1" in
-        shadowsocks|anytls|hysteria2|hysteria|tuic)
+        shadowsocks|anytls|hysteria2|hysteria|tuic|wireguard)
             printf 'UDP 原生支持' ;;
         socks) printf 'UDP 需中转端支持 UDP ASSOCIATE，Hy2 经此出站可能不通' ;;
         vless|vmess) printf 'UDP 需 UoT 支持，Hy2 经此出站可能不通' ;;
         *) printf 'UDP 支持取决于出站协议，Hy2 经此出站请实测' ;;
     esac
+}
+
+outbound_endpoint_display() {
+    # $1 outbound JSON 文件。输出打码的 host:port 展示串：
+    # wireguard 无顶层 server/server_port，取 peers[0] 的
+    # address/port（多 peer 附注个数），其余类型取顶层字段。
+    local file="$1" otype host port peers
+    otype="$(jq -r '.type // ""' "${file}" 2>/dev/null || true)"
+    if [ "${otype}" = "wireguard" ]; then
+        host="$(jq -r '.peers[0].address // ""' "${file}" 2>/dev/null || true)"
+        port="$(jq -r '.peers[0].port // ""' "${file}" 2>/dev/null || true)"
+        peers="$(jq -r '(.peers // []) | length' "${file}" 2>/dev/null || true)"
+        printf '%s:%s' "$(mask_host "${host}")" "${port}"
+        case "${peers}" in ''|*[!0-9]*|0|1) ;; *)
+            printf '（共 %s 个 peer）' "${peers}" ;;
+        esac
+    else
+        host="$(jq -r '.server // ""' "${file}" 2>/dev/null || true)"
+        port="$(jq -r '.server_port // ""' "${file}" 2>/dev/null || true)"
+        printf '%s:%s' "$(mask_host "${host}")" "${port}"
+    fi
 }
 
 # ---------- 节点链接解析（自定义出站输入） ----------
@@ -1963,8 +2055,8 @@ parse_vmess_link() {
             printf 'vmess:// 链接 scy 不合法: %s（可选 auto/aes-128-gcm/chacha20-poly1305/none/zero）。\n' "${scy}" >&2
             return 1 ;;
     esac
-    if ! validate_ipv4 "${add}" && ! validate_ipv6 "${add}" \
-        && ! validate_hostname "${add}"; then
+    add="${add#[}"; add="${add%]}"; add="${add%.}"
+    if ! validate_link_host "${add}"; then
         printf 'vmess:// 链接服务器地址不合法: %s。\n' "${add}" >&2
         return 1
     fi
@@ -2084,10 +2176,7 @@ parse_outbound_link() {
         printf '链接缺少服务器地址。\n' >&2; return 1
     fi
     host="${host%.}"
-    if ! validate_ipv4 "${host}" && ! validate_ipv6 "${host}" \
-        && ! validate_hostname "${host}" \
-        && ! { validate_dns_labels "${host}" 0 \
-               && case "${host}" in *[A-Za-z]*) true ;; *) false ;; esac; }; then
+    if ! validate_link_host "${host}"; then
         printf '链接服务器地址不合法: %s（应为合法 IPv4/IPv6/主机名）。\n' "${host}" >&2
         return 1
     fi
@@ -2746,6 +2835,7 @@ remove_install_dirs() {
         camo-cert.pem camo-cert.pem.tmp camo-key.pem camo-key.pem.tmp \
         nodes.txt nodes.txt.tmp ddns-status renew-status \
         warp.json warp.json.tmp ssl-quiet-main ssl-quiet-camo \
+        '.config.*' '.config-bak.*' \
         outbounds credentials \
         || failures="${failures} ${ETC_DIR}"
     remove_managed_dir "${WEB_ROOT}" index.html notice.html \
@@ -4578,19 +4668,12 @@ warp_cred_valid_file() {
     nonstandard_ipv4_private "${ep}" && return 1
     port="$(jq -r '.endpoint_port' "${cred_file}")"
     validate_port "${port}" || return 1
-    local cidr ip prefix
+    local cidr
     while IFS= read -r cidr; do
         [ -n "${cidr}" ] || continue
-        ip="${cidr%/*}"; prefix="${cidr##*/}"
-        case "${cidr}" in */*) ;; *) return 1 ;; esac
-        case "${prefix}" in ''|*[!0-9]*) return 1 ;; esac
-        if validate_ipv4 "${ip}"; then
-            [ "${prefix}" -le 32 ] || return 1
-        elif validate_ipv6 "${ip}"; then
-            [ "${prefix}" -le 128 ] || return 1
-        else
-            return 1
-        fi
+        # 含前导零拦截（/08、010.x）：落盘 warp.json 后
+        # sing-box 解析 CIDR 会失败，凭据校验阶段就拒绝。
+        validate_cidr "${cidr}" || return 1
     done <<EOF
 $(jq -r '.addresses[]' "${cred_file}" 2>/dev/null)
 EOF
@@ -5144,25 +5227,13 @@ warp_parse_wg_quick() {
                             *)
                                 ip="${a}"; prefix="32"; a="${a}/32" ;;
                         esac
-                        case "${prefix}" in
-                            ''|*[!0-9]*)
-                                warn "wg-quick Address 前缀不合法: ${a}"
-                                return 1 ;;
-                        esac
-                        if validate_ipv4 "${ip}"; then
-                            [ "${prefix}" -le 32 ] || {
-                                warn "wg-quick Address 前缀超范围: ${a}"
-                                return 1
-                            }
-                        elif validate_ipv6 "${ip}"; then
-                            [ "${prefix}" -le 128 ] || {
-                                warn "wg-quick Address 前缀超范围: ${a}"
-                                return 1
-                            }
-                        else
-                            warn "wg-quick Address 不是合法 IP/CIDR: ${a}"
+                        # validate_cidr 一并拦截前导零（/08、
+                        # 010.x）：导入落盘后 sing-box 解析
+                        # CIDR 会失败，必须在导入时拒绝。
+                        validate_cidr "${a}" || {
+                            warn "wg-quick Address 不是合法 IP/CIDR（前缀不带前导零，IPv4 ≤32、IPv6 ≤128）: ${a}"
                             return 1
-                        fi
+                        }
                         case "${ip}" in
                             0.0.0.0|::)
                                 warn "wg-quick Address 不能是未指定地址: ${a}"
@@ -5267,26 +5338,10 @@ EOF_R
                             0.0.0.0/0) allowed_has_v4=1 ;;
                             ::/0) allowed_has_v6=1 ;;
                             */*)
-                                local aip="${a%/*}" aprefix="${a##*/}"
-                                case "${aprefix}" in ''|*[!0-9]*)
-                                    warn "wg-quick AllowedIPs 不合法: ${a}"
-                                    return 1 ;;
-                                esac
-                                aprefix="$(normalize_port "${aprefix}")"
-                                if validate_ipv4 "${aip}"; then
-                                    [ "${aprefix}" -le 32 ] || {
-                                        warn "wg-quick AllowedIPs 前缀超范围: ${a}（IPv4 应 ≤32）"
-                                        return 1
-                                    }
-                                elif validate_ipv6 "${aip}"; then
-                                    [ "${aprefix}" -le 128 ] || {
-                                        warn "wg-quick AllowedIPs 前缀超范围: ${a}（IPv6 应 ≤128）"
-                                        return 1
-                                    }
-                                else
-                                    warn "wg-quick AllowedIPs 不合法: ${a}"
+                                validate_cidr "${a}" || {
+                                    warn "wg-quick AllowedIPs 不合法（须为合法 CIDR，前缀不带前导零，IPv4 ≤32、IPv6 ≤128）: ${a}"
                                     return 1
-                                fi
+                                }
                                 ;;
                             *)
                                 warn "wg-quick AllowedIPs 不合法: ${a}（应为 CIDR）。"
@@ -6112,6 +6167,7 @@ cmd_warp_rebuild() {
         warn "WARP 重新注册失败，旧配置保留并继续使用，服务未中断；稍后再试 singbox warp rebuild。"
         write_env_file
         CHANGE_BACKUP=""
+        CF_JOURNAL_FILE=""
     else
         warn "WARP 重新注册失败，仍为未就绪；其它功能不受影响，稍后重试 singbox warp rebuild。"
         finish_change
@@ -6567,15 +6623,23 @@ write_singbox_config() {
         isep=","
     fi
 
-    cat > "$1" <<EOF
-{
-  "log": { "level": "warn", "timestamp": true },
+    # dns/resolver 新字段按已装 sing-box 版本条件输出
+    # （<1.12 或版本探不到时省略，见 singbox_supports_modern_dns）
+    local dns_block="" resolver_line=""
+    if singbox_supports_modern_dns; then
+        dns_block='
   "dns": {
     "servers": [
       { "type": "local", "tag": "local" }
     ],
     "final": "local"
-  },
+  },'
+        resolver_line=',
+    "default_domain_resolver": "local"'
+    fi
+    cat > "$1" <<EOF
+{
+  "log": { "level": "warn", "timestamp": true },${dns_block}
   "inbounds": [${inbounds}
   ],
   "outbounds": [
@@ -6589,8 +6653,7 @@ write_singbox_config() {
         "action": "reject" }${route_rules},
       { "action": "reject" }
     ],
-    "final": "reject",
-    "default_domain_resolver": "local"
+    "final": "reject"${resolver_line}
   }
 }
 EOF
@@ -8162,11 +8225,16 @@ rollback_change() {
     restore_system_nginx
     # 本次变更新建的系统用户（如 repair 补建）回滚时删除，
     # 不残留；预先存在的用户 CREATED_USER=0 不动。
-    if [ "${CREATED_USER}" -eq 1 ] && id "${SERVICE_USER}" >/dev/null 2>&1; then
-        userdel "${SERVICE_USER}" >/dev/null 2>&1 || true
+    if [ "${CREATED_USER}" -eq 1 ]; then
+        if id "${SERVICE_USER}" >/dev/null 2>&1; then
+            userdel "${SERVICE_USER}" >/dev/null 2>&1 || true
+        fi
+        # 只在本次确实新建过用户时清状态标记；普通变更回滚
+        # 不能把状态文件读入的 CFG_USER_CREATED 内存值清零
+        # （后续落盘会误记用户非脚本创建、卸载漏删）。
+        CFG_USER_CREATED=0
     fi
     CREATED_USER=0
-    CFG_USER_CREATED=0
     CF_JOURNAL_FILE=""
     CHANGE_BACKUP=""
 }
@@ -10727,10 +10795,15 @@ warp_egress_ip() {
     chmod 700 "${dir}"
     port="$(pick_free_port 20000 59999 tcp)" || { rm -rf "${dir}"; return 1; }
     config="${dir}/client.json"
+    local dns_line="" resolver_part=""
+    if singbox_supports_modern_dns; then
+        dns_line='  "dns": { "servers": [ { "type": "local", "tag": "local" } ], "final": "local" },'
+        resolver_part=', "default_domain_resolver": "local"'
+    fi
     cat > "${config}" <<EOF
 {
-  "log": { "level": "error" },
-  "dns": { "servers": [ { "type": "local", "tag": "local" } ], "final": "local" },
+  "log": { "level": "error" },${dns_line:+
+${dns_line}}
   "inbounds": [
     { "type": "socks", "tag": "socks-in", "listen": "127.0.0.1", "listen_port": ${port} }
   ],
@@ -10740,7 +10813,7 @@ warp_egress_ip() {
   "endpoints": [
     $(warp_endpoint_json)
   ],
-  "route": { "final": "warp", "default_domain_resolver": "local" }
+  "route": { "final": "warp"${resolver_part} }
 }
 EOF
     chmod 600 "${config}"
@@ -11052,13 +11125,18 @@ test_one_node() {
     chmod 700 "${dir}"
     port="$(pick_free_port 20000 59999 tcp)" || { rm -rf "${dir}"; return 1; }
     config="${dir}/client.json"
+    local dns_line="" resolver_part=""
+    if singbox_supports_modern_dns; then
+        dns_line='  "dns": { "servers": [ { "type": "local", "tag": "local" } ], "final": "local" },'
+        resolver_part=', "default_domain_resolver": "local"'
+    fi
     {
         printf '{\n  "log": { "level": "error" },\n'
-        printf '  "dns": { "servers": [ { "type": "local", "tag": "local" } ], "final": "local" },\n'
+        [ -n "${dns_line}" ] && printf '%s\n' "${dns_line}"
         printf '  "inbounds": [ { "type": "socks", "tag": "socks-in", "listen": "127.0.0.1", "listen_port": %s } ],\n' "${port}"
         printf '  "outbounds": [\n'
         node_client_outbound_json "${proto}" "${name}" "${addr}"
-        printf '  ],\n  "route": { "final": "proxy", "default_domain_resolver": "local" }\n}\n'
+        printf '  ],\n  "route": { "final": "proxy"%s }\n}\n' "${resolver_part}"
     } > "${config}"
     chmod 600 "${config}"
     start="$(date +%s)"
@@ -11286,7 +11364,7 @@ cmd_add_outbound() {
     if [ "${exists}" -eq 1 ]; then
         confirm "出站 ${name} 已存在，覆盖它？（凭据保留$([ "${bindings_given}" -eq 1 ] && printf '，绑定改为 %s' "${bindings:-未绑定（仅存储）}" || printf '，绑定保留 %s' "$(bindings_display "${name}")")）" || return 1
     fi
-    log "将添加中转出站 ${name}: ${otype} -> $(mask_host "$(jq -r '.server // ""' "${file}")"):$(jq -r '.server_port // ""' "${file}")，绑定 $([ "${bindings_given}" -eq 1 ] && printf '%s' "${bindings:-未绑定（仅存储）}" || bindings_display "${name}")；$(outbound_udp_note "${otype}")"
+    log "将添加中转出站 ${name}: ${otype} -> $(outbound_endpoint_display "${file}")，绑定 $([ "${bindings_given}" -eq 1 ] && printf '%s' "${bindings:-未绑定（仅存储）}" || bindings_display "${name}")；$(outbound_udp_note "${otype}")"
     confirm "确认添加？" || return 1
     begin_change
     install_traps
@@ -11330,7 +11408,7 @@ cmd_edit_outbound() {
             || die "绑定协议不合法，已取消。"
         normalized_bindings="$(merge_disabled_bindings "${name}" "${normalized_bindings}")"
     fi
-    log "将编辑中转出站 ${name}: ${otype} -> $(mask_host "$(jq -r '.server // ""' "${file}")"):$(jq -r '.server_port // ""' "${file}")，绑定 $([ "${bindings_given}" -eq 1 ] && printf '%s' "${normalized_bindings:-未绑定（仅存储）}" || bindings_display "${name}")"
+    log "将编辑中转出站 ${name}: ${otype} -> $(outbound_endpoint_display "${file}")，绑定 $([ "${bindings_given}" -eq 1 ] && printf '%s' "${normalized_bindings:-未绑定（仅存储）}" || bindings_display "${name}")"
     confirm "确认编辑出站 ${name}？（节点凭据保留，只换出站参数$([ "${bindings_given}" -eq 1 ] && printf '与绑定')）" || return 1
     begin_change
     install_traps
@@ -11391,11 +11469,10 @@ cmd_list_outbounds() {
     local name f
     for name in $(outbound_names); do
         f="${OUTBOUNDS_DIR}/${name}.json"
-        printf '%s（%s -> %s:%s；绑定 %s）\n' \
+        printf '%s（%s -> %s；绑定 %s）\n' \
             "${name}" \
             "$(jq -r '.type // "?"' "${f}" 2>/dev/null || printf '?')" \
-            "$(mask_host "$(jq -r '.server // ""' "${f}" 2>/dev/null || true)")" \
-            "$(jq -r '.server_port // ""' "${f}" 2>/dev/null || true)" \
+            "$(outbound_endpoint_display "${f}")" \
             "$(bindings_display "${name}")"
     done
 }
@@ -12988,10 +13065,17 @@ refresh_config_for_public_ips() {
     # 服务运行中才重启（未运行下次启动自然用新配置）；任一步
     # 失败恢复旧配置并返回 1，由 DDNS 外层记失败状态。
     [ -f "${CONFIG_PATH}" ] || return 0
-    local tmp bak cfg_dir
+    local tmp bak cfg_dir stale
     # 临时文件建在目标同目录：mv 同文件系统才是原子替换，
     # /tmp 可能是独立挂载（PrivateTmp），跨文件系统 mv 非原子。
     cfg_dir="$(dirname "${CONFIG_PATH}")"
+    # 清上次中断残留的刷新临时文件（含凭据，不能久留）；
+    # 本函数在运行锁内执行，不会误删并发刷新正在用的文件。
+    ( set +f
+      for stale in "${cfg_dir}"/.config.* "${cfg_dir}"/.config-bak.*; do
+          [ -e "${stale}" ] || [ -L "${stale}" ] || continue
+          rm -f "${stale}"
+      done )
     tmp="$(mktemp "${cfg_dir}/.config.XXXXXX")" || return 1
     bak="$(mktemp "${cfg_dir}/.config-bak.XXXXXX")" \
         || { rm -f "${tmp}"; return 1; }
@@ -14041,10 +14125,18 @@ main() {
         die "--full 只用于 uninstall 命令。"
     fi
     install_traps
+    # 写命令先 require_root 再 acquire_lock：非 root 时给统一
+    # 权限提示，而不是在加锁阶段报 Permission denied。只读
+    # 命令不取锁、不在此拦 root（--version/help 已在前面返回；
+    # show/status/doctor 等读凭据状态的命令在函数内仍有
+    # require_root，提示同样统一）。
     case "${cmd}" in
-        show|list-outbounds|status|doctor|test-nodes|logs) ;;
-        warp) [ "${cmd_arg}" = "status" ] || acquire_lock ;;
-        *) acquire_lock ;;
+        show|list-outbounds|status|doctor|test-nodes|logs|check-update) ;;
+        warp)
+            if [ "${cmd_arg}" != "status" ]; then
+                require_root; acquire_lock
+            fi ;;
+        *) require_root; acquire_lock ;;
     esac
     case "${cmd}" in
         install) cmd_install ;;
