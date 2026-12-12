@@ -8,7 +8,7 @@ Origin Rule 与 ACME DNS-01 证书签发。一台入口机可同时跑多个协�
 
 本项目主要由 Muse AI 协助设计、编写与测试，需求与取舍由作者决定。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.5.7
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.5.8
   （RC，Release Candidate）：在 v2.4.3 双机实测基础上完成全脚本
   审查修复（P0–P3：事务回滚、输入校验、证书精确 SAN、权限探针、
   规则 ref 唯一化、unit 沙箱等）与剩余收尾（编号八进制、状态
@@ -948,9 +948,10 @@ sing-box 更新中断 trap 回滚旧二进制/配置并清理
 `.config.*` 临时文件；卸载状态版本损坏/过高容错读；
 私网 CIDR 口径收窄 `::ffff:c000:0/120` 与
 `192.0.0.0/24` 一致，补 SIIT 与 6to4 内嵌私网重叠），
-本地单元/mock 测试 678 项全过。
+v2.5.8 小修（规则集比对归一化加 jq 键排序，键序不同不误判并发冲突；归一化异常判不等，不再双 null 误判相等），
+本地单元/mock 测试 679 项全过。
 
-v2.4.3（RC）双机实测通过（v2.5.7 的修复尚未上
+v2.4.3（RC）双机实测通过（v2.5.8 的修复尚未上
 测试机复验，部署后建议跑 doctor/test-nodes 确认）：真双机中转（AnyTLS/Hy2 经中转机出口
 IP 正确、跨机 UDP 通、两台互绑）、全出站类型流量（脚本建
 Reality/SS2022 节点 + 模拟入站 AnyTLS/Hy2/Trojan/VMess/VLESS-WS/

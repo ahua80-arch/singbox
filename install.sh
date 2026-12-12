@@ -33,7 +33,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.5.7"
+SCRIPT_VERSION="2.5.8"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -4642,16 +4642,22 @@ cf_rules_normalized() {
     # 字节级/深比较时不排除这些字段，会把自己的写入误判成
     # 并发修改、重试 3 次后误报冲突。语义字段（ref/expression/
     # action/action_parameters/description/enabled 等）全保留。
-    jq -c 'walk(if type == "object"
+    # -S 键排序：API 返回的键序与本地构造的 new_rules 可能不同，
+    # 不排序做字符串比对会误判并发冲突。jq 失败原样返回非零，
+    # 不兜底输出 null——否则两端都异常时会误判相等。
+    jq -cS 'walk(if type == "object"
         then del(.id, .version, .last_updated,
                  .created_on, .modified_on)
-        else . end)' 2>/dev/null || printf 'null'
+        else . end)' 2>/dev/null
 }
 
 cf_rules_equal() {
-    # $1 $2: rules JSON 数组。排除服务端元数据后相等返回 0。
-    [ "$(printf '%s' "$1" | cf_rules_normalized)" \
-        = "$(printf '%s' "$2" | cf_rules_normalized)" ]
+    # $1 $2: rules JSON 数组。排除服务端元数据后相等返回 0；
+    # 任一归一化失败（非法 JSON）返回 1，不误判相等。
+    local a b
+    a="$(printf '%s' "$1" | cf_rules_normalized)" || return 1
+    b="$(printf '%s' "$2" | cf_rules_normalized)" || return 1
+    [ "${a}" = "${b}" ]
 }
 
 cf_ruleset_upsert_rule() {

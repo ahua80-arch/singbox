@@ -3834,9 +3834,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.5.7"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.5.7' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.5.7" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.5.8"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.5.8' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.5.8" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -5922,6 +5922,16 @@ assert "read_env_file uninstall || true" in un
 dis = s[s.index("cmd_disable()"):s.index("cmd_set_port()")]
 assert "cert_acme_registration_stale" in dis and "issue_certs" in dis
 PYEOF
+
+
+# ---- v2.5.8 cf_rules 归一化键排序与异常兜底 ----
+if cf_rules_equal '[{"ref":"r","action":"route","id":"1","version":"2"}]' \
+        '[{"version":"9","id":"7","action":"route","ref":"r"}]' \
+    && ! cf_rules_equal 'not-json' 'also-not-json' \
+    && ! cf_rules_equal '[{"ref":"r"}]' 'broken' \
+    && ! cf_rules_equal '[{"ref":"r","action":"route"}]' '[{"ref":"r","action":"block"}]'; then
+    ok "v2.5.8 cf_rules键序不同判相等、jq异常判不等"
+else bad "v2.5.8 cf_rules归一化"; fi
 
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
