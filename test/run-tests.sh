@@ -3834,9 +3834,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.5.8"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.5.8' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.5.8" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.5.9"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.5.9' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.5.9" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -5932,6 +5932,91 @@ if cf_rules_equal '[{"ref":"r","action":"route","id":"1","version":"2"}]' \
     && ! cf_rules_equal '[{"ref":"r","action":"route"}]' '[{"ref":"r","action":"block"}]'; then
     ok "v2.5.8 cf_rules键序不同判相等、jq异常判不等"
 else bad "v2.5.8 cf_rules归一化"; fi
+
+
+
+# ---- v2.5.9 四项收尾 ----
+# 2) acme_conf_set 多单引号/反斜杠/$/反引号往返，换行拒绝
+printf "Le_Alt='old'\n" > "${TMP}/acme259.conf"
+V259_VAL="a'b''c\\d\$e\`f&g|h.example.com"
+acme_conf_set "${TMP}/acme259.conf" Le_Alt "${V259_VAL}"
+V259_GOT="$(bash -c 'source "$1"; printf %s "${Le_Alt}"' _ "${TMP}/acme259.conf")"
+if [ "${V259_GOT}" = "${V259_VAL}" ] \
+    && ! acme_conf_set "${TMP}/acme259.conf" Le_Alt "$(printf 'a\nb')"; then
+    ok "v2.5.9 acme_conf_set单引号等特殊字符转义往返"
+else bad "v2.5.9 acme_conf_set: got=${V259_GOT}"; fi
+# 3) 固定探针名 + 探针前强制清理残留（刚建的也清），不碰用户 TXT
+# 前文把 cf_api_raw 换成了 stub，先恢复真实实现走 mock API
+eval "$(sed -n '/^cf_api_raw()/,/^}/p' "${SCRIPT_DIR}/install.sh")"
+unset -f curl 2>/dev/null || true
+CF_API_BASE="http://127.0.0.1:${MOCK_PORT}"
+if ! kill -0 "${MOCK_PID}" 2>/dev/null; then
+    python3 "${SCRIPT_DIR}/test/mock_cf.py" "${MOCK_PORT}" \
+        "${TMP}/cf-state.json" "${TMP}/cf-requests.log" &
+    MOCK_PID=$!
+    sleep 0.5
+fi
+CFG_TOKEN=test-token-dummy
+cf_api_raw POST "/zones/zone123/dns_records" \
+    '{"type":"TXT","name":"_singbox-lite-probe.example.com","content":"singbox-lite-probe","ttl":60}' >/dev/null
+cf_api_raw POST "/zones/zone123/dns_records" \
+    '{"type":"TXT","name":"_singbox-lite-probe-cafebabe.example.com","content":"singbox-lite-probe","ttl":60}' >/dev/null
+cf_api_raw POST "/zones/zone123/dns_records" \
+    '{"type":"TXT","name":"_singbox-lite-probe.example.com","content":"user-owned-259","ttl":60}' >/dev/null
+if cf_probe_zone zone123 0 >/dev/null 2>&1; then
+    V259_MARKER="$(cf_api_raw GET "/zones/zone123/dns_records?type=TXT&per_page=100" \
+        | jq '[.result[] | select(.content=="singbox-lite-probe")] | length')"
+    V259_USER="$(cf_find_records zone123 TXT _singbox-lite-probe.example.com \
+        | jq -r '[.[] | select(.content=="user-owned-259")] | length')"
+    if [ "${V259_MARKER}" = "0" ] && [ "${V259_USER}" = "1" ] \
+        && grep -q 'local probe_name="_singbox-lite-probe"' "${SCRIPT_DIR}/install.sh" \
+        && awk '/^cmd_install\(\)/,/^}/' "${SCRIPT_DIR}/install.sh" \
+            | grep -q 'cf_cleanup_probe_records "${CFG_ZONE_ID}" 1'; then
+        ok "v2.5.9固定探针名探针前与安装结束清理残留"
+    else bad "v2.5.9探针清理: marker=${V259_MARKER} user=${V259_USER}"; fi
+else bad "v2.5.9 cf_probe_zone应通过: ${CF_MISSING_PERMISSIONS}"; fi
+V259_USER_ID="$(cf_find_records zone123 TXT _singbox-lite-probe.example.com \
+    | jq -r '.[] | select(.content=="user-owned-259") | .id' | head -n 1)"
+[ -n "${V259_USER_ID}" ] \
+    && cf_api_raw DELETE "/zones/zone123/dns_records/${V259_USER_ID}" >/dev/null 2>&1
+# 9) 无 ss 明确报错：port_in_use 返回 2、端口校验拒绝、选端口拒绝
+V259_SS_OUT="$(bash -c 'source "$1/install.sh"; set +e; hash -r; PATH=/nonexistent-none; port_in_use 443; echo rc=$?; port_free_error 443 tcp 测试; echo free_rc=$?; pick_free_port 20000 59999 both; echo pick_rc=$?' _ "${SCRIPT_DIR}" 2>&1)"
+if printf '%s' "${V259_SS_OUT}" | grep -q 'rc=2' \
+    && printf '%s' "${V259_SS_OUT}" | grep -q 'free_rc=1' \
+    && printf '%s' "${V259_SS_OUT}" | grep -q 'pick_rc=2' \
+    && printf '%s' "${V259_SS_OUT}" | grep -q '缺少 ss' \
+    && ! grep -qE 'exec [0-9]+<>/dev/tcp' "${SCRIPT_DIR}/install.sh"; then
+    ok "v2.5.9无ss明确报错不回退/dev/tcp不当空闲"
+else bad "v2.5.9无ss: ${V259_SS_OUT}"; fi
+SS_MISSING_WARNED=0
+# 10) 日志脱敏：uuid/密码/token 样值不进日志/提示输出 + 静态 grep
+CFG_FEATURES="reality,anytls,hy2,cdn,camo"
+CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.com"
+CFG_CAMO_DOMAIN="www.example.com"; CFG_CDN_DOMAIN="cdn.example.com"
+CFG_TOKEN=SENTINEL259-TOKEN
+CFG_REALITY_PRIVATE_KEY="SENTINEL259-PRIVATE"
+CFG_HY2_OBFS_PASSWORD=SENTINEL259-OBFS
+CFG_SS_SERVER_PSK="SENTINEL259-PSK"
+printf '{"type":"socks","server":"192.168.1.1","server_port":1080,"username":"u","password":"SENTINEL259-PASSWORD","detour":"direct"}' \
+    > "${TMP}/sentinel259-ob.json"
+printf '{"type":"vless","server":"192.168.1.1","server_port":443,"uuid":"SENTINEL259-UUID","detour":"direct"}' \
+    > "${TMP}/sentinel259-uuid.json"
+V259_LOG_OUT="$(
+    status_summary 2>&1
+    warp_status_text 2>&1
+    ASSUME_YES=1 validate_outbound_json "${TMP}/sentinel259-ob.json" 2>&1
+    ASSUME_YES=1 validate_outbound_json "${TMP}/sentinel259-uuid.json" 2>&1
+    cf_error_text '{"errors":[{"code":1,"message":"denied"}]}' 2>&1
+    printf '\n'
+)"
+if printf '%s' "${V259_LOG_OUT}" | grep -q 'SENTINEL259-'; then
+    bad "v2.5.9日志泄漏凭据样值"
+elif grep -E '(log|warn|die) "[^"]*\$\{?[A-Za-z_]*(TOKEN|PASSWORD|PRIVATE|PSK|SECRET|UUID)' \
+        "${SCRIPT_DIR}/install.sh" >/dev/null; then
+    bad "v2.5.9静态grep发现日志直引凭据变量"
+else
+    ok "v2.5.9日志脱敏uuid密码token样值不出现"
+fi
 
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"

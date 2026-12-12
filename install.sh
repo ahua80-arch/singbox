@@ -33,7 +33,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.5.8"
+SCRIPT_VERSION="2.5.9"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -839,23 +839,25 @@ warn_ss_missing() {
     # 监听且会真连目标服务），明示无法准确查占用。
     [ "${SS_MISSING_WARNED}" -eq 1 ] && return 0
     SS_MISSING_WARNED=1
-    warn "缺少 ss（iproute2），无法准确检查端口占用；请先 apt-get install -y iproute2。"
+    warn "错误: 缺少 ss（iproute2），无法检查端口占用，已拒绝继续；请先 apt-get install -y iproute2。"
 }
 
 port_in_use() {
+    # 0=占用 1=空闲 2=缺少 ss 无法判断（调用方不得当空闲）。
     local port="$1"
     if ! command -v ss >/dev/null 2>&1; then
         warn_ss_missing
-        return 1
+        return 2
     fi
     ss -tlnH 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]${port}\$"
 }
 
 udp_port_in_use() {
+    # 0=占用 1=空闲 2=缺少 ss 无法判断（调用方不得当空闲）。
     local port="$1"
     if ! command -v ss >/dev/null 2>&1; then
         warn_ss_missing
-        return 1
+        return 2
     fi
     ss -ulnH 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]${port}\$"
 }
@@ -869,12 +871,18 @@ port_occupant() {
 
 port_free_error() {
     # $1 端口 $2 tcp|udp $3 用途。空闲返回 0；占用打印原因返回 1。
-    local port="$1" proto="$2" what="$3" occupant=""
+    local port="$1" proto="$2" what="$3" occupant="" rc=0
     if [ "${proto}" = "udp" ]; then
-        udp_port_in_use "${port}" || return 0
+        udp_port_in_use "${port}" || rc=$?
     else
-        port_in_use "${port}" || return 0
+        port_in_use "${port}" || rc=$?
     fi
+    if [ "${rc}" -eq 2 ]; then
+        printf '缺少 ss（iproute2），无法检查端口 %s/%s（%s）是否占用。已拒绝，请先 apt-get install -y iproute2。' \
+            "${port}" "${proto}" "${what}"
+        return 1
+    fi
+    [ "${rc}" -eq 0 ] || return 0
     occupant="$(port_occupant "${port}" "${proto}")"
     printf '端口 %s/%s（%s）已被占用%s。已拒绝，不强占。请先释放该端口或换端口。' \
         "${port}" "${proto}" "${what}" \
@@ -962,6 +970,10 @@ validate_port_conflicts() {
 
 pick_free_port() {
     local lo="$1" hi="$2" proto="${3:-tcp}" tries=0 candidate span
+    if ! command -v ss >/dev/null 2>&1; then
+        warn_ss_missing
+        return 2
+    fi
     span=$((hi - lo + 1))
     while [ "${tries}" -lt 80 ]; do
         candidate=$((lo + RANDOM % span))
@@ -4162,21 +4174,21 @@ cf_zone_id_for() {
 cf_zone_id() { cf_zone_id_for "${CFG_ZONE}"; }
 
 cf_cleanup_probe_records() {
-    # $1 zone_id。清理探针 TXT 残留（固定名 + 旧版随机名，
-    # 只删 content 为探针标记的记录，不碰用户同名 TXT）。
-    # 探针进程在 POST 与 DELETE 之间被杀时残留靠下次探针清。
-    local zone_id="$1" page=1 resp count ids id
+    # $1 zone_id，$2 force=1 时不看年龄全清（探针前/安装结束
+    # 统一清理）；默认只清 1 小时前残留。固定名 + 旧版随机名，
+    # 只删 content 为探针标记的记录，不碰用户同名 TXT。
+    # 探针进程在 POST 与 DELETE 之间被 kill -9 时残留靠此清理。
+    local zone_id="$1" force="${2:-0}" page=1 resp count ids id
     while :; do
         resp="$(cf_api_raw GET \
             "/zones/${zone_id}/dns_records?type=TXT&per_page=100&page=${page}")" \
             || return 1
         count="$(printf '%s' "${resp}" | jq '.result | length' 2>/dev/null || printf '0')"
-        # 只清 1 小时前的残留（无 created_on 的旧记录也清）：
-        # 并发探针刚建的记录不删，避免互相破坏对方探针。
-        ids="$(printf '%s' "${resp}" | jq -r \
+        ids="$(printf '%s' "${resp}" | jq -r --argjson force "${force}" \
             '.result[]? | select(.content == "singbox-lite-probe"
                 and (.name | test("^_singbox-lite-probe(-[0-9a-f]+)?(\\.|$)"))
-                and (((.created_on // "") == "")
+                and ($force == 1
+                     or ((.created_on // "") == "")
                      or (try ((.created_on | fromdateiso8601)
                                < (now - 3600)) catch true)))
              | .id' 2>/dev/null)"
@@ -4234,11 +4246,10 @@ cf_probe_zone() {
         CF_MISSING_PERMISSIONS="Zone DNS Read（读 DNS 记录）"
         return 1
     fi
-    # 随机探针名（并发探针互不删除）+ 先清 1 小时前残留：
-    # 进程被杀留下的探针 TXT 下次探针统一清理，不累积。
-    cf_cleanup_probe_records "${zone_id}" || true
-    local probe_name
-    probe_name="_singbox-lite-probe-$(openssl rand -hex 4 2>/dev/null || printf '%s' "$$")"
+    # 固定探针名 + 探针前统一清理残留（含 kill -9 留下的）：
+    # 只删 content 为探针标记的记录，不碰用户同名 TXT。
+    cf_cleanup_probe_records "${zone_id}" 1 || true
+    local probe_name="_singbox-lite-probe"
     local body resp record_id
     body="$(jq -cn --arg name "${probe_name}" \
         '{type:"TXT",name:$name,content:"singbox-lite-probe",ttl:60}')"
@@ -10824,6 +10835,16 @@ cmd_install() {
         fi
     fi
     save_client_info
+    # 安装结束统一清理探针 TXT 残留（探针被 kill -9 时的残留
+    # 不等下次探针；失败不阻断已完成的安装，下次探针再清）。
+    if needs_cf_cert; then
+        [ -n "${CFG_ZONE_ID}" ] \
+            && { cf_cleanup_probe_records "${CFG_ZONE_ID}" 1 || true; }
+        if separate_camo_zone && [ -n "${CFG_CAMO_ZONE_ID}" ] \
+            && [ "${CFG_CAMO_ZONE_ID}" != "${CFG_ZONE_ID}" ]; then
+            cf_cleanup_probe_records "${CFG_CAMO_ZONE_ID}" 1 || true
+        fi
+    fi
     CF_JOURNAL_FILE=""
     INSTALL_OK=1
     log ""
