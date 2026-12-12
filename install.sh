@@ -24,7 +24,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="2.3.2"
+SCRIPT_VERSION="2.3.3"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -772,6 +772,257 @@ outbound_udp_note() {
         vless|vmess) printf 'UDP 需 UoT 支持，Hy2 经此出站可能不通' ;;
         *) printf 'UDP 支持取决于出站协议，Hy2 经此出站请实测' ;;
     esac
+}
+
+# ---------- 节点链接解析（自定义出站输入） ----------
+# 支持 ss://（SIP002 base64 userinfo 与明文 method:password）、
+# socks5:// / socks://、http:// / https:// 代理链接，转 sing-box outbound JSON。
+# 解析失败只报错返回 1（不 die），交互调用方提示重输/跳过，不中断安装。
+
+url_decode() {
+    # $1 待解码串；$2=plus 时 '+' 按空格（仅链接 #名称用）。
+    local s="$1" out="" i c hex
+    [ "${2:-}" = "plus" ] && s="${s//+/ }"
+    local LC_ALL=C
+    for ((i = 0; i < ${#s}; i++)); do
+        c="${s:i:1}"
+        if [ "${c}" = "%" ] && [ $((i + 2)) -lt ${#s} ]; then
+            hex="${s:i+1:2}"
+            case "${hex}" in
+                [0-9A-Fa-f][0-9A-Fa-f])
+                    printf -v c '\\x%s' "${hex}"
+                    # shellcheck disable=SC2059
+                    printf -v c "${c}"
+                    i=$((i + 2)) ;;
+            esac
+        fi
+        out+="${c}"
+    done
+    printf '%s' "${out}"
+}
+
+b64url_decode() {
+    # base64 / base64url 解码（容忍缺 padding）；非法字符返回 1。
+    local s="$1" pad
+    case "${s}" in ''|*[!A-Za-z0-9+/=_-]*) return 1 ;; esac
+    s="$(printf '%s' "${s}" | tr '_-' '/+')"
+    pad=$(( (4 - ${#s} % 4) % 4 ))
+    while [ "${pad}" -gt 0 ]; do s="${s}="; pad=$((pad - 1)); done
+    printf '%s' "${s}" | openssl base64 -d -A 2>/dev/null
+}
+
+sanitize_outbound_name() {
+    # 链接 #名称 -> 合法出站名：URL 解码后非法字符折叠为连字符，
+    # 去首尾连字符/下划线，截断 32 位；清洗后为空输出空。
+    local name
+    name="$(url_decode "$1" plus)"
+    name="$(printf '%s' "${name}" | tr -c 'A-Za-z0-9_-' '-' \
+        | sed -e 's/-\{2,\}/-/g' -e 's/^[-_]*//' -e 's/[-_]*$//')"
+    name="${name:0:32}"
+    name="$(printf '%s' "${name}" | sed -e 's/[-_]*$//')"
+    case "${name}" in direct|proxy) name="${name}-relay" ;; esac
+    printf '%s' "${name}"
+}
+
+LINK_OUTBOUND_NAME=""
+LINK_OUTBOUND_TYPE=""
+parse_outbound_link() {
+    # $1 链接；$2 输出 JSON 文件路径。
+    # 成功：写 JSON（tag 暂用清洗后名称或 relay，调用方再改 tag），
+    #       LINK_OUTBOUND_NAME=清洗后名称（可空），LINK_OUTBOUND_TYPE=类型。
+    # 失败：stderr 说明原因，返回 1。
+    local link="$1" outfile="$2"
+    LINK_OUTBOUND_NAME=""
+    LINK_OUTBOUND_TYPE=""
+    link="$(printf '%s' "${link}" | tr -d '[:space:]')"
+    local scheme rest fragment="" query="" authority userinfo="" hostport
+    case "${link}" in
+        *://*) ;;
+        *) printf '不是节点链接（缺少 scheme://）: %s\n' "${link}" >&2; return 1 ;;
+    esac
+    scheme="$(printf '%s' "${link%%://*}" | tr 'A-Z' 'a-z')"
+    rest="${link#*://}"
+    case "${rest}" in
+        *#*) fragment="${rest#*#}"; rest="${rest%%#*}" ;;
+    esac
+    case "${scheme}" in
+        ss|socks|socks5|http|https) ;;
+        *)
+            printf '不支持的链接类型 %s://（支持 ss://、socks5://、socks://、http://、https:// 代理链接；其它协议请提供 outbound JSON）。\n' \
+                "${scheme}" >&2
+            return 1 ;;
+    esac
+    # ss 旧式整串 base64：ss://base64(method:password@host:port)#名称
+    if [ "${scheme}" = "ss" ]; then
+        case "${rest}" in
+            *@*) ;;
+            *)
+                local decoded
+                if decoded="$(b64url_decode "${rest%%[/?]*}")" \
+                    && [ -n "${decoded}" ]; then
+                    case "${decoded}" in
+                        *@*) rest="${decoded}" ;;
+                    esac
+                fi
+                ;;
+        esac
+    fi
+    case "${rest}" in
+        *\?*) query="${rest#*\?}"; rest="${rest%%\?*}" ;;
+    esac
+    authority="${rest%%/*}"
+    if [ "${scheme}" = "ss" ]; then
+        case "&${query}&" in
+            *"&plugin="*|*"&plugin%3d"*|*"&plugin%3D"*)
+                printf 'ss:// 链接带 plugin 参数（SIP003 插件），sing-box shadowsocks 出站不支持插件，已拒绝。请去掉 plugin 或改用 outbound JSON。\n' >&2
+                return 1 ;;
+        esac
+    fi
+    case "${authority}" in
+        *@*)
+            userinfo="${authority%@*}"
+            hostport="${authority##*@}" ;;
+        *)
+            hostport="${authority}" ;;
+    esac
+    # host:port（IPv6 用 [..]:port）
+    local host="" port=""
+    case "${hostport}" in
+        \[*\]:*)
+            host="${hostport#\[}"; host="${host%%\]*}"
+            port="${hostport##*\]:}" ;;
+        \[*\])
+            host="${hostport#\[}"; host="${host%\]}" ;;
+        *:*)
+            host="${hostport%:*}"; port="${hostport##*:}" ;;
+        *)
+            host="${hostport}" ;;
+    esac
+    host="$(url_decode "${host}")"
+    if [ -z "${host}" ]; then
+        printf '链接缺少服务器地址。\n' >&2; return 1
+    fi
+    case "${host}" in
+        *' '*|*'/'*|*'@'*)
+            printf '链接服务器地址不合法: %s\n' "${host}" >&2; return 1 ;;
+    esac
+    if [ -z "${port}" ]; then
+        case "${scheme}" in
+            socks|socks5) port=1080 ;;
+            http) port=80 ;;
+            https) port=443 ;;
+            *)
+                printf '链接缺少端口（%s:// 需要 host:port）。\n' "${scheme}" >&2
+                return 1 ;;
+        esac
+    fi
+    if ! validate_port "${port}"; then
+        printf '链接端口不合法: %s（应为 1-65535）。\n' "${port}" >&2
+        return 1
+    fi
+    LINK_OUTBOUND_NAME="$(sanitize_outbound_name "${fragment}")"
+    local tag="${LINK_OUTBOUND_NAME:-relay}"
+    case "${scheme}" in
+        ss)
+            local method="" password="" decoded_ui=""
+            if [ -z "${userinfo}" ]; then
+                printf 'ss:// 链接缺少 method:password。\n' >&2; return 1
+            fi
+            case "${userinfo}" in
+                *:*)
+                    # 明文 method:password（各自可能百分号编码）
+                    method="$(url_decode "${userinfo%%:*}")"
+                    password="$(url_decode "${userinfo#*:}")" ;;
+                *)
+                    # SIP002：base64(method:password)
+                    decoded_ui="$(b64url_decode "${userinfo}")" || decoded_ui=""
+                    case "${decoded_ui}" in
+                        *:*)
+                            method="${decoded_ui%%:*}"
+                            password="${decoded_ui#*:}" ;;
+                        *)
+                            printf 'ss:// userinfo 不是合法的 base64(method:password)，也缺少明文 method:password。\n' >&2
+                            return 1 ;;
+                    esac ;;
+            esac
+            if [ -z "${method}" ] || [ -z "${password}" ]; then
+                printf 'ss:// 链接的加密方式或密码为空。\n' >&2; return 1
+            fi
+            LINK_OUTBOUND_TYPE="shadowsocks"
+            jq -n --arg tag "${tag}" --arg server "${host}" \
+                --argjson port "${port}" --arg method "${method}" \
+                --arg password "${password}" \
+                '{type: "shadowsocks", tag: $tag, server: $server,
+                  server_port: $port, method: $method, password: $password}' \
+                > "${outfile}" || return 1
+            ;;
+        socks|socks5)
+            local username="" password=""
+            if [ -n "${userinfo}" ]; then
+                case "${userinfo}" in
+                    *:*)
+                        username="$(url_decode "${userinfo%%:*}")"
+                        password="$(url_decode "${userinfo#*:}")" ;;
+                    *)
+                        username="$(url_decode "${userinfo}")" ;;
+                esac
+            fi
+            LINK_OUTBOUND_TYPE="socks"
+            jq -n --arg tag "${tag}" --arg server "${host}" \
+                --argjson port "${port}" --arg username "${username}" \
+                --arg password "${password}" \
+                '{type: "socks", tag: $tag, server: $server,
+                  server_port: $port, version: "5"}
+                 + (if $username != "" then {username: $username} else {} end)
+                 + (if $password != "" then {password: $password} else {} end)' \
+                > "${outfile}" || return 1
+            ;;
+        http|https)
+            local username="" password=""
+            if [ -n "${userinfo}" ]; then
+                case "${userinfo}" in
+                    *:*)
+                        username="$(url_decode "${userinfo%%:*}")"
+                        password="$(url_decode "${userinfo#*:}")" ;;
+                    *)
+                        username="$(url_decode "${userinfo}")" ;;
+                esac
+            fi
+            LINK_OUTBOUND_TYPE="http"
+            jq -n --arg tag "${tag}" --arg server "${host}" \
+                --argjson port "${port}" --arg username "${username}" \
+                --arg password "${password}" \
+                --argjson tls "$([ "${scheme}" = "https" ] && printf 'true' || printf 'false')" \
+                '{type: "http", tag: $tag, server: $server,
+                  server_port: $port}
+                 + (if $username != "" then {username: $username} else {} end)
+                 + (if $password != "" then {password: $password} else {} end)
+                 + (if $tls then {tls: {enabled: true}} else {} end)' \
+                > "${outfile}" || return 1
+            ;;
+    esac
+    chmod 600 "${outfile}" 2>/dev/null || true
+    return 0
+}
+
+outbound_name_taken() {
+    # $1 名字；$2 可选：允许与之同名（编辑出站时传自身名）。
+    local name="$1" allow="${2:-}" existing
+    [ "${name}" = "${allow}" ] && return 1
+    for existing in "${PENDING_OUTBOUND_NAMES[@]:-}"; do
+        [ "${existing}" = "${name}" ] && return 0
+    done
+    [ -f "${OUTBOUNDS_DIR}/${name}.json" ] && return 0
+    return 1
+}
+
+auto_outbound_name() {
+    # 生成未占用的 relay-N（$1 可选允许同名，编辑时传自身）。
+    local n=1
+    while outbound_name_taken "relay-${n}" "${1:-}"; do
+        n=$((n + 1))
+    done
+    printf 'relay-%s' "${n}"
 }
 
 mask_host() {
@@ -3637,88 +3888,188 @@ prompt_prefix() {
 }
 
 prompt_bindings() {
-    # $1: 出站名。问绑定已建的哪些入站协议（多选；all=全部；
-    # 直接回车 / none = 不绑定，仅存储出站，之后再绑才生成节点）。
+    # $1: 出站名。问绑定已建的哪些入站协议（编号或协议名，单选/多选；
+    # all=全部；直接回车 / none = 不绑定，仅存储出站，之后再绑才生成节点）。
     local answer="" picked="" token
-    printf '出站 %s 绑定哪些已建入站协议？（可多选，逗号或空格分隔；all=全部已启用协议；直接回车=不绑定，仅存储这条出站）\n' "$1" >&2
-    local i=0 proto
+    printf '出站 %s 绑定哪条入站？（单选或多选，编号或协议名，逗号或空格分隔；all=全部已启用协议；直接回车=不绑定，仅存储这条出站）\n' "$1" >&2
+    local protos=() proto
     for proto in $(enabled_protocols); do
-        i=$((i + 1))
-        printf '  %s\n' "${proto}" >&2
+        protos+=("${proto}")
+    done
+    local i
+    for i in "${!protos[@]}"; do
+        printf '  %d) %s\n' "$((i + 1))" "${protos[${i}]}" >&2
     done
     while :; do
-        printf '输入协议名（如 reality,anytls；回车不绑定）: ' >&2
+        printf '输入编号或协议名（如 1 2 或 reality,anytls；回车不绑定）: ' >&2
         read -r answer || true
-        answer="$(printf '%s' "${answer}" | tr 'A-Z' 'a-z' | tr -d '[:space:]')"
-        if [ -z "${answer}" ] || [ "${answer}" = "none" ]; then
+        answer="$(printf '%s' "${answer}" | tr 'A-Z' 'a-z' | tr ',' ' ')"
+        # 去掉首尾空白后判断空/none/all
+        local trimmed
+        trimmed="$(printf '%s' "${answer}" | tr -d '[:space:]')"
+        if [ -z "${trimmed}" ] || [ "${trimmed}" = "none" ]; then
             printf 'none'
             return 0
         fi
-        if [ "${answer}" = "all" ]; then
+        if [ "${trimmed}" = "all" ]; then
             printf 'all'
             return 0
         fi
         picked=""
-        for token in $(printf '%s' "${answer}" | tr ',' ' '); do
-            case " ${PROTOCOL_FEATURES} " in
-                *" ${token} "*) picked="${picked:+${picked},}${token}" ;;
-                *) printf '不认识的协议: %s\n' "${token}" >&2 ;;
+        local ok=1
+        for token in ${answer}; do
+            case "${token}" in
+                ''|*[!0-9]*)
+                    case " ${PROTOCOL_FEATURES} " in
+                        *" ${token} "*)
+                            if feature_enabled "${token}"; then
+                                case ",${picked}," in
+                                    *",${token},"*) ;;
+                                    *) picked="${picked:+${picked},}${token}" ;;
+                                esac
+                            else
+                                ok=0
+                                printf '协议 %s 未启用，不能绑定。\n' "${token}" >&2
+                            fi ;;
+                        *)
+                            ok=0
+                            printf '不认识的选项: %s\n' "${token}" >&2 ;;
+                    esac ;;
+                *)
+                    if [ "${token}" -ge 1 ] && [ "${token}" -le "${#protos[@]}" ]; then
+                        proto="${protos[$((token - 1))]}"
+                        case ",${picked}," in
+                            *",${proto},"*) ;;
+                            *) picked="${picked:+${picked},}${proto}" ;;
+                        esac
+                    else
+                        ok=0
+                        printf '编号 %s 超出范围（1-%s）。\n' \
+                            "${token}" "${#protos[@]}" >&2
+                    fi ;;
             esac
         done
-        if [ -n "${picked}" ]; then
-            # 校验都已启用
-            local ok=1 f
-            local IFS=','
-            for f in ${picked}; do
-                feature_enabled "${f}" || { ok=0; printf '协议 %s 未启用，不能绑定。\n' "${f}" >&2; }
-            done
-            unset IFS
-            [ "${ok}" -eq 1 ] && { printf '%s' "${picked}"; return 0; }
+        if [ "${ok}" -eq 1 ] && [ -n "${picked}" ]; then
+            printf '%s' "${picked}"
+            return 0
         fi
-        printf '协议名不合法，请重新输入（或直接回车不绑定）。\n' >&2
+        printf '输入不合法，请重新输入（或直接回车不绑定）。\n' >&2
+    done
+}
+
+PROMPT_OB_NAME=""
+PROMPT_OB_FILE=""
+PROMPT_OB_TYPE=""
+PROMPT_OB_SEQ=0
+prompt_one_outbound() {
+    # 交互输入一条自定义出站：节点链接 / outbound JSON 文件路径 /
+    # 直接粘贴 JSON。$1 可选固定出站名（编辑出站时传，不再问名）。
+    # 成功：PROMPT_OB_NAME/FILE/TYPE 置好，返回 0。
+    # 回车跳过这条：返回 1。输入不合法：报错后重输（可回车跳过），不中断。
+    local fixed_name="${1:-}"
+    PROMPT_OB_NAME="" PROMPT_OB_FILE="" PROMPT_OB_TYPE=""
+    make_tmp
+    local input="" file="" suggested="" otype=""
+    PROMPT_OB_SEQ=$((PROMPT_OB_SEQ + 1))
+    while :; do
+        printf '节点链接（ss://、socks5://、http://、https:// 代理）或 outbound JSON 文件路径；直接粘贴 JSON 以 { 开头；回车跳过这条: ' >&2
+        read -r input || true
+        input="$(printf '%s' "${input}" \
+            | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        if [ -z "${input}" ]; then
+            return 1
+        fi
+        suggested=""
+        case "${input}" in
+            '{'*)
+                file="${TMP_DIR}/prompt-outbound-$$-${PROMPT_OB_SEQ}.json"
+                printf '%s\n' "${input}" > "${file}"
+                # 单行不完整时继续读到空行（多行粘贴）
+                if ! jq -e . "${file}" >/dev/null 2>&1; then
+                    printf '继续粘贴 JSON（空行结束）:\n' >&2
+                    local line
+                    while IFS= read -r line; do
+                        [ -n "${line}" ] || break
+                        printf '%s\n' "${line}" >> "${file}"
+                    done
+                fi
+                ;;
+            *://*)
+                file="${TMP_DIR}/prompt-outbound-$$-${PROMPT_OB_SEQ}.json"
+                if ! parse_outbound_link "${input}" "${file}"; then
+                    printf '链接解析失败，请重输（或回车跳过这条）。\n' >&2
+                    continue
+                fi
+                suggested="${LINK_OUTBOUND_NAME}"
+                ;;
+            *)
+                if [ -r "${input}" ]; then
+                    file="${input}"
+                else
+                    printf '既不是节点链接/JSON，也读不到文件: %s。请重输（或回车跳过这条）。\n' \
+                        "${input}" >&2
+                    continue
+                fi
+                ;;
+        esac
+        otype="$(validate_outbound_json "${file}" 2>&1)" || {
+            printf '%s\n请重输（或回车跳过这条）。\n' "${otype}" >&2
+            continue
+        }
+        # 定出站名：固定名 > 链接 #名称清洗结果 > 自动 relay-N，均可改。
+        if [ -n "${fixed_name}" ]; then
+            PROMPT_OB_NAME="${fixed_name}"
+        else
+            [ -n "${suggested}" ] || suggested="$(auto_outbound_name)"
+            local name=""
+            while :; do
+                printf '出站名 [%s]: ' "${suggested}" >&2
+                read -r name || true
+                [ -n "${name}" ] || name="${suggested}"
+                if ! validate_outbound_name "${name}"; then
+                    printf '出站名不合法（1-32 位字母/数字/连字符/下划线，不能是 direct），请改名。\n' >&2
+                    continue
+                fi
+                if outbound_name_taken "${name}"; then
+                    printf '出站名 %s 已存在，请改名。\n' "${name}" >&2
+                    suggested="$(auto_outbound_name)"
+                    continue
+                fi
+                break
+            done
+            PROMPT_OB_NAME="${name}"
+        fi
+        PROMPT_OB_FILE="${file}"
+        PROMPT_OB_TYPE="${otype}"
+        return 0
     done
 }
 
 prompt_outbounds_interactive() {
+    # 安装时自定义出站：先问有无；没有全部 direct 跳过。
+    # 有则逐条输入节点链接或 outbound JSON，回车后问绑定哪条入站
+    # （单选/多选/回车不选=只存储），可循环添加多条。
     PENDING_OUTBOUND_NAMES=()
     PENDING_OUTBOUND_FILES=()
     PENDING_OUTBOUND_BINDINGS=()
     make_tmp
-    while ask_yes_no "添加一条中转出站？（direct 已常驻默认绑全部；可装好后再加）" n; do
-        local name="" file="" bindings="" otype
-        while :; do
-            printf '出站名（如 relay-hk）: '
-            read -r name || true
-            if validate_outbound_name "${name}"; then
-                local dup=0 existing
-                for existing in "${PENDING_OUTBOUND_NAMES[@]:-}"; do
-                    [ "${existing}" = "${name}" ] && dup=1
-                done
-                [ "${dup}" -eq 0 ] && break
-                printf '出站名 %s 已添加过，换一个。\n' "${name}"
-            else
-                printf '出站名不合法（字母/数字/连字符/下划线，不能是 direct）。\n'
-            fi
-        done
-        printf 'outbound JSON 文件路径（留空则粘贴 JSON，空行结束）: '
-        read -r file || true
-        if [ -z "${file}" ]; then
-            file="${TMP_DIR}/pending-${name}.json"
-            : > "${file}"
-            printf '粘贴 JSON（空行结束）:\n'
-            local line
-            while IFS= read -r line; do
-                [ -n "${line}" ] || break
-                printf '%s\n' "${line}" >> "${file}"
-            done
+    if ! ask_yes_no "是否有自定义出站（中转）？（没有则全部 direct 出站）" n; then
+        log "无自定义出站，全部节点 direct 出站（装好后可在修改菜单添加）。"
+        return 0
+    fi
+    while :; do
+        if prompt_one_outbound; then
+            local name="${PROMPT_OB_NAME}" file="${PROMPT_OB_FILE}"
+            local otype="${PROMPT_OB_TYPE}" bindings=""
+            bindings="$(prompt_bindings "${name}")"
+            PENDING_OUTBOUND_NAMES+=("${name}")
+            PENDING_OUTBOUND_FILES+=("${file}")
+            PENDING_OUTBOUND_BINDINGS+=("${bindings}")
+            log "已记录出站 ${name}（${otype}，绑定 $([ "${bindings}" = "none" ] && printf '未绑定（仅存储）' || printf '%s' "${bindings}")；$(outbound_udp_note "${otype}")）"
+        else
+            log "已跳过这条出站。"
         fi
-        [ -r "${file}" ] || { warn "读不到文件 ${file}，跳过这条出站。"; continue; }
-        otype="$(validate_outbound_json "${file}")" || continue
-        bindings="$(prompt_bindings "${name}")"
-        PENDING_OUTBOUND_NAMES+=("${name}")
-        PENDING_OUTBOUND_FILES+=("${file}")
-        PENDING_OUTBOUND_BINDINGS+=("${bindings}")
-        log "已记录出站 ${name}（${otype}，绑定 $([ "${bindings}" = "none" ] && printf '未绑定（仅存储）' || printf '%s' "${bindings}")；$(outbound_udp_note "${otype}")）"
+        ask_yes_no "再添加一条自定义出站？" n || break
     done
 }
 
@@ -4104,14 +4455,30 @@ EOF
     done
 }
 
+resolve_outbound_source() {
+    # $1: outbound JSON 文件路径或节点链接。输出可读的 JSON 文件路径；
+    # 链接解析到临时文件。失败 die（命令行路径）。
+    case "$1" in
+        *://*)
+            make_tmp
+            local out="${TMP_DIR}/link-outbound-$$.json"
+            parse_outbound_link "$1" "${out}" \
+                || die "节点链接解析失败，已取消。"
+            printf '%s' "${out}" ;;
+        *)
+            [ -r "$1" ] || die "读不到文件: $1"
+            printf '%s' "$1" ;;
+    esac
+}
+
 cmd_add_outbound() {
     require_installed
     local name="${1:-}" file="${2:-}" bindings=""
     [ -n "${name}" ] && [ -n "${file}" ] \
-        || die "用法: $0 add-outbound <name> <outbound.json> [--bind reality,anytls|all|none]（不带 --bind = 不绑定，仅存储）"
+        || die "用法: $0 add-outbound <name> <outbound.json|节点链接> [--bind reality,anytls|all|none]（不带 --bind = 不绑定，仅存储）"
     validate_outbound_name "${name}" \
         || die "出站名字不合法: ${name}（1-32 位字母/数字/连字符/下划线，不能是 direct）。"
-    [ -r "${file}" ] || die "读不到文件: ${file}"
+    file="$(resolve_outbound_source "${file}")"
     local otype
     otype="$(validate_outbound_json "${file}")"
     # 绑定来源：第三参数 > --bind > 交互询问（回车不绑定）> 默认不绑定仅存储。
@@ -4146,11 +4513,11 @@ cmd_edit_outbound() {
     require_installed
     local name="${1:-}" file="${2:-}" bindings="" bindings_given=0
     [ -n "${name}" ] && [ -n "${file}" ] \
-        || die "用法: $0 edit-outbound <name> <outbound.json> [--bind reality,anytls|all|none]（不带 --bind 保留原绑定，--bind none 清空绑定）"
+        || die "用法: $0 edit-outbound <name> <outbound.json|节点链接> [--bind reality,anytls|all|none]（不带 --bind 保留原绑定，--bind none 清空绑定）"
     [ "${name}" != "direct" ] || die "direct 是内置出站，不能编辑。"
     [ -f "${OUTBOUNDS_DIR}/${name}.json" ] \
         || die "没有名为 ${name} 的中转出站。$0 list-outbounds 查看。"
-    [ -r "${file}" ] || die "读不到文件: ${file}"
+    file="$(resolve_outbound_source "${file}")"
     local otype
     otype="$(validate_outbound_json "${file}")"
     if [ $# -ge 3 ]; then
@@ -5402,19 +5769,28 @@ EOF
                 cmd_list_outbounds
                 cat <<'EOF'
   a) 添加出站  e) 编辑出站  d) 删除出站  b) 改绑定（仅中转出站）  0) 返回
+  添加/编辑可输入节点链接（ss://、socks5://、http://、https:// 代理）
+  或 outbound JSON 文件路径 / 直接粘贴 JSON。
   direct 始终绑全部协议；中转出站添加时可回车不绑定（仅存储），改绑定回车/none 清空。
 EOF
                 printf '选择: '
                 read -r answer || true
                 local name="" file=""
                 case "${answer}" in
-                    a|e)
-                        printf '出站名: '; read -r name || true
-                        printf 'outbound JSON 文件路径: '; read -r file || true
-                        if [ "${answer}" = "a" ]; then
-                            cmd_add_outbound "${name}" "${file}"
+                    a)
+                        if prompt_one_outbound; then
+                            cmd_add_outbound "${PROMPT_OB_NAME}" \
+                                "${PROMPT_OB_FILE}"
                         else
-                            cmd_edit_outbound "${name}" "${file}"
+                            printf '已跳过添加出站。\n'
+                        fi
+                        ;;
+                    e)
+                        printf '要编辑的出站名: '; read -r name || true
+                        if [ -n "${name}" ] && prompt_one_outbound "${name}"; then
+                            cmd_edit_outbound "${name}" "${PROMPT_OB_FILE}"
+                        else
+                            printf '已跳过编辑出站。\n'
                         fi
                         ;;
                     d)
@@ -5584,9 +5960,9 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
   ./install.sh uninstall [--yes] [--delete-dns] [--keep-cert]
   ./install.sh enable <功能> [--bind 出站名列表|none] [--yes]
   ./install.sh disable <功能> [--yes]   凭据/绑定/DNS/证书保留
-  ./install.sh add-outbound <name> <文件> [--bind reality,anytls|all|none] [--yes]
+  ./install.sh add-outbound <name> <文件|节点链接> [--bind reality,anytls|all|none] [--yes]
                                         不带 --bind = 不绑定，仅存储出站
-  ./install.sh edit-outbound <name> <文件> [--bind ...|none] [--yes]
+  ./install.sh edit-outbound <name> <文件|节点链接> [--bind ...|none] [--yes]
                                         不带 --bind 保留原绑定；--bind none 清空
   ./install.sh set-binding <name> <reality,anytls|all|none> [--yes]
                                         仅中转出站；none 清空绑定仅存储

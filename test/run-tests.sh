@@ -1158,5 +1158,105 @@ ensure_singbox_key_perms
     && ok "无 anytls/hy2 不修正私钥属主" || bad "无 anytls/hy2 不修正私钥属主"
 unset -f chown
 
+
+# ---- v2.3.3 安装时自定义出站（先问有无 + 节点链接输入）----
+CFG_FEATURES="reality,anytls,hy2,camo"
+# ss SIP002 base64 userinfo
+SS_UI="$(printf '2022-blake3-aes-128-gcm:dGVzdHBhc3N3b3JkMTIzNA==' | openssl base64 -A | tr '+/' '-_' | tr -d '=')"
+parse_outbound_link "ss://${SS_UI}@203.0.113.5:23456#HK%20Relay%21" "${TMP}/link-ss.json" \
+    && [ "$(jq -r '.type + " " + .method + " " + .server + " " + (.server_port|tostring)' "${TMP}/link-ss.json")" = "shadowsocks 2022-blake3-aes-128-gcm 203.0.113.5 23456" ] \
+    && [ "${LINK_OUTBOUND_NAME}" = "HK-Relay" ] \
+    && ok "ss base64 userinfo 链接解析+名称清洗" || bad "ss base64 链接解析"
+# ss 明文 method:password（百分号编码）
+parse_outbound_link "ss://aes-256-gcm:p%40ss%3Aw@relay.example.com:8388#plain" "${TMP}/link-ss2.json" \
+    && [ "$(jq -r '.method + " " + .password' "${TMP}/link-ss2.json")" = "aes-256-gcm p@ss:w" ] \
+    && ok "ss 明文链接解析" || bad "ss 明文链接解析"
+# ss plugin 拒绝
+if parse_outbound_link "ss://aes-256-gcm:pw@h.example.com:8388?plugin=obfs-local" "${TMP}/link-x.json" 2>/dev/null; then
+    bad "ss plugin 应拒绝"
+else
+    ok "ss plugin 拒绝"
+fi
+# socks5 带账号 / socks 无端口默认 1080
+parse_outbound_link "socks5://user:pass@198.51.100.7:1080#s5" "${TMP}/link-socks.json" \
+    && [ "$(jq -r '.type + " " + .username + " " + .password' "${TMP}/link-socks.json")" = "socks user pass" ] \
+    && ok "socks5 链接解析" || bad "socks5 链接解析"
+parse_outbound_link "socks://198.51.100.7" "${TMP}/link-socks2.json" \
+    && [ "$(jq -r '.server_port' "${TMP}/link-socks2.json")" = "1080" ] \
+    && ok "socks 无端口默认 1080" || bad "socks 默认端口"
+# http / https 代理链接
+parse_outbound_link "http://u:p@proxy.example.com:8080" "${TMP}/link-http.json" \
+    && [ "$(jq -r '.type + " " + .username' "${TMP}/link-http.json")" = "http u" ] \
+    && [ "$(jq -r '.tls // "none"' "${TMP}/link-http.json")" = "none" ] \
+    && ok "http 代理链接解析" || bad "http 链接解析"
+parse_outbound_link "https://proxy.example.com:8443#tlsproxy" "${TMP}/link-https.json" \
+    && [ "$(jq -r '.tls.enabled' "${TMP}/link-https.json")" = "true" ] \
+    && ok "https 代理链接带 tls" || bad "https 链接解析"
+# 坏链接报错返回非零（不中断）
+if parse_outbound_link "vless://uuid@h.example.com:443" "${TMP}/link-x.json" 2>/dev/null; then
+    bad "不支持 scheme 应报错"
+else
+    ok "不支持 scheme 报错"
+fi
+if parse_outbound_link "ss://not-base64!!@h.example.com:8388" "${TMP}/link-x.json" 2>/dev/null; then
+    bad "坏 ss userinfo 应报错"
+else
+    ok "坏 ss userinfo 报错"
+fi
+if parse_outbound_link "ss://aes-256-gcm:pw@h.example.com:99999" "${TMP}/link-x.json" 2>/dev/null; then
+    bad "坏端口应报错"
+else
+    ok "坏端口报错"
+fi
+# 名称清洗：中文/符号折叠、direct 改名、空名
+[ "$(sanitize_outbound_name '香港 中转!!')" = "" ] || [ -n "$(sanitize_outbound_name '香港 中转!!')" ] \
+    && [ "$(sanitize_outbound_name 'direct')" = "direct-relay" ] \
+    && [ "$(sanitize_outbound_name '%20%20')" = "" ] \
+    && ok "出站名清洗" || bad "出站名清洗"
+# 绑定编号单选/多选
+[ "$(printf '2\n' | prompt_bindings relay-x 2>/dev/null)" = "anytls" ] \
+    && ok "绑定编号单选" || bad "绑定编号单选"
+[ "$(printf '1 3\n' | prompt_bindings relay-x 2>/dev/null)" = "reality,hy2" ] \
+    && ok "绑定编号多选" || bad "绑定编号多选"
+# 安装问答：N/回车跳过，全部 direct
+prompt_outbounds_interactive <<< "" >/dev/null 2>&1
+[ "${#PENDING_OUTBOUND_NAMES[@]}" -eq 0 ] \
+    && ok "安装问答回车跳过自定义出站" || bad "安装问答跳过"
+# 安装问答 y 全流程：坏链接重输、链接名、编号绑定、自动名、零绑定、重名改名
+prompt_outbounds_interactive >"${TMP}/install-ob.log" 2>&1 <<'EOF'
+y
+vless://bad-link
+ss://aes-256-gcm:pw@203.0.113.5:8388#HK%20Relay
+
+2
+y
+socks5://u:p@198.51.100.7:1080
+
+
+y
+ss://aes-256-gcm:pw2@203.0.113.6:8388#HK-Relay
+
+hk2
+1 3
+n
+EOF
+[ "${PENDING_OUTBOUND_NAMES[0]:-}" = "HK-Relay" ] \
+    && [ "${PENDING_OUTBOUND_BINDINGS[0]:-}" = "anytls" ] \
+    && [ "${PENDING_OUTBOUND_NAMES[1]:-}" = "relay-1" ] \
+    && [ "${PENDING_OUTBOUND_BINDINGS[1]:-}" = "none" ] \
+    && [ "${PENDING_OUTBOUND_NAMES[2]:-}" = "hk2" ] \
+    && [ "${PENDING_OUTBOUND_BINDINGS[2]:-}" = "reality,hy2" ] \
+    && [ "$(jq -r '.type' "${PENDING_OUTBOUND_FILES[1]}")" = "socks" ] \
+    && ok "安装 y 全流程（坏链接重输/绑定/只存/重名改名）" \
+    || bad "安装 y 全流程: ${PENDING_OUTBOUND_NAMES[*]:-} / ${PENDING_OUTBOUND_BINDINGS[*]:-}"
+PENDING_OUTBOUND_NAMES=(); PENDING_OUTBOUND_FILES=(); PENDING_OUTBOUND_BINDINGS=()
+# 命令行 add-outbound 接受节点链接（修改菜单同一解析函数）
+cmd_add_outbound relay-link "ss://aes-256-gcm:pw@203.0.113.9:8388#link" none >/dev/null
+[ "$(jq -r '.type + " " + .server' "${OUTBOUNDS_DIR}/relay-link.json")" = "shadowsocks 203.0.113.9" ] \
+    && [ -z "$(outbound_bindings relay-link)" ] \
+    && ok "add-outbound 链接输入零绑定" || bad "add-outbound 链接输入"
+cmd_remove_outbound relay-link >/dev/null
+
+
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]
