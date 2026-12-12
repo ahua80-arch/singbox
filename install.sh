@@ -33,7 +33,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.6.2"
+SCRIPT_VERSION="2.6.3"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -161,7 +161,7 @@ reset_cfg() {
     CFG_FEATURES="" CFG_PORT="${DEFAULT_PORT}"
     CFG_ANYTLS_PORT="${DEFAULT_ANYTLS_PORT}"
     CFG_CDN_ORIGIN_PORT="" CFG_CDN_PREFERRED_DOMAIN="${DEFAULT_CDN_PREFERRED_DOMAIN}"
-    CFG_CDN_PATH="" CFG_REALITY_TARGET=""
+    CFG_CDN_PATH="" CFG_CDN_RETAINED=0 CFG_REALITY_TARGET=""
     CFG_REALITY_UUID="" CFG_REALITY_PRIVATE_KEY="" CFG_REALITY_PUBLIC_KEY=""
     CFG_REALITY_SHORT_ID=""
     CFG_HY2_OBFS=1 CFG_HY2_OBFS_PASSWORD=""
@@ -683,9 +683,17 @@ protocols_display() {
     fi
 }
 
+cdn_domain_retained() {
+    # 删 CDN 节点后域名数据保留（与伪装站同等重要）：DNS/
+    # Origin Rule/证书/续期/DDNS 保留以备重建，只有改 CDN
+    # 域名确认后才删老域名数据。标记落盘区分存量残留。
+    [ "${CFG_CDN_RETAINED:-0}" = "1" ] && [ -n "${CFG_CDN_DOMAIN:-}" ]
+}
+
 needs_cf_cert() {
     feature_enabled anytls || feature_enabled hy2 \
-        || feature_enabled cdn || feature_enabled camo
+        || feature_enabled cdn || feature_enabled camo \
+        || cdn_domain_retained
 }
 
 needs_nginx() {
@@ -810,7 +818,7 @@ confirm() {
     fi
     local answer=""
     while :; do
-        printf '%s [y/N] ' "$1"
+        printf '%s（回车=n）[y/N] ' "$1"
         if ! prompt_read answer; then
             printf '\n已取消（输入结束），未做改动。\n'
             return 1
@@ -828,8 +836,8 @@ ask_yes_no() {
     # $1 问题 $2 默认 y|n。y=0, n=1, EOF=2（与回车取默认区分，
     # EOF 一律按取消处理，绝不按默认执行）。只接受回车/y/yes/
     # n/no（大小写不敏感），其它输入重问，不默认当否。
-    local answer="" hint="[y/N]"
-    [ "$2" = "y" ] && hint="[Y/n]"
+    local answer="" hint="（回车=n）[y/N]"
+    [ "$2" = "y" ] && hint="（回车=y）[Y/n]"
     while :; do
         printf '%s %s ' "$1" "${hint}"
         if ! prompt_read answer; then
@@ -1226,8 +1234,13 @@ bound_outbounds_for() {
 }
 
 bindings_display() {
-    # $1 出站名。有效绑定 + 旧版本残留的已删除协议绑定标注。
+    # $1 出站名。有效绑定；direct 始终绑全部已启用协议，
+    # 不显示已删除协议残留（all 展开不算残留）。
     local eff stored f disabled=""
+    if [ "$1" = "direct" ]; then
+        outbound_bindings direct
+        return 0
+    fi
     eff="$(outbound_bindings "$1")"
     stored="$(outbound_bindings_stored "$1")"
     for f in ${PROTOCOL_FEATURES}; do
@@ -1246,6 +1259,36 @@ bindings_display() {
     else
         printf '未绑定（仅存储）'
     fi
+}
+
+prune_stale_bindings() {
+    # 清理存储绑定里已删除协议残留（含 all 展开）：只保留
+    # 已启用协议；direct 保持 all。协议真删除与每次变更收尾
+    # 调用，存量残留一并清掉不再显示。
+    [ -d "${CREDENTIALS_DIR}" ] || return 0
+    local enabled="" f file name
+    for f in ${PROTOCOL_FEATURES}; do
+        feature_enabled "${f}" && enabled="${enabled:+${enabled},}${f}"
+    done
+    local files
+    files="$(set +f; printf '%s\n' "${CREDENTIALS_DIR}"/*.json)"
+    for file in ${files}; do
+        [ -e "${file}" ] || continue
+        name="$(basename "${file}" .json)"
+        [ "${name}" = "direct" ] && continue
+        jq --arg enabled "${enabled}" '
+            .bindings = (
+              if (.bindings // "") == "all" then
+                (if $enabled == "" then "none" else $enabled end)
+              else
+                ((.bindings // "") | split(",")
+                 | map(. as $x | select($x != "" and $x != "none"
+                              and (($enabled | split(",")) | index($x))))) as $b
+                | if ($b | length) == 0 then "none" else ($b | join(",")) end
+              end)' "${file}" > "${file}.tmp" || return 1
+        chmod 600 "${file}.tmp"
+        mv "${file}.tmp" "${file}"
+    done
 }
 
 node_pool_empty() {
@@ -3207,6 +3250,7 @@ ANYTLS_PORT=${CFG_ANYTLS_PORT}
 CDN_ORIGIN_PORT=${CFG_CDN_ORIGIN_PORT}
 CDN_PREFERRED_DOMAIN=${CFG_CDN_PREFERRED_DOMAIN}
 CDN_PATH=${CFG_CDN_PATH}
+CDN_RETAINED=${CFG_CDN_RETAINED}
 REALITY_DOMAIN=${CFG_REALITY_TARGET}
 REALITY_UUID=${CFG_REALITY_UUID}
 REALITY_PRIVATE_KEY_B64=$(b64_encode "${CFG_REALITY_PRIVATE_KEY}")
@@ -3304,6 +3348,7 @@ read_env_file() {
             CDN_ORIGIN_PORT) CFG_CDN_ORIGIN_PORT="${value}" ;;
             CDN_PREFERRED_DOMAIN) CFG_CDN_PREFERRED_DOMAIN="${value}" ;;
             CDN_PATH) CFG_CDN_PATH="${value}" ;;
+            CDN_RETAINED) CFG_CDN_RETAINED="${value}" ;;
             REALITY_DOMAIN) CFG_REALITY_TARGET="${value}" ;;
             REALITY_UUID) CFG_REALITY_UUID="${value}" ;;
             REALITY_PRIVATE_KEY_B64) CFG_REALITY_PRIVATE_KEY="$(b64_decode "${value}")" ;;
@@ -3408,7 +3453,7 @@ read_env_file() {
     done
     for _nv in CFG_DDNS_MISS_IPV4 CFG_DDNS_MISS_IPV6 CFG_HY2_OBFS \
         CFG_SEPARATE_CAMO_ZONE CFG_USER_CREATED CFG_NGINX_BY_US \
-        CFG_SSL_CHANGED CFG_CAMO_SSL_CHANGED CFG_WARP_ENABLED \
+        CFG_SSL_CHANGED CFG_CAMO_SSL_CHANGED CFG_WARP_ENABLED CFG_CDN_RETAINED \
         CFG_WARP_READY; do
         case "${!_nv}" in
             ''|*[!0-9]*) ;;
@@ -5398,7 +5443,7 @@ WARP 域名分流（可选，direct 用户访问指定域名改走 Cloudflare WA
   2) 启用（免费临时账号自动注册，共享出口 IP，解锁不保证；失效可重新注册）
 EOF
         printf '\n  0) 返回（取消安装）\n\n' >&2
-        printf '选择 [1]: ' >&2
+        printf '选择（回车=1）: ' >&2
         prompt_read choice || return 1
         choice="$(normalize_number "${choice}")"
         case "${choice}" in
@@ -5637,14 +5682,14 @@ cert_groups() {
     # 同主域名一张含两者。
     if separate_camo_cert; then
         printf 'camo|%s|%s|%s\n' "${CFG_CAMO_DOMAIN}" "${CAMO_CERT_PATH}" "${CAMO_KEY_PATH}"
-        # CDN 未启用时不签/不续 CDN 证书。
-        if feature_enabled cdn; then
+        # CDN 启用或删节点后域名保留时都签/续 CDN 证书。
+        if feature_enabled cdn || cdn_domain_retained; then
             printf 'cdn|%s|%s|%s\n' "${CFG_CDN_DOMAIN}" "${CERT_PATH}" "${KEY_PATH}"
         fi
     else
         local all=""
         feature_enabled camo && all="${CFG_CAMO_DOMAIN}"
-        if feature_enabled cdn; then
+        if feature_enabled cdn || cdn_domain_retained; then
             all="${all:+${all},}${CFG_CDN_DOMAIN}"
         fi
         [ -n "${all}" ] && printf 'main|%s|%s|%s\n' "${all}" "${CERT_PATH}" "${KEY_PATH}"
@@ -7069,7 +7114,7 @@ prompt_node_name_prefix_install() {
         printf '  2) 自定义\n\n'
         printf '  3) 无前缀\n\n'
         printf '  0) 返回\n\n'
-        printf '选择 [1]: '
+        printf '选择（回车=1）: '
         prompt_read choice || return 1
         choice="$(normalize_number "${choice}")"
         case "${choice}" in
@@ -7704,6 +7749,7 @@ finish_change() {
     # 重生成配置、校验、重启、防火墙差量、落盘状态与节点信息；
     # 全部成功后才清事务备份，任一步失败回滚并 die。
     migrate_legacy_node_domain
+    prune_stale_bindings || true
     local ok=1 port_err=""
     port_err="$(port_model_error)" || { warn "${port_err}"; ok=0; }
     mkdir -p "${UNIT_DIR}" "${PREFIX}/run" || ok=0
@@ -7762,6 +7808,11 @@ finish_change() {
     if [ "${ok}" -ne 1 ]; then
         rollback_change
         die "变更失败，已回滚旧配置。服务状态: singbox-lite=$(service_state singbox-lite.service) singbox-lite-nginx=$(service_state singbox-lite-nginx.service)。用 journalctl -u singbox-lite -u singbox-lite-nginx 查看原因。"
+    fi
+    if [ "${1:-}" = "keep_backup" ]; then
+        # 调用方还要做可能失败的收尾（如改域名删旧数据）：
+        # 保留事务备份与 CF 日志，失败仍可整体回滚。
+        return 0
     fi
     CF_JOURNAL_FILE=""
     CHANGE_BACKUP=""
@@ -8349,7 +8400,7 @@ issue_certs() {
                 continue
             elif { local reuse_answer="" reuse_rc=1
                    while :; do
-                       printf '已有 %s 的有效证书备份（到期: %s），复用不重新申请？ [Y/n] ' \
+                       printf '已有 %s 的有效证书备份（到期: %s），复用不重新申请？（回车=y）[Y/n] ' \
                            "${domains}" "${backup_end}"
                        if ! read -r reuse_answer < /dev/tty; then
                            printf '\n已取消（输入结束），未做改动。\n' >&2
@@ -8391,8 +8442,10 @@ issue_certs() {
 $(cert_groups)
 EOF
     # 当前组注册完成后清理旧组注册（换域名/启停协议残留），
-    # 避免旧注册续期时把旧 SAN 覆盖回现证书路径。
-    cleanup_stale_acme_registrations
+    # 避免旧注册续期时把旧 SAN 覆盖回现证书路径。改域名时
+    # 延后到新证书生效、服务正常、旧数据删除后再清。
+    [ "${DEFER_STALE_ACME_CLEANUP:-0}" = "1" ] \
+        || cleanup_stale_acme_registrations
 }
 
 ensure_acme() {
@@ -8595,22 +8648,23 @@ parse_cli_outbound_specs() {
 # ---------- 交互输入 ----------
 
 prompt_token_and_zones() {
-    # 提前输入 CF API：验证 -> 列域名（用户定的流程，不改成先选协议）。
-    # 返回: 0 成功, 1 回车跳过（只装 Reality/SS2022 时）, 2 取消
+    # 输入 CF API：验证 -> 列域名。先选协议后按需调用：
+    # 只选 reality/ss2022 不问；anytls/hy2/cdn/camo 才问。
+    # 返回: 0 成功, 2 取消
     # （0/EOF/拒绝继续/重试超限），调用方按取消普通返回，不 die。
     local attempt=0
     while [ "${attempt}" -lt 3 ]; do
         attempt=$((attempt + 1))
         local token=""
-        printf 'Cloudflare API Token（隐藏输入；只装 Reality/SS2022 可回车跳过，0 返回）: '
+        printf 'Cloudflare API Token（隐藏输入，0 返回）: '
         if ! prompt_read token silent; then
             printf '\n已取消。\n'
             return 2
         fi
         printf '\n'
         if [ -z "${token}" ]; then
-            CFG_TOKEN=""
-            return 1
+            warn "所选协议需要域名证书，请输入 Cloudflare API Token（0 返回）。"
+            continue
         fi
         if [ "${token}" = "0" ]; then
             CFG_TOKEN=""
@@ -8663,7 +8717,7 @@ EOF
     local choice=""
     while :; do
         if [ -n "${2:-}" ]; then
-            printf '输入编号 [回车保留 %s]: ' "$2" >&2
+            printf '输入编号（回车=%s）: ' "$2" >&2
         else
             printf '输入编号: ' >&2
         fi
@@ -8690,42 +8744,25 @@ EOF
 }
 
 prompt_zones() {
-    # 问伪装/CDN 是否同一主域名并选 zone。分开选了同一域名时
-    # 给出重选/改同一/返回，不直接退出。取消返回 1。
-    local yn=0
-    ask_yes_no "伪装站和 CDN 用同一主域名？" y || yn=$?
-    [ "${yn}" -eq 2 ] && return 1
-    if [ "${yn}" -eq 0 ]; then
-        CFG_ZONE="$(choose_zone "" "${CFG_ZONE}")" || return 1
-        CFG_CAMO_ZONE="${CFG_ZONE}"
-        CFG_SEPARATE_CAMO_ZONE=0
-        CFG_ZONE_ID=""; CFG_CAMO_ZONE_ID=""
-        return 0
-    fi
-    CFG_ZONE="$(choose_zone "CDN " "${CFG_ZONE}")" || return 1
-    while :; do
+    # 选主域名（不再问是否用不同域名）：先伪装主域名，再
+    # CDN 主域名（默认同伪装主域名，回车保留）。只选实际
+    # 用到的；取消返回 1。
+    if feature_enabled camo; then
         CFG_CAMO_ZONE="$(choose_zone "伪装站 " "${CFG_CAMO_ZONE}")" || return 1
-        if [ "${CFG_ZONE}" != "${CFG_CAMO_ZONE}" ]; then
-            CFG_SEPARATE_CAMO_ZONE=1
-            CFG_ZONE_ID=""; CFG_CAMO_ZONE_ID=""
-            return 0
-        fi
-        printf '伪装站与 CDN 选了同一个主域名 %s，分开签证书无意义。\n\n' "${CFG_ZONE}"
-        printf '  1) 重选伪装主域名\n\n  2) 改为同一主域名\n\n  0) 返回\n\n选择: '
-        local choice=""
-        prompt_read choice || return 1
-        choice="$(normalize_number "${choice}")"
-        case "${choice}" in
-            1) continue ;;
-            2)
-                CFG_CAMO_ZONE="${CFG_ZONE}"
-                CFG_SEPARATE_CAMO_ZONE=0
-                CFG_ZONE_ID=""; CFG_CAMO_ZONE_ID=""
-                return 0 ;;
-            0|'') return 1 ;;
-            *) printf '输入不合法，请选 1/2/0。\n' ;;
-        esac
-    done
+    fi
+    if feature_enabled cdn; then
+        CFG_ZONE="$(choose_zone "CDN " "${CFG_ZONE:-${CFG_CAMO_ZONE}}")" || return 1
+    elif [ -n "${CFG_CAMO_ZONE}" ]; then
+        CFG_ZONE="${CFG_CAMO_ZONE}"
+    fi
+    [ -n "${CFG_CAMO_ZONE}" ] || CFG_CAMO_ZONE="${CFG_ZONE}"
+    if [ -n "${CFG_CAMO_ZONE}" ] && [ "${CFG_CAMO_ZONE}" != "${CFG_ZONE}" ]; then
+        CFG_SEPARATE_CAMO_ZONE=1
+    else
+        CFG_SEPARATE_CAMO_ZONE=0
+    fi
+    CFG_ZONE_ID=""; CFG_CAMO_ZONE_ID=""
+    return 0
 }
 
 probe_selected_zones_or_retry() {
@@ -8854,11 +8891,48 @@ prompt_prefix() {
     # $1 用途, $2 主域名, $3 默认前缀。输出前缀；0/EOF 返回 1。
     local answer=""
     while :; do
-        printf '%s名称前缀（只输前缀，完整域名为 %s；@ 表示主域名本身，0 返回）[%s]: ' \
-            "$1" "<前缀>.$2" "$3" >&2
+        printf '%s名称前缀（只输前缀，回车=%s，完整域名为 %s；@ 表示主域名本身，0 返回）: ' \
+            "$1" "$3" "<前缀>.$2" >&2
         prompt_read answer || return 1
         [ "${answer}" = "0" ] && return 1
         [ -n "${answer}" ] || answer="$3"
+        answer="$(normalize_domain "${answer}")"
+        if validate_prefix "${answer}"; then
+            printf '%s' "${answer}"
+            return 0
+        fi
+        printf '前缀不合法（字母/数字/连字符/点），请重输。\n' >&2
+    done
+}
+
+random_cdn_prefix() {
+    # $1 主域名。生成随机 CDN 前缀（cdn+8位十六进制，符合
+    # 域名规则），与本机已存在域名（伪装/CDN/Reality）比对，
+    # 冲突重生成（上限 20 次）。
+    local zone="$1" cand domain i
+    for i in $(seq 1 20); do
+        cand="cdn$(openssl rand -hex 4)"
+        domain="$(join_domain "${cand}" "${zone}")"
+        case "${domain}" in
+            "${CFG_CAMO_DOMAIN:-}"|"${CFG_CDN_DOMAIN:-}"|"${CFG_REALITY_TARGET:-}") continue ;;
+        esac
+        validate_prefix "${cand}" || continue
+        printf '%s' "${cand}"
+        return 0
+    done
+    printf 'cdn%s' "$(openssl rand -hex 6)"
+}
+
+prompt_cdn_prefix() {
+    # $1 主域名。回车采用随机名（提示体现），也可自输；0 返回。
+    local zone="$1" default answer=""
+    default="$(random_cdn_prefix "${zone}")"
+    while :; do
+        printf 'CDN 名称前缀（只输前缀，回车=随机 %s，完整域名为 %s.%s；@ 表示主域名本身，0 返回）: ' \
+            "${default}" "${default}" "${zone}" >&2
+        prompt_read answer || return 1
+        [ "${answer}" = "0" ] && return 1
+        [ -n "${answer}" ] || answer="${default}"
         answer="$(normalize_domain "${answer}")"
         if validate_prefix "${answer}"; then
             printf '%s' "${answer}"
@@ -8877,8 +8951,8 @@ prompt_camo_prefix() {
     local zone="$1" default answer=""
     default="${CFG_CAMO_PREFIX:-$(camo_company_prefix)}"
     while :; do
-        printf '伪装站公司 %s，前缀默认 %s（完整域名 %s.%s；@ 表示主域名本身，0 返回），回车接受或输入自定义: ' \
-            "${CFG_CAMO_COMPANY}" "${default}" "${default}" "${zone}" >&2
+        printf '伪装站公司 %s，伪装域名名字（回车=%s，完整域名 %s.%s；@ 表示主域名本身，0 返回）或输入自定义: ' \
+            "${CFG_CAMO_COMPANY}" "${default}" "${default}" "${zone:-<主域名>}" >&2
         prompt_read answer || return 1
         [ "${answer}" = "0" ] && return 1
         [ -n "${answer}" ] || answer="${default}"
@@ -9032,7 +9106,7 @@ prompt_one_outbound() {
             [ -n "${suggested}" ] || suggested="$(auto_outbound_name)"
             local name=""
             while :; do
-                printf '出站名 [%s]（0 取消这条）: ' "${suggested}" >&2
+                printf '出站名（回车=%s，0 取消这条）: ' "${suggested}" >&2
                 prompt_read name || return 1
                 [ "${name}" = "0" ] && return 1
                 [ -n "${name}" ] || name="${suggested}"
@@ -9187,7 +9261,7 @@ prompt_port_value() {
     local answer="" err=""
     while :; do
         if [ -n "${default}" ]; then
-            printf '%s [%s]（0 返回）: ' "${label}" "${default}"
+            printf '%s（回车=%s，0 返回）: ' "${label}" "${default}"
         elif [ "${allow_random}" = "1" ]; then
             printf '%s（回车随机，0 返回）: ' "${label}"
         else
@@ -9279,8 +9353,8 @@ collect_install_ports() {
                 || return 1
             CFG_SS_PORT="${PROMPT_PORT_VALUE}"
             while :; do
-                printf 'SS2022 只允许哪个入口 IP 连接（回车不限制，0 返回）[%s]: ' \
-                    "${CFG_SS_ALLOW_IP}"
+                printf 'SS2022 只允许哪个入口 IP 连接（回车=%s，0 返回）: ' \
+                    "${CFG_SS_ALLOW_IP:-不限制}"
                 local ip_answer=""
                 prompt_read ip_answer || return 1
                 [ "${ip_answer}" = "0" ] && return 1
@@ -9302,22 +9376,46 @@ collect_install_ports() {
 }
 
 collect_install_domains() {
-    # 前缀/Reality 字段级校验：冲突当场重输，不填完才 die。
+    # 顺序：先问伪装域名名字（默认公司名前缀）→选伪装主域名
+    # →选了 CDN 才问 CDN 域名：选 CDN 主域名（默认同伪装
+    # 主域名）+前缀（回车随机）。不再问是否用不同域名。
     while :; do
-        if feature_enabled cdn; then
-            CFG_CDN_PREFIX="$(prompt_prefix "CDN" "${CFG_ZONE}" \
-                "${CFG_CDN_PREFIX:-cdn}")" || return 1
-            CFG_CDN_DOMAIN=""
-        fi
         if feature_enabled camo; then
+            if feature_enabled anytls || feature_enabled hy2; then
+                log "伪装域名用作 AnyTLS/Hy2 的 TLS（SNI 与证书），先定伪装 TLS。"
+            fi
             prompt_camo_prefix "${CFG_CAMO_ZONE}" || return 1
             CFG_CAMO_DOMAIN=""
+            CFG_CAMO_ZONE="$(choose_zone "伪装站 " "${CFG_CAMO_ZONE}")" || return 1
+            CFG_CAMO_ZONE_ID=""
+        fi
+        # 先定伪装 TLS；选协议时选了 CDN 才问 CDN 域名，
+        # 没选 CDN 不问（增删协议添加 CDN 时同理走 enable）。
+        if feature_enabled cdn; then
+            CFG_ZONE="$(choose_zone "CDN " "${CFG_ZONE:-${CFG_CAMO_ZONE}}")" || return 1
+            CFG_ZONE_ID=""
+            if [ -n "${CFG_CDN_PREFIX}" ]; then
+                CFG_CDN_PREFIX="$(prompt_prefix "CDN" "${CFG_ZONE}" \
+                    "${CFG_CDN_PREFIX}")" || return 1
+            else
+                CFG_CDN_PREFIX="$(prompt_cdn_prefix "${CFG_ZONE}")" || return 1
+            fi
+            CFG_CDN_DOMAIN=""
+        fi
+        [ -n "${CFG_ZONE}" ] || CFG_ZONE="${CFG_CAMO_ZONE}"
+        [ -n "${CFG_CAMO_ZONE}" ] || CFG_CAMO_ZONE="${CFG_ZONE}"
+        if [ -n "${CFG_CAMO_ZONE}" ] && [ "${CFG_CAMO_ZONE}" != "${CFG_ZONE}" ]; then
+            CFG_SEPARATE_CAMO_ZONE=1
+        else
+            CFG_SEPARATE_CAMO_ZONE=0
         fi
         derive_domains
-        if [ -n "${CFG_CAMO_DOMAIN}" ] && [ -n "${CFG_CDN_DOMAIN}" ] \
+        if feature_enabled cdn && [ -n "${CFG_CAMO_DOMAIN}" ] \
+            && [ -n "${CFG_CDN_DOMAIN}" ] \
             && [ "${CFG_CAMO_DOMAIN}" = "${CFG_CDN_DOMAIN}" ]; then
             printf '伪装域名与 CDN 域名相同（%s），请改其中一个前缀。\n' \
                 "${CFG_CAMO_DOMAIN}"
+            CFG_CDN_PREFIX=""
             continue
         fi
         break
@@ -9341,8 +9439,8 @@ collect_install_domains() {
                 && CFG_PUBLIC_IPV6_SOURCE="auto"
         fi
         while :; do
-            printf 'Reality 域名（完整域名，你自己选；脚本不扫描、能不能用导入节点实测；0 返回）[%s]: ' \
-                "${CFG_REALITY_TARGET}"
+            printf 'Reality 域名（完整域名，你自己选；脚本不扫描、能不能用导入节点实测；回车=%s，0 返回）: ' \
+                "${CFG_REALITY_TARGET:-未设置，须输入}"
             local answer="" rerr=""
             prompt_read answer || return 1
             [ "${answer}" = "0" ] && return 1
@@ -9387,35 +9485,18 @@ interactive_install_input() {
         parse_cli_outbound_specs
         validate_pending_outbounds 0
     fi
-    # 1) 提前输入 CF API 并列域名（用户定的流程）。
-    #    例外：--with 已明确只装 Reality/SS2022（不用证书）时
-    #    跳过 Token/域名问题，不问无关问题。
-    local have_token=0 known_no_cert=0
-    if [ "${INSTALL_FEATURES_PRESET}" -eq 1 ] && ! needs_cf_cert; then
-        known_no_cert=1
-        log "所选功能 (${CFG_FEATURES}) 不需要域名证书，跳过 Cloudflare API 输入。"
-    fi
-    if [ "${known_no_cert}" -eq 0 ]; then
-        local trc=0
-        prompt_token_and_zones || trc=$?
-        if [ "${trc}" -eq 2 ]; then
-            return 1
-        elif [ "${trc}" -eq 0 ]; then
-            have_token=1
-            prompt_zones || return 1
-        fi
-    fi
-    # 2) 选协议（默认全不选；--with 预选则跳过）
+    # 1) 先选协议（默认全不选；--with 预选则跳过）
     if [ "${INSTALL_FEATURES_PRESET}" -ne 1 ]; then
         prompt_features_interactive || return 1
     fi
-    if needs_cf_cert && [ "${have_token}" -ne 1 ]; then
-        log "所选功能需要域名证书，补输入 Cloudflare API。"
-        local trc2=0
-        prompt_token_and_zones || trc2=$?
-        [ "${trc2}" -eq 0 ] || return 1
-        have_token=1
-        prompt_zones || return 1
+    # 2) 按需问 CF API：只选 reality/ss2022 不问 API、不问
+    #    伪装域名；anytls/hy2/cdn/camo 才问 API 并定域名。
+    if needs_cf_cert; then
+        local trc=0
+        prompt_token_and_zones || trc=$?
+        [ "${trc}" -eq 0 ] || return 1
+    else
+        log "所选功能 (${CFG_FEATURES}) 不需要域名证书，跳过 Cloudflare API 与伪装域名。"
     fi
     # 3) 域名前缀 / Reality / 端口（字段级校验，只问用到的）
     collect_install_domains || return 1
@@ -9499,7 +9580,6 @@ EOF
                     local trc=0
                     prompt_token_and_zones || trc=$?
                     [ "${trc}" -eq 0 ] || continue
-                    prompt_zones || continue
                 fi
                 collect_install_domains || continue
                 collect_install_ports || continue
@@ -9545,7 +9625,7 @@ install_summary_and_confirm() {
             confirm "确认安装？" || return 1
             return 0
         fi
-        printf '  1) 确认安装\n\n  2) 返回修改\n\n  0) 取消安装\n\n选择 [1]: '
+        printf '  1) 确认安装\n\n  2) 返回修改\n\n  0) 取消安装\n\n选择（回车=1）: '
         local choice=""
         prompt_read choice || return 1
         choice="$(normalize_number "${choice}")"
@@ -11197,9 +11277,9 @@ purge_feature_state() {
         hy2)
             CFG_HY2_OBFS=1; CFG_HY2_OBFS_PASSWORD="" ;;
         cdn)
-            CFG_CDN_PREFIX=""; CFG_CDN_DOMAIN=""; CFG_CDN_PATH=""
-            CFG_CDN_ORIGIN_PORT=""
-            CFG_CDN_PREFERRED_DOMAIN="${DEFAULT_CDN_PREFERRED_DOMAIN}" ;;
+            # 只清节点秘密路径；域名/前缀/回源端口/优选域名
+            # 保留（DNS/Origin Rule/证书不动），重建直接复用。
+            CFG_CDN_PATH=""; CFG_CDN_RETAINED=1 ;;
         ss2022)
             CFG_SS_PORT=""; CFG_SS_SERVER_PSK=""; CFG_SS_ALLOW_IP="" ;;
         camo)
@@ -11315,18 +11395,40 @@ cmd_enable() {
         [ -n "${CFG_REALITY_TARGET}" ] \
             || die "启用 reality 需要 REALITY_DOMAIN 环境变量。"
     fi
-    local old_features="${CFG_FEATURES}"
+    local old_features="${CFG_FEATURES}" feature_needs_cert=0
+    [ "${feature}" = "cdn" ] && CFG_CDN_RETAINED=0
     CFG_FEATURES="$(normalize_features "${CFG_FEATURES},${feature}")"
-    if needs_cf_cert; then
+    # 增删添加按需：reality/ss2022 不问 API/伪装域名；
+    # anytls/hy2 问 API+伪装域名（TLS），cdn 问 CDN 域名。
+    case "${feature}" in anytls|hy2|cdn|camo) feature_needs_cert=1 ;; *) feature_needs_cert=0 ;; esac
+    if [ "${feature_needs_cert}" -eq 1 ]; then
         ensure_cf_for_feature "${feature}"
         if [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ]; then
-            if feature_enabled cdn && [ -z "${CFG_CDN_DOMAIN}" ] \
+            if [ "${feature}" = "cdn" ] && [ -z "${CFG_CDN_DOMAIN}" ] \
                 && [ -z "${CFG_CDN_PREFIX}" ]; then
-                CFG_CDN_PREFIX="$(prompt_prefix "CDN" "${CFG_ZONE}" "cdn")" \
+                # 添加 CDN 才问 CDN 域名：选主域名（默认同伪装
+                # 主域名）+前缀（回车随机/自输）；保留域名直接复用不问。
+                local old_cdn_zone="${CFG_ZONE}"
+                CFG_ZONE="$(choose_zone "CDN " "${CFG_ZONE:-${CFG_CAMO_ZONE}}")" \
+                    || return 1
+                if [ "${CFG_ZONE}" != "${old_cdn_zone}" ]; then
+                    CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
+                    cf_probe_zone "${CFG_ZONE_ID}" 1 \
+                        || die "主域名 ${CFG_ZONE} 权限不足，缺: ${CF_MISSING_PERMISSIONS}。"
+                    if [ -n "${CFG_CAMO_ZONE}" ] && [ "${CFG_CAMO_ZONE}" != "${CFG_ZONE}" ]; then
+                        CFG_SEPARATE_CAMO_ZONE=1
+                    else
+                        CFG_SEPARATE_CAMO_ZONE=0
+                    fi
+                fi
+                CFG_CDN_PREFIX="$(prompt_cdn_prefix "${CFG_ZONE}")" \
                     || return 1
             fi
             if feature_enabled camo && [ -z "${CFG_CAMO_DOMAIN}" ] \
                 && [ -z "${CFG_CAMO_PREFIX}" ]; then
+                case "${feature}" in
+                    anytls|hy2) log "伪装域名用作 AnyTLS/Hy2 的 TLS（SNI 与证书），先定伪装 TLS。" ;;
+                esac
                 prompt_camo_prefix "${CFG_CAMO_ZONE}" || return 1
             fi
         fi
@@ -11482,12 +11584,8 @@ cmd_disable() {
     local del_domain="" del_zone="" restore_main_ssl=0 restore_camo_ssl=0
     case "${feature}" in
         cdn)
-            del_domain="${CFG_CDN_DOMAIN}"; del_zone="${CFG_ZONE}"
-            # 同主域名 camo 还在则主 zone 仍有橙云，不恢复；
-            # camo 分主域名或无 camo 时主 zone 无橙云域名，恢复。
-            if ! feature_enabled camo || separate_camo_zone_retained; then
-                restore_main_ssl=1
-            fi
+            # CDN 域名数据与伪装站同等保留：不删 DNS/Origin
+            # Rule/证书，不恢复 zone SSL，保留以备重建。
             ;;
         camo)
             del_domain="${CFG_CAMO_DOMAIN}"
@@ -11509,7 +11607,9 @@ cmd_disable() {
     old_groups="$(cert_groups)"
     saved_features="${CFG_FEATURES}"
     CFG_FEATURES="$(normalize_features "${remaining}")"
+    [ "${feature}" = "cdn" ] && CFG_CDN_RETAINED=1
     new_groups="$(cert_groups)"
+    [ "${feature}" = "cdn" ] && CFG_CDN_RETAINED=0
     if [ "${old_groups}" != "${new_groups}" ] && needs_cf_cert \
         && { cert_reissue_needed || cert_acme_registration_stale; }; then
         need_cert_fix=1
@@ -11527,6 +11627,8 @@ cmd_disable() {
         anytls|hy2)
             feature_enabled camo \
                 && retain_note="；伪装站/证书/DNS 保留不连带删除" ;;
+        cdn)
+            retain_note="；CDN 域名/DNS/Origin Rule/证书保留不连带删除（重建复用，改 CDN 域名才删老数据）" ;;
     esac
     confirm "确认彻底删除功能 ${feature}？（其配置/凭据/绑定/节点全部删除、无反悔，重新添加是全新凭据、客户端须重新导入${cf_note}${retain_note}；${cert_note}）" || return 1
     begin_change
@@ -11947,9 +12049,9 @@ cmd_set_domain() {
     # 规则）一并删除、无反悔，不保留、不提示手动删；确认前明示。
     local confirm_msg=""
     if [ "${kind}" = "camo" ]; then
-        confirm_msg="确认把伪装站域名从 ${old_domain:-无} 改为 ${new_domain}？（老站脚本内所有数据及 Cloudflare 上数据（旧 DNS 记录、旧证书登记等）将一并删除、无反悔；建新 DNS、重签证书${ssl_note}；客户端须重新导入）"
+        confirm_msg="确认把伪装站域名从 ${old_domain:-无} 改为 ${new_domain}？（老站脚本内所有数据及 Cloudflare 上数据（旧 DNS 记录、旧证书登记等）将在新证书签发并生效、服务正常后一并删除、无反悔；建新 DNS、重签证书${ssl_note}；客户端须重新导入）"
     else
-        confirm_msg="确认把 CDN 域名从 ${old_domain:-无} 改为 ${new_domain}？（旧 DNS 记录、旧证书登记等 Cloudflare 上旧数据将一并删除、无反悔；建新 DNS、重签证书${ssl_note}；客户端须重新导入）"
+        confirm_msg="确认把 CDN 域名从 ${old_domain:-无} 改为 ${new_domain}？（旧 DNS 记录、旧证书登记等 Cloudflare 上旧数据将在新证书签发并生效、服务正常后一并删除、无反悔；建新 DNS、重签证书${ssl_note}；客户端须重新导入）"
     fi
     if ! confirm "${confirm_msg}"; then
         CFG_CAMO_ZONE="${old_camo_zone}"; CFG_ZONE="${old_main_zone}"
@@ -11985,23 +12087,27 @@ cmd_set_domain() {
     esac
     cf_ensure_ssl_strict_for_proxied
     ensure_acme
-    issue_certs
+    # 先签新证书并确认生效、服务正常后才删旧数据：旧 acme
+    # 登记清理延后，任一步失败事务回滚到旧域名/旧证书/旧 DNS。
+    DEFER_STALE_ACME_CLEANUP=1 issue_certs
+    DEFER_STALE_ACME_CLEANUP=0
+    local _g _d _cert _key
+    while IFS='|' read -r _g _d _cert _key; do
+        [ -n "${_g}" ] || continue
+        cert_reusable "${_cert}" "${_key}" "${_d}" \
+            || die "新证书未生效（${_g}: ${_d}），改域名已回滚，旧数据未删。"
+    done <<EOF_CERT_OK
+$(cert_groups)
+EOF_CERT_OK
+    finish_change keep_backup
     if ! separate_camo_zone_retained \
         && { feature_enabled camo || [ "${was_separate_retained}" -eq 1 ]; }; then
-        # 分主域名合并回同主域名（或同主域名下残留）：当前证书
-        # 已是合并证书（cert.pem），旧 camo-cert.pem/camo-key.pem
-        # 不再是当前证书，删掉以免 status 显示、卸载误备份。
-        # 在事务内删除，finish_change 失败回滚会恢复。
         rm -f "${CAMO_CERT_PATH}" "${CAMO_KEY_PATH}" \
             "${CAMO_CERT_PATH}.tmp" "${CAMO_KEY_PATH}.tmp"
     fi
-    # 旧证书登记一并清（issue_certs 已清一遍，这里显式再清，
-    # 确保旧域名登记不残留续期）；旧站页面由 finish_change
-    # 按新域名重写覆盖。
-    cleanup_stale_acme_registrations
-    # 旧 DNS 记录直接删除（事务内，失败回滚恢复旧记录与旧
-    # 配置）：不保留、不提示手动删。CDN 换 zone 时旧 zone 的
-    # 自有 Origin/Cache 规则一并删（同 zone 已被新规则覆盖）。
+    # 新证书已生效且服务正常，现在才删旧数据（事务内，失败
+    # 回滚恢复旧记录与旧配置）：不保留、不提示手动删。CDN
+    # 换 zone 时旧 zone 自有 Origin/Cache 规则一并删。
     if [ -n "${old_domain}" ] && [ "${old_domain}" != "${new_domain}" ]; then
         local old_zone_id=""
         if [ "${old_zone}" = "${zone}" ]; then
@@ -12023,7 +12129,10 @@ cmd_set_domain() {
         cf_delete_domain_records "${old_zone_id}" "${old_domain}" \
             || die "删除旧域名 ${old_domain} 的 DNS 记录失败，改域名已回滚。"
     fi
-    finish_change
+    cleanup_stale_acme_registrations
+    CF_JOURNAL_FILE=""
+    CHANGE_BACKUP=""
+    offer_test_nodes
     log "${kind} 域名已更新为 ${new_domain}。旧域名 ${old_domain} 的 DNS 记录与旧证书登记已删除。"
     print_client_info
 }
@@ -12681,7 +12790,7 @@ cmd_uninstall() {
             printf '  1) 普通卸载（保留证书备份到 /root/singbox-lite-cert-backup，重装同域名复用，免重签撞 Let'\''s Encrypt 上限）\n\n'
             printf '  2) 全量卸载（连证书、证书备份、acme 账户/证书数据一起删；apt 软件包/系统日志等系统残留不删，见下方说明）\n\n'
             printf '  0) 返回\n\n'
-            printf '请选择 [1]: '
+            printf '请选择（回车=1）: '
             local uninstall_choice=""
             prompt_read uninstall_choice || uninstall_choice="0"
             uninstall_choice="$(normalize_number "${uninstall_choice}")"
@@ -13032,7 +13141,7 @@ cmd_ddns_inner() {
     CFG_DDNS_MISS_IPV6="${miss6}"
     if needs_cf_cert; then
         CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
-        if feature_enabled cdn; then
+        if feature_enabled cdn || cdn_domain_retained; then
             cf_sync_domain_ips "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}" true \
                 "${act4}" "${act6}"
         fi
@@ -13358,10 +13467,10 @@ EOF
                     ob_names+=("${ob_name}")
                 done
                 if [ "${#ob_names[@]}" -gt 0 ]; then
-                    printf '中转出站编号:\n'
+                    printf '中转出站:\n'
                     local ob_i
                     for ob_i in "${!ob_names[@]}"; do
-                        printf '\n%3d) %s\n' "$((ob_i + 1))" "${ob_names[${ob_i}]}"
+                        printf '\n- [%s]\n' "${ob_names[${ob_i}]}"
                     done
                     printf '\n'
                 fi
@@ -13401,17 +13510,17 @@ EOF
                             printf '还没有中转出站，先选 1 添加。\n'
                             continue
                         fi
-                        printf '\n输入出站编号（1-%d，0 返回）: ' "${#ob_names[@]}"
+                        printf '\n输入出站名（0 返回）: '
                         prompt_read name || continue
-                        case "${name}" in
-                            ''|0) continue ;;
-                            *[!0-9]*) printf '请输入出站编号。\n'; continue ;;
-                        esac
-                        if [ "${name}" -lt 1 ] || [ "${name}" -gt "${#ob_names[@]}" ]; then
-                            printf '编号超出范围（1-%d）。\n' "${#ob_names[@]}"
+                        case "${name}" in ''|0) continue ;; esac
+                        local ob_found=0
+                        for ob_name in "${ob_names[@]}"; do
+                            [ "${ob_name}" = "${name}" ] && ob_found=1
+                        done
+                        if [ "${ob_found}" -ne 1 ]; then
+                            printf '没有这个出站: %s\n' "${name}"
                             continue
                         fi
-                        name="${ob_names[$((10#${name} - 1))]}"
                         case "${answer}" in
                             2)
                                 if prompt_one_outbound "${name}"; then
@@ -13475,10 +13584,27 @@ EOF
                     0|'') continue ;;
                     *) printf '输入不合法。\n'; continue ;;
                 esac
-                local prefix="" zone=""
-                [ "${answer}" = "camo" ] && camo_prefix_sync_hint
-                printf '\n新前缀（只输前缀，0 返回）: '
+                local prefix="" zone="" default_prefix=""
+                if [ "${answer}" = "camo" ]; then
+                    camo_prefix_sync_hint
+                    [ -n "${CFG_CAMO_COMPANY:-}" ] \
+                        && default_prefix="$(camo_company_prefix)"
+                else
+                    default_prefix="$(random_cdn_prefix "${CFG_ZONE}")"
+                fi
+                if [ -n "${default_prefix}" ]; then
+                    if [ "${answer}" = "cdn" ]; then
+                        printf '\n新前缀（只输前缀，回车=随机 %s，0 返回）: ' \
+                            "${default_prefix}"
+                    else
+                        printf '\n新前缀（只输前缀，回车=%s，0 返回）: ' \
+                            "${default_prefix}"
+                    fi
+                else
+                    printf '\n新前缀（只输前缀，0 返回）: '
+                fi
                 prompt_read prefix || continue
+                [ -n "${prefix}" ] || prefix="${default_prefix}"
                 [ -n "${prefix}" ] && [ "${prefix}" != "0" ] || continue
                 printf '\n新主域名（回车不换）: '
                 prompt_read zone || continue
@@ -13486,7 +13612,7 @@ EOF
                 ;;
             7) menu_run cmd_set_token ;;
             8)
-                printf '重置范围:\n\n  1) reality\n\n  2) anytls\n\n  3) hy2\n\n  4) cdn\n\n  5) ss2022\n\n  6) cdn-path\n\n  7) all（默认）\n\n  0) 返回\n\n选择 [7]: '
+                printf '重置范围:\n\n  1) reality\n\n  2) anytls\n\n  3) hy2\n\n  4) cdn\n\n  5) ss2022\n\n  6) cdn-path\n\n  7) all（默认）\n\n  0) 返回\n\n选择（回车=7）: '
                 prompt_read answer || continue
                 case "${answer}" in
                     1) answer="reality" ;; 2) answer="anytls" ;;

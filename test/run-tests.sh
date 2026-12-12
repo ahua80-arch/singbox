@@ -1937,9 +1937,53 @@ CFG_CAMO_COMPANY="Harborlight Technologies"; CFG_CAMO_PREFIX=""
 prompt_camo_prefix example.com <<<"" 2>"${TMP}/camo-prompt.log"
 [ "${CFG_CAMO_PREFIX}" = "harborlight" ] \
     && [ "${CFG_CAMO_COMPANY}" = "Harborlight Technologies" ] \
-    && grep -q '伪装站公司 Harborlight Technologies，前缀默认 harborlight' \
+    && grep -q '伪装域名名字（回车=harborlight' \
         "${TMP}/camo-prompt.log" \
     && ok "交互伪装前缀回车默认公司首词" || bad "交互默认前缀: ${CFG_CAMO_PREFIX}"
+# v2.6.3 默认值提示统一体现回车采用值
+if grep -q '新前缀（只输前缀，回车=%s，0 返回）' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '名称前缀（只输前缀，回车=%s' "${SCRIPT_DIR}/install.sh" \
+    && grep -q "printf '%s（回车=%s，0 返回）" "${SCRIPT_DIR}/install.sh" \
+    && grep -q '选择（回车=1）' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '选择（回车=7）' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '出站名（回车=%s' "${SCRIPT_DIR}/install.sh"; then
+    ok "v2.6.3 默认值输入提示体现回车采用"
+else bad "v2.6.3 默认值提示"; fi
+# v2.6.3 CDN 前缀回车随机、冲突重生成、自输覆盖
+CFG_CAMO_DOMAIN="www.example.com"; CFG_CDN_DOMAIN="cdn.example.com"
+CFG_REALITY_TARGET="www.microsoft.com"
+V263_RAND="$(random_cdn_prefix example.com)"
+V263_CDN_IN="$(prompt_cdn_prefix example.com <<<"" 2>"${TMP}/cdn-prompt.log")"
+if printf '%s' "${V263_RAND}" | grep -Eq '^cdn[0-9a-f]{8}$' \
+    && [ "${V263_RAND}.example.com" != "${CFG_CAMO_DOMAIN}" ] \
+    && printf '%s' "${V263_CDN_IN}" | grep -Eq '^cdn[0-9a-f]{8}$' \
+    && grep -q '回车=随机 cdn' "${TMP}/cdn-prompt.log" \
+    && [ "$(prompt_cdn_prefix example.com <<<"mycdn" 2>/dev/null)" = "mycdn" ]; then
+    ok "v2.6.3 CDN前缀回车随机且提示体现"
+else bad "v2.6.3 CDN随机前缀: rand=${V263_RAND} in=${V263_CDN_IN} log=$(cat "${TMP}/cdn-prompt.log")"; fi
+# v2.6.3 已删协议残留绑定清理 + direct 显示无残留 + 出站列表非编号
+CFG_FEATURES="reality,anytls,hy2,cdn,camo"
+mkdir -p "${CREDENTIALS_DIR}"
+printf '{"uuid":"u","bindings":"all"}\n' > "${CREDENTIALS_DIR}/direct.json"
+printf '{"uuid":"u","bindings":"all"}\n' > "${CREDENTIALS_DIR}/relay-stale.json"
+printf '{"uuid":"u","bindings":"anytls,ss2022"}\n' > "${CREDENTIALS_DIR}/relay-stale2.json"
+prune_stale_bindings
+if [ "$(bindings_display direct)" = "reality,anytls,hy2,cdn" ] \
+    && [ "$(cred_field relay-stale bindings)" = "reality,anytls,hy2,cdn" ] \
+    && [ "$(cred_field relay-stale2 bindings)" = "anytls" ] \
+    && grep -qF -- '- [%s]' "${SCRIPT_DIR}/install.sh" \
+    && ! grep -q '中转出站编号' "${SCRIPT_DIR}/install.sh"; then
+    ok "v2.6.3 残留绑定清理且出站列表非菜单编号"
+else bad "v2.6.3 残留绑定: direct=$(bindings_display direct) stale=$(cred_field relay-stale bindings) stale2=$(cred_field relay-stale2 bindings)"; fi
+rm -f "${CREDENTIALS_DIR}/relay-stale.json" "${CREDENTIALS_DIR}/relay-stale2.json"
+# v2.6.3 安装域名顺序：伪装名字→伪装主域名→问CDN→CDN主域名默认同伪装
+if grep -q '选了 CDN 才问 CDN 域名' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '只选 reality/ss2022 不问 API' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '伪装域名用作 AnyTLS/Hy2 的 TLS' "${SCRIPT_DIR}/install.sh" \
+    && ! grep -q '伪装站和 CDN 用同一主域名' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '先问伪装域名名字' "${SCRIPT_DIR}/install.sh"; then
+    ok "v2.6.3 安装先定伪装TLS选CDN才问CDN域名"
+else bad "v2.6.3 安装域名流程"; fi
 prompt_camo_prefix example.com <<<"portal" 2>/dev/null
 [ "${CFG_CAMO_PREFIX}" = "portal" ] \
     && [ "${CFG_CAMO_COMPANY}" = "Harborlight Technologies" ] \
@@ -3390,7 +3434,7 @@ gen_credentials direct all
 gen_credentials relay-p2 "anytls,hy2"
 cmd_set_binding relay-p2 "anytls,hy2" >/dev/null 2>&1
 # v2.6.2 改伪装/CDN 域名删旧 DNS/旧登记，确认文案明示无反悔
-if grep -q '老站脚本内所有数据及 Cloudflare 上数据（旧 DNS 记录、旧证书登记等）将一并删除、无反悔' "${SCRIPT_DIR}/install.sh" \
+if grep -q '老站脚本内所有数据及 Cloudflare 上数据（旧 DNS 记录、旧证书登记等）将在新证书签发并生效、服务正常后一并删除、无反悔' "${SCRIPT_DIR}/install.sh" \
     && grep -q '伪装站/证书/DNS 保留不连带删除' "${SCRIPT_DIR}/install.sh" \
     && ! grep -q '旧域名 DNS 保留待手动清理' "${SCRIPT_DIR}/install.sh" \
     && ! grep -q '旧域名 .* 的 DNS 记录保留' "${SCRIPT_DIR}/install.sh"; then
@@ -3403,13 +3447,16 @@ if ( ensure_cf_for_feature() { CFG_ZONE_ID="zone-main"; CFG_CAMO_ZONE_ID="zone-m
      cf_set_cdn_rules() { :; }
      cf_ensure_ssl_strict_for_proxied() { :; }
      ensure_acme() { :; }
-     issue_certs() { :; }
+     issue_certs() { printf 'issue\n' >> "${TMP}/v263-order"; }
+     cert_reusable() { printf 'cert-ok\n' >> "${TMP}/v263-order"; }
      begin_change() { :; }
      install_traps() { :; }
-     finish_change() { :; }
+     finish_change() { printf 'finish\n' >> "${TMP}/v263-order"; }
+     cleanup_stale_acme_registrations() { printf 'cleanup\n' >> "${TMP}/v263-order"; }
+     offer_test_nodes() { :; }
      print_client_info() { :; }
      cf_zone_id_for() { printf 'zone-%s' "$1"; }
-     cf_delete_domain_records() { printf '%s %s\n' "$1" "$2" >> "${TMP}/v262-old-dns-deleted"; }
+     cf_delete_domain_records() { printf 'delete-old\n' >> "${TMP}/v263-order"; printf '%s %s\n' "$1" "$2" >> "${TMP}/v262-old-dns-deleted"; }
      ASSUME_YES=1 cmd_set_domain camo harbor ) >"${TMP}/v262-setdomain-camo.log" 2>&1 \
     && ( ensure_cf_for_feature() { CFG_ZONE_ID="zone-main"; CFG_CAMO_ZONE_ID="zone-main"; }
          cf_check_dns_conflicts() { :; }
@@ -3417,13 +3464,16 @@ if ( ensure_cf_for_feature() { CFG_ZONE_ID="zone-main"; CFG_CAMO_ZONE_ID="zone-m
          cf_set_cdn_rules() { :; }
          cf_ensure_ssl_strict_for_proxied() { :; }
          ensure_acme() { :; }
-         issue_certs() { :; }
+         issue_certs() { printf 'issue\n' >> "${TMP}/v263-order"; }
+         cert_reusable() { printf 'cert-ok\n' >> "${TMP}/v263-order"; }
          begin_change() { :; }
          install_traps() { :; }
-         finish_change() { :; }
+         finish_change() { printf 'finish\n' >> "${TMP}/v263-order"; }
+         cleanup_stale_acme_registrations() { printf 'cleanup\n' >> "${TMP}/v263-order"; }
+         offer_test_nodes() { :; }
          print_client_info() { :; }
          cf_zone_id_for() { printf 'zone-%s' "$1"; }
-         cf_delete_domain_records() { printf '%s %s\n' "$1" "$2" >> "${TMP}/v262-old-dns-deleted"; }
+         cf_delete_domain_records() { printf 'delete-old\n' >> "${TMP}/v263-order"; printf '%s %s\n' "$1" "$2" >> "${TMP}/v262-old-dns-deleted"; }
          ASSUME_YES=1 cmd_set_domain cdn cdnnew ) >"${TMP}/v262-setdomain-cdn.log" 2>&1; then
     if grep -qx 'zone-main www.example.com' "${TMP}/v262-old-dns-deleted" \
         && grep -qx 'zone-main cdn.example.com' "${TMP}/v262-old-dns-deleted" \
@@ -3433,6 +3483,32 @@ if ( ensure_cf_for_feature() { CFG_ZONE_ID="zone-main"; CFG_CAMO_ZONE_ID="zone-m
         ok "v2.6.2 改伪装/CDN域名直接删旧DNS不提示手动删"
     else bad "v2.6.2 改域名删旧DNS: deleted=$(cat "${TMP}/v262-old-dns-deleted" 2>/dev/null) log=$(cat "${TMP}/v262-setdomain-camo.log" "${TMP}/v262-setdomain-cdn.log")"; fi
 else bad "v2.6.2 cmd_set_domain应成功: $(cat "${TMP}/v262-setdomain-camo.log" "${TMP}/v262-setdomain-cdn.log" 2>/dev/null)"; fi
+# v2.6.3 改域名顺序：签新证→确认生效→服务正常(finish)→删旧→清登记
+if [ "$(tr '\n' ' ' < "${TMP}/v263-order")" = "issue cert-ok finish delete-old cleanup issue cert-ok finish delete-old cleanup " ]; then
+    ok "v2.6.3 改域名先新证生效服务正常后删旧"
+else bad "v2.6.3 改域名顺序: $(cat "${TMP}/v263-order" 2>/dev/null)"; fi
+# v2.6.3 新证未生效不删旧数据
+rm -f "${TMP}/v263-order"
+if ( ensure_cf_for_feature() { CFG_ZONE_ID="zone-main"; CFG_CAMO_ZONE_ID="zone-main"; }
+     cf_check_dns_conflicts() { :; }
+     cf_upsert_domain_ips() { :; }
+     cf_ensure_ssl_strict_for_proxied() { :; }
+     ensure_acme() { :; }
+     issue_certs() { :; }
+     cert_reusable() { return 1; }
+     begin_change() { :; }
+     install_traps() { :; }
+     finish_change() { printf 'finish\n' >> "${TMP}/v263-order"; }
+     print_client_info() { :; }
+     cf_delete_domain_records() { printf 'delete-old\n' >> "${TMP}/v263-order"; }
+     ASSUME_YES=1 cmd_set_domain camo harbor2 ) >"${TMP}/v263-setdomain-fail.log" 2>&1; then
+    bad "v2.6.3 新证未生效应失败"
+else
+    if [ ! -s "${TMP}/v263-order" ] \
+        && grep -q '新证书未生效.*旧数据未删' "${TMP}/v263-setdomain-fail.log"; then
+        ok "v2.6.3 新证未生效不删旧数据"
+    else bad "v2.6.3 新证未生效: order=$(cat "${TMP}/v263-order" 2>/dev/null) log=$(cat "${TMP}/v263-setdomain-fail.log")"; fi
+fi
 
 # 20) 重置单出站不连带共享轮换/其它出站
 read_env_file
@@ -3984,9 +4060,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.6.2"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.6.2' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.6.2" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.6.3"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.6.3' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.6.3" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -5656,8 +5732,8 @@ exit 0
 MOCKACME257
 chmod +x "${ACME_HOME}/acme.sh"
 
-# 1a) 同主域名合并证书禁用 cdn：剩余 camo 域名复用精确备份
-# 证书并重新注册 acme，续期不再持续失败
+# 1a) 同主域名合并证书删 cdn：CDN 域名数据保留，合并证书
+# 与注册不动，续期继续覆盖两域名
 CFG_FEATURES="anytls,cdn,camo"
 CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.com"; CFG_SEPARATE_CAMO_ZONE=0
 CFG_CAMO_PREFIX="www257"; CFG_CDN_PREFIX="cdn257"
@@ -5680,10 +5756,12 @@ write_env_file
 if (ASSUME_YES=1 cmd_disable cdn) >"${TMP}/v257-disable-cdn.log" 2>&1; then
     read_env_file
     if [ "${CFG_FEATURES}" = "anytls,camo" ] \
-        && [ "$(cert_sans "${CERT_PATH}" | tr '\n' ',')" = "www257.example.com," ] \
-        && acme_registration_matches "www257.example.com" "${CERT_PATH}" "${KEY_PATH}" \
+        && [ "${CFG_CDN_RETAINED}" = "1" ] \
+        && [ "${CFG_CDN_DOMAIN}" = "cdn257.example.com" ] \
+        && [ "$(cert_sans "${CERT_PATH}" | tr '\n' ',')" = "www257.example.com,cdn257.example.com," ] \
+        && acme_registration_matches "www257.example.com,cdn257.example.com" "${CERT_PATH}" "${KEY_PATH}" \
         && (cmd_renew_cert) >>"${TMP}/v257-disable-cdn.log" 2>&1; then
-        ok "v2.5.7 合并证书删cdn后剩余域名精确证书+注册+续期"
+        ok "v2.6.3 删cdn保留域名/证书/注册+续期"
     else bad "v2.5.7 删cdn证书: feat=${CFG_FEATURES} sans=$(cert_sans "${CERT_PATH}" | tr '\n' ',') log=$(cat "${TMP}/v257-disable-cdn.log")"; fi
 else bad "v2.5.7 删cdn应成功: $(cat "${TMP}/v257-disable-cdn.log")"; fi
 
@@ -5957,7 +6035,7 @@ s = open(os.environ["V257_INSTALL"]).read()
 sd = s[s.index("cmd_set_domain()"):s.index("version_newer()")]
 assert 'rm -f "${CAMO_CERT_PATH}" "${CAMO_KEY_PATH}"' in sd
 assert sd.index("issue_certs") < sd.index('rm -f "${CAMO_CERT_PATH}"')
-assert sd.index('rm -f "${CAMO_CERT_PATH}"') < sd.index("\n    finish_change\n")
+assert sd.index("finish_change keep_backup") < sd.index('rm -f "${CAMO_CERT_PATH}"')
 upd = s[s.index("cmd_update_singbox()"):s.index("migrate_state()")]
 assert 'UPDATE_SINGBOX_NEW_CFG="${new_cfg}"' in upd
 assert upd.index('cp -a "${BIN_PATH}"') < upd.index("UPDATE_SINGBOX_SWAP_ARMED=1")
