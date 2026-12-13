@@ -539,9 +539,10 @@ case "${CF_MISSING_PERMISSIONS}" in
 esac
 CFG_TOKEN="token-no-settings"
 check "token-no-settings 探针不阻断" cf_probe_zone zone123 1
+# v2.7.7: 读 SSL 失败无法无副作用验证，不提示（真设置失败再提示）
 case "${CF_OPTIONAL_MISSING}" in
-    *"Zone Settings"*) ok "可选权限缺失提示" ;;
-    *) bad "可选权限缺失提示: ${CF_OPTIONAL_MISSING}" ;;
+    *"Zone Settings"*) bad "v2.7.7 未核实不应提示: ${CF_OPTIONAL_MISSING}" ;;
+    *) ok "v2.7.7 可选权限未核实不提示" ;;
 esac
 CFG_TOKEN="test-token-dummy"
 cf_list_zones >/dev/null
@@ -4071,9 +4072,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.7.6"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.7.6' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.7.6" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.7.7"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.7.7' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.7.7" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -6973,6 +6974,33 @@ PYEOF
     else bad "v2.7.6 CNAME覆盖 upsert"; fi
 else bad "v2.7.6 CNAME冲突覆盖应成功: $(cat "${TMP}/v276-conflict-cname.log")"; fi
 DNS_OVERWRITE_APPROVED=" "
+
+
+# ---- v2.7.7 可选权限未核实不提示 ----
+# 无 ruleset 的 zone（zone456 未建规则）全权限探针：Origin/Cache
+# 无法无副作用验证，不应写入可选权限警告。
+CFG_TOKEN="test-token-dummy"
+if cf_probe_zone zone456 1; then
+    if [ -z "${CF_OPTIONAL_MISSING}" ]; then
+        ok "v2.7.7 无ruleset未核实不警告"
+    else bad "v2.7.7 无ruleset应无可选警告: ${CF_OPTIONAL_MISSING}"; fi
+else bad "v2.7.7 zone456探针应通过: ${CF_MISSING_PERMISSIONS}"; fi
+# Zone Settings 读失败同样不提示
+CFG_TOKEN="token-no-settings"
+if cf_probe_zone zone456 1 && [ -z "${CF_OPTIONAL_MISSING}" ]; then
+    ok "v2.7.7 ZoneSettings读失败未核实不警告"
+else bad "v2.7.7 settings读失败: ${CF_OPTIONAL_MISSING}"; fi
+CFG_TOKEN="test-token-dummy"
+# 验证确认缺失与真设置失败的提示仍保留（静态断言）
+if ! grep -q 'Cache Rules Edit 未核实' "${SCRIPT_DIR}/install.sh" \
+    && ! grep -q 'Zone Settings.*未核实' "${SCRIPT_DIR}/install.sh" \
+    && ! grep -q 'Origin Rules Edit 未核实' "${SCRIPT_DIR}/install.sh" \
+    && grep -q 'Cache Rules Edit（CDN 秘密路径绕过缓存需要' "${SCRIPT_DIR}/install.sh" \
+    && grep -q 'Zone Settings Edit（自动设 Full Strict 需要' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '未能设置 Cache Rule.*手动设 Bypass' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '未能自动设置 Cloudflare SSL 模式' "${SCRIPT_DIR}/install.sh"; then
+    ok "v2.7.7 确认缺失/真失败提示保留"
+else bad "v2.7.7 提示保留静态断言"; fi
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]

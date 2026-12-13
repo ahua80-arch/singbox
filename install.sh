@@ -36,7 +36,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.7.6"
+SCRIPT_VERSION="2.7.7"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -4341,12 +4341,14 @@ cf_probe_zone() {
     # $1 zone_id, $2 是否需要 Origin Rules（1/0）。
     # 分层探针：读 DNS -> 写测试 TXT 再删 -> 规则集列表（分页）->
     # Origin/Cache Edit 无副作用写验证（已有 ruleset 时原样 PUT
-    # 回去；无 ruleset 时无法无副作用验证，只提示未核实，不误标
-    # 缺 Edit）-> SSL 设置读 + 原值 PATCH 回去验 Zone Settings Edit。
+    # 回去；无 ruleset 时无法无副作用验证，静默跳过、不提示，
+    # 真设置失败时再明确报错）-> SSL 设置读 + 原值 PATCH 回去
+    # 验 Zone Settings Edit。
     # 必需权限缺失写入 CF_MISSING_PERMISSIONS 并返回 1；
-    # 可选权限（Zone Settings / Cache Rules）缺失/未核实写入
-    # CF_OPTIONAL_MISSING 不阻断。读失败只标缺 Read/无法核实，
-    # 不直接标缺 Edit（Read 与 Edit 是两个权限组）。
+    # 可选权限（Zone Settings / Cache Rules）只有验证确认缺失
+    # 才写入 CF_OPTIONAL_MISSING 不阻断；无法无副作用验证
+    # （无 ruleset/并发修改/读失败）一律不提示，避免歧义，
+    # 真设置失败时再提示手动设置。
     local zone_id="$1" need_origin="${2:-0}"
     CF_MISSING_PERMISSIONS=""
     CF_OPTIONAL_MISSING=""
@@ -4390,9 +4392,9 @@ cf_probe_zone() {
                 CF_MISSING_PERMISSIONS="Origin Rules Edit 无法核实（规则集正被并发修改或读取失败，请稍后重试）"
                 return 1
             fi
-        else
-            CF_OPTIONAL_MISSING="${CF_OPTIONAL_MISSING}Origin Rules Edit 未核实（zone 尚无 Origin ruleset 可无副作用验证；设置 Origin Rule 失败时会明确报错）;"
         fi
+        # 无 Origin ruleset 无法无副作用验证：不提示，
+        # 设置 Origin Rule 真失败时会明确报错。
         # Cache Edit 验证（可选）：已有 cache ruleset 时原样 PUT。
         cache_id="$(cf_ruleset_id_for_phase "${all_rulesets}" "http_request_cache_settings")"
         if [ -n "${cache_id}" ]; then
@@ -4400,12 +4402,11 @@ cf_probe_zone() {
             cf_probe_ruleset_edit "${zone_id}" "${cache_id}" || cache_rc=$?
             if [ "${cache_rc}" -eq 1 ]; then
                 CF_OPTIONAL_MISSING="${CF_OPTIONAL_MISSING}Cache Rules Edit（CDN 秘密路径绕过缓存需要，可手动设置 Bypass）;"
-            elif [ "${cache_rc}" -eq 2 ]; then
-                CF_OPTIONAL_MISSING="${CF_OPTIONAL_MISSING}Cache Rules Edit 未核实（规则集正被并发修改或读取失败）；"
             fi
-        else
-            CF_OPTIONAL_MISSING="${CF_OPTIONAL_MISSING}Cache Rules Edit 未核实（zone 尚无 Cache ruleset 可无副作用验证；设置失败会提示手动 Bypass）;"
+            # cache_rc=2 无法核实：不提示，真设置失败再提示手动 Bypass。
         fi
+        # 无 Cache ruleset 无法无副作用验证：不提示，
+        # 设置 Cache Rule 真失败时会提示手动 Bypass。
     fi
     # Zone Settings Edit 验证（可选）：读当前 SSL 模式后原值 PATCH
     # 回去（语义无变化），只读权限会在 PATCH 时暴露。
@@ -4432,12 +4433,10 @@ cf_probe_zone() {
             fi
             break
         done
-        if [ -n "${ssl_value}" ] && [ "${ssl_done}" -eq 0 ]; then
-            CF_OPTIONAL_MISSING="${CF_OPTIONAL_MISSING}Zone Settings Edit 未核实（SSL 设置正被并发修改）；"
-        fi
-    else
-        CF_OPTIONAL_MISSING="${CF_OPTIONAL_MISSING}Zone Settings Read/Edit 未核实（读 SSL 设置失败，自动设 Full Strict 可能需要手动设置）;"
+        # 并发修改无法核实：不提示，真设置失败再提示手动设置。
     fi
+    # 读 SSL 设置失败无法核实：不提示，自动设 Full Strict
+    # 真失败时会提示手动设置。
     return 0
 }
 

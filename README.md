@@ -13,7 +13,7 @@ Origin Rule 与 ACME DNS-01 证书。一台入口机可同时跑多个协议；
 
 本项目主要由 Muse AI 协助设计、编写与测试，需求与取舍由作者决定。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.7.6（RC3）
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.7.7（RC3）
 - 支持：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
 - **必须有域名**（Cloudflare 托管）：无域名无法使用本脚本，
   没有无域名中转入口；中转机同样全功能安装、任选协议作中转
@@ -194,9 +194,11 @@ singbox warp status
 - Zone / Zone / Read（列域名）
 - Zone / DNS / Edit（记录、DDNS、证书 DNS-01）
 - 装 CDN 另需 Origin Rules Read+Edit；Zone Settings / Cache Rules
-  Edit 可选，缺了提示手动设置不阻断。
+  Edit 可选，缺了不阻断，真设置失败时才提示手动设置。
 
-权限用分层探针判断，缺哪个明确指出，可改好重查或换 Token。
+权限用分层探针判断，必需权限缺哪个明确指出，可改好重查或
+换 Token；可选权限无法无副作用验证时不提示（避免误以为权限
+有问题），只有验证确认缺失或真设置失败时才提示。
 伪装/CDN 域名已有 DNS 冲突在安装（含备份证书自动设置域名）、
 增协议、修改改域名时统一检查：现有记录指向本机直接使用；
 指向别的 IP（或 CNAME/多条记录）提示冲突，选项改名（换前缀
@@ -279,7 +281,10 @@ v2.7.6 修两个假警报：doctor 对 DDNS/续期暂无记录（定时器
 尚未首跑）在定时器正常、证书 >30 天时显示 ✓，定时任务抢不到
 运行锁时跳过本轮正常退出、不记 failed；伪装/CDN 域名 DNS
 冲突统一提示改名/覆盖/取消；节点名前缀国旗后加空格
-（如 `🇺🇸 US-XTOM`，存量无空格前缀显示时自动补）。本地测试：`bash test/run-tests.sh`（单元/mock）、
+（如 `🇺🇸 US-XTOM`，存量无空格前缀显示时自动补）。
+v2.7.7 可选权限提示收敛：Cache Rules / Zone Settings 等
+无法无副作用验证时不再警告，只在验证确认缺失或真设置
+失败时提示。本地测试：`bash test/run-tests.sh`（单元/mock）、
 `bash test/integration-local.sh`（本地 nginx + sing-box 集成）。
 仍需验证：全量卸载、改 CF API、IPv6 实机、生产部署。
 是否转正式版待作者确认。
