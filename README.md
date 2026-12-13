@@ -13,7 +13,7 @@ Origin Rule 与 ACME DNS-01 证书。一台入口机可同时跑多个协议；
 
 本项目主要由 Muse AI 协助设计、编写与测试，需求与取舍由作者决定。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.7.7（稳定版）
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.7.8（稳定版）
 - 支持：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
 - **必须有域名**（Cloudflare 托管）：无域名无法使用本脚本，
   没有无域名中转入口；中转机同样全功能安装、任选协议作中转
@@ -62,21 +62,6 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
    失败时才显示错误详情）；交互安装完成后直接进入查看节点
    选项（链接 / Clash YAML / 返回），不用再运行 `singbox` 选择。
 
-非交互安装（环境变量 + 参数，缺项一次性列全）：
-
-```bash
-export CLOUDFLARE_TOKEN='你的 Cloudflare API Token'
-export ZONE_NAME=example.com
-export CAMO_PREFIX=www CDN_PREFIX=cdn
-export REALITY_DOMAIN=www.microsoft.com
-bash install.sh install --yes \
-  --with reality,anytls,hy2,cdn,camo --port 443 \
-  --outbound 'relay-hk=/root/relay-hk.json:anytls,hy2'
-```
-
-`--outbound` 可重复，格式 `名称=JSON文件:绑定协议`（`all` 或不写/
-`:none` = 不绑只存储）。其它参数见 `bash install.sh --help`。
-
 ## 菜单
 
 已安装后运行 `singbox`，首页只一行版本+协议：
@@ -106,8 +91,13 @@ bash install.sh install --yes \
   首跑，不报假警报；定时器异常或证书临期才 ⚠）；
   `singbox test-nodes` 逐个实连节点池
   报出口 IP；`singbox logs` 看日志；`singbox status` 状态摘要。
-- 更新合并检查脚本 / sing-box / nginx，编号多选，顺序
-  sing-box → nginx → 脚本；拒绝降级，失败保留旧版。
+- 更新合并检查脚本 / sing-box / nginx / acme.sh，编号多选，顺序
+  sing-box → nginx → acme.sh → 脚本；拒绝降级，失败保留旧版。
+  acme.sh 从官方 GitHub tag 下载：与脚本内置版本相同时强制
+  内置 SHA256 校验，更新的官方版计算并记录 SHA256（上游未
+  发布校验和，可用 `SINGBOX_LITE_ACME_SHA256` 强制校验）并核对
+  包内版本与结构，账户与证书注册保留，失败恢复旧版；
+  也可单独 `singbox update-acme`。无证书功能时不更新 acme.sh。
 - 残缺安装进「修复 / 卸载清理」菜单。菜单空闲不持运行锁，
   不挡 DDNS/续期定时器。
 
@@ -154,17 +144,6 @@ Full (Strict) 并记录原值、卸载可恢复；这是 Zone 级设置）；
 - 节点地址用本机 IPv4/IPv6（名称带 `-v4`/`-v6`），SNI/Host 为域名，
   链式代理无 DNS 问题；CDN 例外用优选域名。IP 变化后重新导入。
 
-中转站部署（同一脚本全功能安装、必须有域名，任选协议作
-中转入站，如 Hy2/SS2022，不必死磕 SS）：
-
-```bash
-bash install.sh install --yes --with hy2,ss2022  # 示例，域名/Token 同上
-singbox show outbound   # 启用 SS2022 时看 outbound JSON；其它协议用节点链接
-# 入口机导入：
-singbox add-outbound relay-hk /root/relay-hk.json --yes
-singbox set-binding relay-hk anytls,hy2 --yes
-```
-
 ## WARP 域名分流（可选，默认关）
 
 `direct` 节点访问指定域名改走 Cloudflare WARP 出口，其余直连；
@@ -191,10 +170,30 @@ singbox warp status
 
 ## Cloudflare Token 权限
 
-- Zone / Zone / Read（列域名）
-- Zone / DNS / Edit（记录、DDNS、证书 DNS-01）
-- 装 CDN 另需 Origin Rules Read+Edit；Zone Settings / Cache Rules
-  Edit 可选，缺了不阻断，真设置失败时才提示手动设置。
+创建 Token 时在 Permissions（权限）里逐项添加，英文界面照
+下表英文搜索选择，中文为对照；Zone Resources（区域资源）
+选 Include（包含）→ All zones（所有区域），或只包含要用的域名。
+
+必需：
+
+| 英文选择 | 中文对照 | 用途 |
+|---|---|---|
+| Zone → Zone → Read | 区域 → 区域 → 读取 | 列域名 |
+| Zone → DNS → Edit | 区域 → DNS → 编辑 | 建/删记录、DDNS、证书 DNS-01 |
+
+装 CDN 另需：
+
+| 英文选择 | 中文对照 | 用途 |
+|---|---|---|
+| Zone → Origin Rules → Read | 区域 → 源站规则 → 读取 | 读回源规则 |
+| Zone → Origin Rules → Edit | 区域 → 源站规则 → 编辑 | 改回源端口 |
+
+可选（缺了不阻断，真设置失败时才提示手动设置）：
+
+| 英文选择 | 中文对照 | 用途 |
+|---|---|---|
+| Zone → Zone Settings → Read + Edit | 区域 → 区域设置 → 读取 + 编辑 | 自动设 SSL Full (Strict) |
+| Zone → Cache Rules → Read + Edit | 区域 → 缓存规则 → 读取 + 编辑 | CDN 秘密路径绕过缓存 |
 
 权限用分层探针判断，必需权限缺哪个明确指出，可改好重查或
 换 Token；可选权限无法无副作用验证时不提示（避免误以为权限
@@ -240,6 +239,13 @@ singbox warp status
   状态摘要可见；续期逐组核对注册/SAN/剩余天数。定时任务撞上
   安装/修改等操作持有运行锁时，本轮跳过、正常退出，下个周期
   自动重试，不记 systemd failed。
+- DDNS：定时器每 5 分钟检查一次公网 IP（开机后约 2 分钟
+  首跑，另有最多 30 秒随机延迟），IP 变化时自动更新伪装/CDN
+  域名的 Cloudflare A/AAAA 记录，伪装站与 CDN 回源随之恢复。
+  但直连节点链接里写的是本机 IP（为链式代理不走 DNS），
+  IP 变化后旧链接里的地址已失效：节点不通时先等一个 DDNS
+  周期，再运行 `singbox` 查看现有节点、重新导入新链接；
+  CDN 节点用优选域名 + SNI，不受本机 IP 变化影响。
 
 ## 安全说明
 
@@ -257,7 +263,7 @@ singbox warp status
 
 ## 验证状态
 
-已实机测试，v2.7.7 定为稳定版：双机节点（入口全节点 + 中转 SS2022，
+已实机测试，v2.7.8 稳定版：双机节点（入口全节点 + 中转 SS2022，
 AnyTLS 经中转出口正确）、客户端导入五协议可用、misub 导入可用、
 免费 WARP 分流出口正确（direct 走 WARP、中转不走）、
 doctor/test-nodes 正常、普通卸载+重装清理干净。
@@ -284,7 +290,12 @@ v2.7.6 修两个假警报：doctor 对 DDNS/续期暂无记录（定时器
 （如 `🇺🇸 US-XTOM`，存量无空格前缀显示时自动补）。
 v2.7.7 可选权限提示收敛：Cache Rules / Zone Settings 等
 无法无副作用验证时不再警告，只在验证确认缺失或真设置
-失败时提示。本地测试：`bash test/run-tests.sh`（单元/mock）、
+失败时提示。
+v2.7.8 合并更新加入 acme.sh：统一检查四项、编号多选可选
+更新，官方 tag 下载 + SHA256 校验/记录 + 包内版本核对，
+失败恢复旧版，账户与证书注册保留；节点名 direct 不显示
+（如 `🇺🇸 US-XTOM-Reality-v4`），中转节点保留出站名
+（如 `🇺🇸 US-XTOM-AnyTLS-relay-vps2-v4`）。本地测试：`bash test/run-tests.sh`（单元/mock）、
 `bash test/integration-local.sh`（本地 nginx + sing-box 集成）。
 仍需验证：全量卸载、改 CF API、IPv6 实机、生产部署。
 

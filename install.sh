@@ -36,7 +36,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.7.7"
+SCRIPT_VERSION="2.7.8"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -83,6 +83,7 @@ ACME_VERSION="3.1.8"
 # 升级 ACME_VERSION 时必须同步更新此哈希；校验不过拒绝解压）。
 ACME_SHA256="86aaff8ad8b4fd1c93a3fd376d2f7a90640d904fd84ccb28fdb60bdd72a1a3a7"
 ACME_TARBALL_URL="https://github.com/acmesh-official/acme.sh/archive/refs/tags/${ACME_VERSION}.tar.gz"
+ACME_GITHUB_API_LATEST="https://api.github.com/repos/acmesh-official/acme.sh/releases/latest"
 DEFAULT_CDN_PREFERRED_DOMAIN="cf.877774.xyz"
 # DDNS 单地址族探测失败不立即当消失删 DNS：连续失败达到此
 # 次数（定时器 5 分钟一轮，约 10-15 分钟）才确认地址族消失。
@@ -6083,24 +6084,71 @@ download_singbox() {
 }
 
 download_acme() {
-    local dest_dir="$1" tarball
+    # $1 解压目录 [$2 版本，默认内置 ACME_VERSION] [$3 期望 sha256]。
+    # 内置版本强制用内置 ACME_SHA256 校验；更新到更新的官方
+    # release 时上游不发布校验和文件：从官方 GitHub tag 下载，
+    # 计算并记录 sha256（给了 SINGBOX_LITE_ACME_SHA256 则强制
+    # 校验），再核对包内 VER 与目标版本一致、语法与 dns_cf 齐全。
+    local dest_dir="$1" version="${2:-${ACME_VERSION}}" expected="${3:-}"
+    local tarball url actual src_ver
+    case "${version}" in
+        [0-9]*.[0-9]*.[0-9]*) ;;
+        *) die "acme.sh 版本格式异常: ${version}，已停止。" ;;
+    esac
+    case "${version}" in *[!0-9.]*) die "acme.sh 版本含非法字符: ${version}，已停止。" ;; esac
+    if [ "${version}" = "${ACME_VERSION}" ]; then
+        expected="${expected:-${ACME_SHA256}}"
+        url="${ACME_TARBALL_URL}"
+    else
+        expected="${expected:-${SINGBOX_LITE_ACME_SHA256:-}}"
+        url="https://github.com/acmesh-official/acme.sh/archive/refs/tags/${version}.tar.gz"
+    fi
     DL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/singbox-lite-acme.XXXXXX")"
     DL_TMP_OWNER_PID="${BASHPID}"
     tarball="${DL_TMP}/acme.tar.gz"
-    log "下载 acme.sh ${ACME_VERSION}..."
+    log "下载 acme.sh ${version}..."
     curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 300 \
-        -o "${tarball}" "${ACME_TARBALL_URL}" || die "下载 acme.sh 失败，检查网络后重试。"
-    local actual
+        -o "${tarball}" "${url}" || die "下载 acme.sh 失败，检查网络后重试。"
     actual="$(sha256sum "${tarball}" | awk '{print $1}')"
-    [ "${actual}" = "${ACME_SHA256}" ] \
-        || die "acme.sh ${ACME_VERSION} sha256 校验不通过（期望 ${ACME_SHA256}，实际 ${actual}），已停止，未解压。"
+    DOWNLOADED_ACME_SHA256="${actual}"
+    if [ -n "${expected}" ]; then
+        [ "${actual}" = "${expected}" ] \
+            || die "acme.sh ${version} sha256 校验不通过（期望 ${expected}，实际 ${actual}），已停止，未解压。"
+        log "acme.sh ${version} sha256 校验通过。"
+    else
+        log "acme.sh ${version} sha256: ${actual}（官方未发布校验和，已记录；包内版本与结构校验见下）。"
+    fi
     mkdir -p "${dest_dir}"
     tar -xzf "${tarball}" -C "${dest_dir}" || die "解压 acme.sh 失败，已停止。"
-    [ -f "${dest_dir}/acme.sh-${ACME_VERSION}/acme.sh" ] \
+    [ -f "${dest_dir}/acme.sh-${version}/acme.sh" ] \
         || die "acme.sh 压缩包结构异常，已停止。"
-    [ -f "${dest_dir}/acme.sh-${ACME_VERSION}/dnsapi/dns_cf.sh" ] \
+    [ -f "${dest_dir}/acme.sh-${version}/dnsapi/dns_cf.sh" ] \
         || die "acme.sh 缺少 dns_cf 插件，已停止。"
+    src_ver="$(acme_version_of "${dest_dir}/acme.sh-${version}/acme.sh")"
+    [ "${src_ver}" = "${version}" ] \
+        || die "acme.sh 包内版本 ${src_ver:-未知} 与目标 ${version} 不一致，已停止，未安装。"
+    bash -n "${dest_dir}/acme.sh-${version}/acme.sh" \
+        || die "acme.sh 语法校验失败，已停止，未安装。"
     rm -rf "${DL_TMP}"; DL_TMP=""; DL_TMP_OWNER_PID=""
+}
+
+acme_version_of() {
+    # $1 acme.sh 文件路径 -> VER= 版本（取不到输出空）
+    [ -f "$1" ] || return 0
+    sed -n 's/^VER=\([0-9][0-9.]*\).*/\1/p' "$1" | head -n 1
+}
+
+acme_current_version() {
+    acme_version_of "${ACME_HOME}/acme.sh"
+}
+
+check_acme_latest() {
+    local api="${SINGBOX_LITE_ACME_GITHUB_API:-${ACME_GITHUB_API_LATEST}}" tag
+    tag="$(curl -fsSL --connect-timeout 10 --max-time 60 \
+        -H 'Accept: application/vnd.github+json' "${api}" 2>/dev/null \
+        | jq -r '.tag_name // empty' 2>/dev/null)"
+    [ -n "${tag}" ] || return 1
+    printf '%s' "${tag#v}"
 }
 
 script_version_of() {
@@ -7493,15 +7541,18 @@ menu_set_node_name_prefix() {
 }
 
 node_name() {
-    # $1 协议显示名, $2 出站名, $3 后缀（v4/v6/空）
-    local prefix=""
+    # $1 协议显示名, $2 出站名, $3 后缀（v4/v6/空）。
+    # direct 是默认出站、节点名不显示；中转出站名保留，
+    # 一眼区分落地。例: 前缀-Reality-v4 / 前缀-AnyTLS-relay-vps2-v4。
+    local prefix="" outbound=""
     local normalized
     normalized="$(normalize_node_name_prefix "${CFG_NODE_NAME_PREFIX}")"
     [ -n "${normalized}" ] && prefix="${normalized}-"
+    [ "$2" != "direct" ] && outbound="-$2"
     if [ -n "$3" ]; then
-        printf '%s%s-%s-%s' "${prefix}" "$1" "$2" "$3"
+        printf '%s%s%s-%s' "${prefix}" "$1" "${outbound}" "$3"
     else
-        printf '%s%s-%s' "${prefix}" "$1" "$2"
+        printf '%s%s%s' "${prefix}" "$1" "${outbound}"
     fi
 }
 
@@ -13038,7 +13089,7 @@ check_nginx_latest() {
 }
 
 check_updates() {
-    # 统一检查三项，填充 UPD_* 全局变量；单项失败不中断其他项
+    # 统一检查四项，填充 UPD_* 全局变量；单项失败不中断其他项
     UPD_SCRIPT_CUR="${SCRIPT_VERSION}"
     log "检查脚本最新版..."
     UPD_SCRIPT_LATEST="$(check_script_latest || true)"
@@ -13066,11 +13117,29 @@ check_updates() {
         UPD_NGINX_STATE="$(update_state_for "${UPD_NGINX_CUR}" "${UPD_NGINX_LATEST}")"
     fi
 
+    UPD_ACME_CUR="$(acme_current_version)"
+    if ! needs_cf_cert; then
+        # 无证书功能的形态不用 acme，不擅自更新/补装。
+        UPD_ACME_LATEST=""
+        UPD_ACME_STATE="not-needed"
+    elif [ -z "${UPD_ACME_CUR}" ]; then
+        log "检查 acme.sh 最新版..."
+        UPD_ACME_LATEST="$(check_acme_latest || true)"
+        UPD_ACME_STATE="missing"
+    else
+        log "检查 acme.sh 最新版..."
+        UPD_ACME_LATEST="$(check_acme_latest || true)"
+        UPD_ACME_STATE="$(update_state_for "${UPD_ACME_CUR}" "${UPD_ACME_LATEST}")"
+    fi
+
     UPD_SELECTABLE=()
     [ "${UPD_SCRIPT_STATE}" = "update" ] && UPD_SELECTABLE+=(script)
     [ "${UPD_SINGBOX_STATE}" = "update" ] && UPD_SELECTABLE+=(singbox)
     case "${UPD_NGINX_STATE}" in
         update|missing|missing-stream) UPD_SELECTABLE+=(nginx) ;;
+    esac
+    case "${UPD_ACME_STATE}" in
+        update|missing) UPD_SELECTABLE+=(acme) ;;
     esac
     return 0
 }
@@ -13120,6 +13189,18 @@ print_update_table() {
             "${UPD_NGINX_CUR:-未知}" "${UPD_NGINX_LATEST:-未知}" \
             "$(update_state_cn "${UPD_NGINX_STATE}")"
     fi
+    if [ "${UPD_ACME_STATE}" = "not-needed" ]; then
+        printf '  [%s] %-10s %s  %s\n\n' "-" "acme.sh" \
+            "${UPD_ACME_CUR:-未安装}" \
+            "$(update_state_cn "${UPD_ACME_STATE}")"
+    elif [ "${UPD_ACME_STATE}" = "missing" ]; then
+        printf '  [%s] %-10s %s  %s\n\n' "$(update_item_num acme)" "acme.sh" \
+            "未安装" "$(update_state_cn "${UPD_ACME_STATE}")"
+    else
+        printf '  [%s] %-10s %s -> %s  %s\n\n' "$(update_item_num acme)" "acme.sh" \
+            "${UPD_ACME_CUR:-未知}" "${UPD_ACME_LATEST:-未知}" \
+            "$(update_state_cn "${UPD_ACME_STATE}")"
+    fi
 }
 
 parse_update_selection() {
@@ -13154,22 +13235,25 @@ update_item_cn() {
         script) printf '脚本' ;;
         singbox) printf 'sing-box' ;;
         nginx) printf 'nginx' ;;
+        acme) printf 'acme.sh' ;;
     esac
 }
 
 execute_update_items() {
-    # $@ 项名（script/singbox/nginx）。调用前已确认；执行顺序 sing-box -> nginx
-    # -> 脚本（脚本最后换，避免中途换脚本）。单项失败不中断其余项，
+    # $@ 项名（script/singbox/nginx/acme）。调用前已确认；执行顺序
+    # sing-box -> nginx -> acme.sh -> 脚本（脚本最后换，避免中途
+    # 换脚本）。单项失败不中断其余项,
     # 全部跑完汇总；有失败返回 1。
     local items=" $* " item failed="" saved_yes="${ASSUME_YES}"
     ASSUME_YES=1
-    for item in singbox nginx script; do
+    for item in singbox nginx acme script; do
         case "${items}" in *" ${item} "*) ;; *) continue ;; esac
         log "---- 更新$(update_item_cn "${item}") ----"
         local rc=0
         case "${item}" in
             singbox) ( cmd_update_singbox ) || rc=$? ;;
             nginx) ( cmd_update_nginx ) || rc=$? ;;
+            acme) ( cmd_update_acme ) || rc=$? ;;
             script) ( cmd_update_script ) || rc=$? ;;
         esac
         if [ "${rc}" -eq 0 ]; then
@@ -13196,7 +13280,7 @@ cmd_check_update() {
     check_updates
     print_update_table
     if [ "${#UPD_SELECTABLE[@]}" -gt 0 ]; then
-        log "有可更新项。运行 singbox 选「更新」多选更新，或: $0 update --all --yes（全部）/ update（sing-box）/ update-nginx / update-script"
+        log "有可更新项。运行 singbox 选「更新」多选更新，或: $0 update --all --yes（全部）/ update（sing-box）/ update-nginx / update-acme / update-script"
     else
         log "没有可更新项（检查失败的项见上表，可稍后重试）。"
     fi
@@ -13455,6 +13539,74 @@ cmd_update_nginx() {
         fi
     fi
     log "更新完成: nginx ${new_version:-${candidate}}，服务运行正常。"
+}
+
+cmd_update_acme() {
+    require_installed
+    if ! needs_cf_cert; then
+        die "当前功能 (${CFG_FEATURES}) 不需要证书/acme.sh，不更新。启用 anytls/hy2/cdn/camo 后再更新。"
+    fi
+    local current latest
+    current="$(acme_current_version)"
+    latest="${UPD_ACME_LATEST:-}"
+    if [ -z "${latest}" ]; then
+        log "检查 acme.sh 最新版..."
+        latest="$(check_acme_latest || true)"
+    fi
+    [ -n "${latest}" ] \
+        || die "查不到 acme.sh 最新版（GitHub API 无响应），未更新，保留现有 acme.sh ${current:-未安装}。"
+    if [ -n "${current}" ] && ! version_newer "${latest}" "${current}"; then
+        if version_newer "${current}" "${latest}"; then
+            log "acme.sh 当前 ${current} 比官方最新版 ${latest} 还新，拒绝降级，未下载。"
+        else
+            log "acme.sh 已是最新版 ${current}，无需更新（未下载）。"
+        fi
+        return 0
+    fi
+    if [ -z "${current}" ]; then
+        log "acme.sh 未安装，补装官方最新版 ${latest}（当前功能需要证书续期）"
+    else
+        log "acme.sh ${current} -> ${latest}（官方 GitHub tag 下载，sha256 校验/记录，保留账户与证书注册）"
+    fi
+    confirm "确认更新 acme.sh？" || return 1
+    make_tmp
+    install_traps
+    download_acme "${TMP_DIR}/acme-src" "${latest}"
+    local src="${TMP_DIR}/acme-src/acme.sh-${latest}/acme.sh"
+    ensure_managed_dir "${ACME_HOME}"
+    # 升级前整目录备份（含账户/证书注册）：安装或版本核对失败
+    # 恢复旧 acme，避免续期静默失效。备份在临时目录，退出清理。
+    local backup=""
+    if [ -e "${ACME_HOME}/acme.sh" ]; then
+        backup="${TMP_DIR}/acme-home.bak"
+        cp -a "${ACME_HOME}" "${backup}" \
+            || die "备份现有 acme.sh 失败，未更新，保留旧版 ${current}。"
+    fi
+    local install_rc=0
+    if [ -n "${CFG_ACME_EMAIL}" ]; then
+        (cd "$(dirname "${src}")" && run_quiet 0 ./acme.sh --install \
+            --home "${ACME_HOME}" --nocron --noprofile \
+            -m "${CFG_ACME_EMAIL}") || install_rc=$?
+    else
+        (cd "$(dirname "${src}")" && run_quiet 0 ./acme.sh --install \
+            --home "${ACME_HOME}" --nocron --noprofile) || install_rc=$?
+    fi
+    local new_version=""
+    [ "${install_rc}" -eq 0 ] && new_version="$(acme_current_version)"
+    if [ "${install_rc}" -ne 0 ] || [ "${new_version}" != "${latest}" ]; then
+        if [ -n "${backup}" ]; then
+            warn "acme.sh 更新失败，正在恢复旧版 ${current}..."
+            rm -rf "${ACME_HOME}"
+            cp -a "${backup}" "${ACME_HOME}"
+            chmod 700 "${ACME_HOME}" 2>/dev/null || true
+        fi
+        die "acme.sh 更新失败，已保留/恢复旧版 ${current:-未安装}，证书注册未动。"
+    fi
+    chmod 700 "${ACME_HOME}"
+    run_quiet 0 "${ACME_HOME}/acme.sh" --set-default-ca \
+        --server letsencrypt --home "${ACME_HOME}" \
+        || warn "acme.sh 已更新到 ${latest}，但设置默认 CA 失败，续期时请留意。"
+    log "更新完成: acme.sh ${latest}（sha256 ${DOWNLOADED_ACME_SHA256:-未知}），账户与证书注册保留。"
 }
 
 cf_cleanup_scope_needed() {
@@ -14575,12 +14727,14 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
   ./install.sh repair [--yes]           按保存状态修复残缺安装
   ./install.sh ddns                     立即同步 Cloudflare DNS 记录（定时器同款）
   ./install.sh renew-cert               立即检查并续期证书（未临期跳过，定时器同款）
-  ./install.sh check-update             统一检查脚本/sing-box/nginx 版本（只读：不 apt-get update、不安装）
+  ./install.sh check-update             统一检查脚本/sing-box/nginx/acme.sh 版本（只读：不 apt-get update、不安装）
   ./install.sh update [--yes]           更新 sing-box（官方源校验）
-  ./install.sh update --all [--yes]     更新全部可更新项（脚本/sing-box/nginx）
+  ./install.sh update --all [--yes]     更新全部可更新项（脚本/sing-box/nginx/acme.sh）
   ./install.sh update-nginx [--yes]     更新 nginx（apt 只升级 nginx 与 stream 模块；
                                         当前功能不需要 nginx 时不更新系统 nginx；缺失/stream 缺失补装；
-                                        脚本/sing-box/nginx 均拒绝降级）
+                                        脚本/sing-box/nginx/acme.sh 均拒绝降级）
+  ./install.sh update-acme [--yes]      更新 acme.sh（官方 tag 下载，sha256 校验/记录；
+                                        无证书功能时不更新；拒绝降级，失败恢复旧版）
   ./install.sh update-script [--yes]    更新脚本本身（${DEFAULT_UPDATE_URL}）
   ./install.sh uninstall [--yes] [--delete-dns] [--keep-cert|--full]
                                         默认普通卸载（保留证书备份）；--full 全量卸载连证书备份/acme 数据一起删；
@@ -14688,7 +14842,7 @@ cli_validate_opts() {
         install)
             allowed=" --with --port --anytls-port --cdn-origin-port --node-name-prefix --outbound --warp --domains --warp-domains --firewall-auto --yes " ;;
         update) allowed=" --all --yes " ;;
-        update-all|update-script|update-nginx|repair) allowed=" --yes " ;;
+        update-all|update-script|update-nginx|update-acme|repair) allowed=" --yes " ;;
         uninstall) allowed=" --yes --delete-dns --keep-cert --full " ;;
         enable) allowed=" --bind --anytls-port --cdn-origin-port --yes " ;;
         add-outbound|edit-outbound|set-binding) allowed=" --bind --yes " ;;
@@ -14733,7 +14887,7 @@ main() {
     CLI_CMD_SEEN=""
     while [ $# -gt 0 ]; do
         case "$1" in
-            install|update|update-all|update-script|update-nginx|check-update|uninstall|list-outbounds|ddns|renew-cert|repair|status|doctor|test-nodes)
+            install|update|update-all|update-script|update-nginx|update-acme|check-update|uninstall|list-outbounds|ddns|renew-cert|repair|status|doctor|test-nodes)
                 cli_set_cmd "$1"
                 cmd="$1" ;;
             show)
@@ -14973,6 +15127,7 @@ main() {
         update-all) cmd_update_all ;;
         update-script) cmd_update_script ;;
         update-nginx) cmd_update_nginx ;;
+        update-acme) cmd_update_acme ;;
         check-update) cmd_check_update ;;
         uninstall) cmd_uninstall ;;
         repair) cmd_repair ;;

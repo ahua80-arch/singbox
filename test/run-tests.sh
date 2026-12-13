@@ -266,9 +266,9 @@ CFG_FEATURES="reality,anytls,hy2,cdn,camo"
 
 # ---- 节点输出：IP 地址、绑定组合、CDN 优选域名 ----
 INFO="$(print_client_info)"
-printf '%s' "${INFO}" | grep -q '@203.0.113.10:443.*#hk1-Reality-direct-v4' \
+printf '%s' "${INFO}" | grep -q '@203.0.113.10:443.*#hk1-Reality-v4' \
     && ok "Reality 节点用 IPv4 地址" || bad "Reality 节点用 IPv4 地址"
-printf '%s' "${INFO}" | grep -q '@\[2001:db8::10\]:8443/?sni=www.example.com.*#hk1-AnyTLS-direct-v6' \
+printf '%s' "${INFO}" | grep -q '@\[2001:db8::10\]:8443/?sni=www.example.com.*#hk1-AnyTLS-v6' \
     && ok "AnyTLS 节点 IPv6+8443+伪装SNI" || bad "AnyTLS 节点 IPv6+8443+伪装SNI"
 printf '%s' "${INFO}" | grep -q 'hysteria2://.*@203.0.113.10:443/?sni=www.example.com' \
     && ok "Hy2 节点伪装SNI" || bad "Hy2 节点伪装SNI"
@@ -279,7 +279,7 @@ if printf '%s' "${INFO}" | grep -q 'Reality-relay-hk'; then
 else
     ok "未绑定组合不出现"
 fi
-printf '%s' "${INFO}" | grep -q '@cf.877774.xyz:443.*sni=cdn.example.com.*#hk1-CDN-direct' \
+printf '%s' "${INFO}" | grep -q '@cf.877774.xyz:443.*sni=cdn.example.com.*#hk1-CDN' \
     && ok "CDN 节点优选域名:443" || bad "CDN 节点优选域名:443"
 if printf '%s' "${INFO}" | grep -q 'CDN-relay-hk'; then
     bad "未绑定 CDN 不应出现 CDN-relay-hk"
@@ -1036,35 +1036,44 @@ printf 'install ok installed %s' "\$(cat "${TMP}/nginx-ver")"
 EOF
 chmod +x "${STUB_BIN}/apt-get" "${STUB_BIN}/apt-cache" "${STUB_BIN}/dpkg-query"
 printf '{"tag_name":"v1.99.0"}' > "${TMP}/release.json"
+printf '{"tag_name":"3.1.9"}' > "${TMP}/acme-release.json"
+mkdir -p "${ACME_HOME}"
+printf 'VER=3.1.8\n' > "${ACME_HOME}/acme.sh"
 OLD_PATH="${PATH}"
 export PATH="${STUB_BIN}:${PATH}"
 export SINGBOX_LITE_ALLOW_FILE_UPDATE=1
 export SINGBOX_LITE_UPDATE_URL="file://${TMP}/new-install.sh"
 export SINGBOX_LITE_GITHUB_API="file://${TMP}/release.json"
+export SINGBOX_LITE_ACME_GITHUB_API="file://${TMP}/acme-release.json"
 [ "$(check_script_latest)" = "9.9.9" ] \
     && ok "check_script_latest 头部解析" || bad "check_script_latest"
 [ "$(check_singbox_latest)" = "1.99.0" ] \
     && ok "check_singbox_latest 解析" || bad "check_singbox_latest"
+[ "$(check_acme_latest)" = "3.1.9" ] && [ "$(acme_current_version)" = "3.1.8" ] \
+    && ok "v2.7.8 check_acme_latest与当前版本解析" || bad "v2.7.8 acme版本解析"
 CFG_FEATURES="reality,camo" CFG_VERSION="1.14.9"
 rm -f "${BIN_PATH}"
 check_updates >"${TMP}/check.log" 2>&1
 [ "${UPD_SCRIPT_STATE}" = "update" ] && [ "${UPD_SINGBOX_STATE}" = "update" ] \
-    && [ "${UPD_NGINX_STATE}" = "update" ] \
-    && [ "${UPD_SELECTABLE[*]}" = "script singbox nginx" ] \
-    && ok "统一检查三项可更新" \
-    || bad "统一检查三项: ${UPD_SCRIPT_STATE}/${UPD_SINGBOX_STATE}/${UPD_NGINX_STATE} ${UPD_SELECTABLE[*]}"
+    && [ "${UPD_NGINX_STATE}" = "update" ] && [ "${UPD_ACME_STATE}" = "update" ] \
+    && [ "${UPD_SELECTABLE[*]}" = "script singbox nginx acme" ] \
+    && ok "v2.7.8 统一检查四项可更新" \
+    || bad "统一检查四项: ${UPD_SCRIPT_STATE}/${UPD_SINGBOX_STATE}/${UPD_NGINX_STATE}/${UPD_ACME_STATE} ${UPD_SELECTABLE[*]}"
 TABLE_OUT="$(print_update_table)"
 printf '%s' "${TABLE_OUT}" | grep -q "\[1\] 脚本.*${SCRIPT_VERSION} -> 9.9.9.*可更新" \
     && printf '%s' "${TABLE_OUT}" | grep -q '\[3\] nginx.*1.24.0-2ubuntu7 -> 1.26.3-3ubuntu1.*可更新' \
+    && printf '%s' "${TABLE_OUT}" | grep -q '\[4\] acme.sh.*3.1.8 -> 3.1.9.*可更新' \
     && ok "更新对照表编号与版本" || bad "更新对照表: ${TABLE_OUT}"
 # 纯中转机不用 nginx：即使装有/未装都显示不需要跳过且不可选（P2）
 CFG_FEATURES="ss2022"
 : > "${TMP}/nginx-absent"
 check_updates >"${TMP}/check2.log" 2>&1
-[ "${UPD_NGINX_STATE}" = "not-needed" ] \
+TABLE2_OUT="$(print_update_table)"
+[ "${UPD_NGINX_STATE}" = "not-needed" ] && [ "${UPD_ACME_STATE}" = "not-needed" ] \
     && [ "${UPD_SELECTABLE[*]}" = "script singbox" ] \
-    && print_update_table | grep -q 'nginx.*不需要（跳过）' \
-    && ok "纯中转 nginx 不需要跳过" || bad "纯中转 nginx 状态: ${UPD_NGINX_STATE}"
+    && printf '%s' "${TABLE2_OUT}" | grep -q 'nginx.*不需要（跳过）' \
+    && printf '%s' "${TABLE2_OUT}" | grep -q 'acme.sh.*不需要（跳过）' \
+    && ok "纯中转 nginx/acme 不需要跳过" || bad "纯中转 nginx/acme 状态: ${UPD_NGINX_STATE}/${UPD_ACME_STATE}"
 rm -f "${TMP}/nginx-absent"
 
 # 菜单多选只更新 nginx（脚本/sing-box 已最新夹具）
@@ -1650,7 +1659,7 @@ cp "${CERT_PATH}" "${CAMO_CERT_PATH}"; cp "${KEY_PATH}" "${CAMO_KEY_PATH}"
     && [ -z "$(normalize_node_name_prefix '--')" ] \
     && ok "前缀规范化去首尾连字符/空格" || bad "前缀规范化"
 CFG_NODE_NAME_PREFIX="TEST-"
-[ "$(node_name Reality direct v4)" = "TEST-Reality-direct-v4" ] \
+[ "$(node_name Reality direct v4)" = "TEST-Reality-v4" ] \
     && ok "node_name 无双连字符" || bad "node_name 双连字符: $(node_name Reality direct v4)"
 ASSUME_YES=1
 cmd_set_node_name_prefix "hk2-" >/dev/null 2>&1
@@ -1801,7 +1810,7 @@ AUTO_OUT="$(
 [ "${AUTO_OUT}" = "my-vps-01" ] \
     && ok "auto 前缀查询失败回退主机名" || bad "auto 前缀回退主机名: ${AUTO_OUT}"
 CFG_NODE_NAME_PREFIX="${AUTO_OUT}"
-[ "$(node_name AnyTLS direct v4)" = "my-vps-01-AnyTLS-direct-v4" ] \
+[ "$(node_name AnyTLS direct v4)" = "my-vps-01-AnyTLS-v4" ] \
     && ok "node_name 带自动前缀" || bad "node_name 自动前缀"
 # load_input：CLI 自定义覆盖 / none 无前缀 / 未给标记待自动生成
 printf 'CLOUDFLARE_TOKEN=testtoken123\nZONE_NAME=example.com\nCAMO_PREFIX=www\nFEATURES=ss2022\n' > "${TMP}/prefix.env"
@@ -2516,11 +2525,11 @@ CFG_WARP_ENABLED=0; CFG_WARP_READY=0
 TEST_PW="$(cred_field direct anytls_password)"
 TEST_NODES_OUT="$(test_nodes_run 2>&1)"; TEST_NODES_RC=$?
 if [ "${TEST_NODES_RC}" -eq 0 ] \
-    && printf '%s' "${TEST_NODES_OUT}" | grep -q '✓ hk1-Reality-direct-v4：通，出口 IP 203.0.113.99' \
+    && printf '%s' "${TEST_NODES_OUT}" | grep -q '✓ hk1-Reality-v4：通，出口 IP 203.0.113.99' \
     && printf '%s' "${TEST_NODES_OUT}" | grep -q '✓ hk1-AnyTLS-relay-hk-v4' \
     && printf '%s' "${TEST_NODES_OUT}" | grep -q '✓ hk1-Hy2-relay-hk-v4' \
-    && printf '%s' "${TEST_NODES_OUT}" | grep -q '✓ hk1-CDN-direct' \
-    && printf '%s' "${TEST_NODES_OUT}" | grep -q '✓ hk1-SS2022-direct-v4' \
+    && printf '%s' "${TEST_NODES_OUT}" | grep -q '✓ hk1-CDN' \
+    && printf '%s' "${TEST_NODES_OUT}" | grep -q '✓ hk1-SS2022-v4' \
     && printf '%s' "${TEST_NODES_OUT}" | grep -q '汇总: 7/7 个节点通' \
     && ! printf '%s' "${TEST_NODES_OUT}" | grep -qF "${TEST_PW}"; then
     ok "test-nodes 全节点通且不回显凭据"
@@ -4072,9 +4081,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.7.7"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.7.7' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.7.7" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.7.8"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.7.8' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.7.8" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -6520,8 +6529,8 @@ valid_node_name_prefix "🇺🇸 US-XTOM" && valid_node_name_prefix "🇺🇸US-
     && ok "v2.7.4 前缀校验接受国旗拒绝纯国旗" || bad "v2.7.4 前缀校验"
 CFG_NODE_NAME_PREFIX="🇺🇸US-XTOM"
 V274_NAME="$(node_name Reality direct v4)"
-[ "${V274_NAME}" = "🇺🇸 US-XTOM-Reality-direct-v4" ] \
-    && [ "$(url_encode "${V274_NAME}")" = "%F0%9F%87%BA%F0%9F%87%B8%20US-XTOM-Reality-direct-v4" ] \
+[ "${V274_NAME}" = "🇺🇸 US-XTOM-Reality-v4" ] \
+    && [ "$(url_encode "${V274_NAME}")" = "%F0%9F%87%BA%F0%9F%87%B8%20US-XTOM-Reality-v4" ] \
     && ok "v2.7.4 节点名国旗且链接fragment百分号编码" || bad "v2.7.4 节点名编码: ${V274_NAME}"
 # YAML 名称双引号转义含国旗原文且可解析（复用当前凭据夹具时仅静态查生成代码）
 grep -q 'nname_yaml=.*yaml_dq_escape' "${SCRIPT_DIR}/install.sh" \
@@ -7001,6 +7010,105 @@ if ! grep -q 'Cache Rules Edit 未核实' "${SCRIPT_DIR}/install.sh" \
     && grep -q '未能自动设置 Cloudflare SSL 模式' "${SCRIPT_DIR}/install.sh"; then
     ok "v2.7.7 确认缺失/真失败提示保留"
 else bad "v2.7.7 提示保留静态断言"; fi
+
+# ---- v2.7.8 acme.sh 合并更新 ----
+# 夹具：假 acme 3.1.9 tarball（--install 拷贝自身到 home）
+V278_SRC="${TMP}/v278-acme-src/acme.sh-3.1.9"
+mkdir -p "${V278_SRC}/dnsapi"
+cat > "${V278_SRC}/acme.sh" <<'EOF'
+#!/bin/sh
+VER=3.1.9
+case "$1" in
+    --install)
+        home=""
+        while [ $# -gt 0 ]; do
+            case "$1" in --home) home="$2"; shift 2 ;; *) shift ;; esac
+        done
+        mkdir -p "${home}/dnsapi"
+        cp "$0" "${home}/acme.sh"
+        cp dnsapi/dns_cf.sh "${home}/dnsapi/dns_cf.sh"
+        chmod +x "${home}/acme.sh"
+        ;;
+    --set-default-ca) exit 0 ;;
+esac
+exit 0
+EOF
+printf '# dns_cf fixture\n' > "${V278_SRC}/dnsapi/dns_cf.sh"
+chmod +x "${V278_SRC}/acme.sh"
+tar -czf "${TMP}/v278-acme.tar.gz" -C "${TMP}/v278-acme-src" acme.sh-3.1.9
+V278_SHA="$(sha256sum "${TMP}/v278-acme.tar.gz" | awk '{print $1}')"
+mkdir -p "${TMP}/v278-bin"
+cat > "${TMP}/v278-bin/curl" <<EOF
+#!/bin/sh
+out=""
+while [ \$# -gt 0 ]; do
+  case "\$1" in -o) out="\$2"; shift 2 ;; *) shift ;; esac
+done
+cp "${TMP}/v278-acme.tar.gz" "\$out"
+exit 0
+EOF
+chmod +x "${TMP}/v278-bin/curl"
+# sha256 强制校验：错哈希拒绝、对哈希通过并记录
+if (PATH="${TMP}/v278-bin:${PATH}" \
+    SINGBOX_LITE_ACME_SHA256="0000000000000000000000000000000000000000000000000000000000000000" \
+    download_acme "${TMP}/v278-dl-bad" 3.1.9) >"${TMP}/v278-sha-bad.log" 2>&1; then
+    bad "v2.7.8 acme sha不符应拒绝"
+elif grep -q 'sha256 校验不通过' "${TMP}/v278-sha-bad.log"; then
+    ok "v2.7.8 acme更新sha256校验拒绝坏包"
+else bad "v2.7.8 acme sha校验: $(cat "${TMP}/v278-sha-bad.log")"; fi
+if (PATH="${TMP}/v278-bin:${PATH}" SINGBOX_LITE_ACME_SHA256="${V278_SHA}" \
+    download_acme "${TMP}/v278-dl" 3.1.9 \
+    && [ "${DOWNLOADED_ACME_SHA256}" = "${V278_SHA}" ]) \
+    >"${TMP}/v278-sha-ok.log" 2>&1 \
+    && [ -f "${TMP}/v278-dl/acme.sh-3.1.9/dnsapi/dns_cf.sh" ]; then
+    ok "v2.7.8 acme更新sha256校验通过并记录"
+else bad "v2.7.8 acme下载: $(cat "${TMP}/v278-sha-ok.log")"; fi
+# cmd_update_acme：升级保留账户文件、版本核对
+V278_HOME="${TMP}/v278-acme-home"
+mkdir -p "${V278_HOME}"
+printf '#!/bin/sh\nVER=3.1.8\n' > "${V278_HOME}/acme.sh"
+chmod +x "${V278_HOME}/acme.sh"
+printf 'account-marker' > "${V278_HOME}/account.conf"
+if (require_installed() { :; }; CFG_FEATURES="reality,camo" CFG_ACME_EMAIL="" \
+    ACME_HOME="${V278_HOME}" ASSUME_YES=1 UPD_ACME_LATEST="3.1.9" \
+    PATH="${TMP}/v278-bin:${PATH}" cmd_update_acme) \
+    >"${TMP}/v278-update.log" 2>&1 \
+    && [ "$(acme_version_of "${V278_HOME}/acme.sh")" = "3.1.9" ] \
+    && [ "$(cat "${V278_HOME}/account.conf")" = "account-marker" ] \
+    && grep -q '更新完成: acme.sh 3.1.9' "${TMP}/v278-update.log"; then
+    ok "v2.7.8 cmd_update_acme升级保留账户"
+else bad "v2.7.8 cmd_update_acme: $(cat "${TMP}/v278-update.log")"; fi
+# 拒绝降级 + 无证书功能不更新
+if (require_installed() { :; }; CFG_FEATURES="reality,camo" CFG_ACME_EMAIL="" \
+    ACME_HOME="${V278_HOME}" ASSUME_YES=1 UPD_ACME_LATEST="3.1.8" \
+    cmd_update_acme) >"${TMP}/v278-down.log" 2>&1 \
+    && grep -q '拒绝降级' "${TMP}/v278-down.log"; then
+    ok "v2.7.8 acme拒绝降级"
+else bad "v2.7.8 acme降级: $(cat "${TMP}/v278-down.log")"; fi
+if (require_installed() { :; }; CFG_FEATURES="ss2022" \
+    ACME_HOME="${V278_HOME}" ASSUME_YES=1 UPD_ACME_LATEST="3.1.9" \
+    cmd_update_acme) >"${TMP}/v278-notneeded.log" 2>&1; then
+    bad "v2.7.8 无证书功能不应更新acme"
+elif grep -q '不需要证书/acme.sh' "${TMP}/v278-notneeded.log"; then
+    ok "v2.7.8 无证书功能不更新acme"
+else bad "v2.7.8 acme not-needed: $(cat "${TMP}/v278-notneeded.log")"; fi
+# CLI/usage 接入 update-acme
+if grep -q 'update-acme) cmd_update_acme' "${SCRIPT_DIR}/install.sh" \
+    && grep -q 'update-acme \[--yes\]' "${SCRIPT_DIR}/install.sh" \
+    && grep -q 'acme) ( cmd_update_acme )' "${SCRIPT_DIR}/install.sh"; then
+    ok "v2.7.8 update-acme CLI与合并执行接入"
+else bad "v2.7.8 update-acme 接入静态断言"; fi
+
+
+# 节点名 direct 不显示、中转出站名保留
+CFG_NODE_NAME_PREFIX="🇺🇸 US-XTOM"
+if [ "$(node_name Reality direct v4)" = "🇺🇸 US-XTOM-Reality-v4" ] \
+    && [ "$(node_name AnyTLS relay-vps2 v4)" = "🇺🇸 US-XTOM-AnyTLS-relay-vps2-v4" ] \
+    && [ "$(node_name CDN direct "")" = "🇺🇸 US-XTOM-CDN" ] \
+    && [ "$(node_name CDN relay-vps2 "")" = "🇺🇸 US-XTOM-CDN-relay-vps2" ]; then
+    ok "v2.7.8 节点名direct不显示中转保留"
+else bad "v2.7.8 节点名: $(node_name Reality direct v4) / $(node_name AnyTLS relay-vps2 v4)"; fi
+CFG_NODE_NAME_PREFIX=""
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]
