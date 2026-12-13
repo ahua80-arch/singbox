@@ -1760,7 +1760,7 @@ AUTO_OUT="$(
     }
     auto_node_name_prefix 2>/dev/null
 )"
-[ "${AUTO_OUT}" = "SG-ZENIX" ] \
+[ "${AUTO_OUT}" = "🇸🇬SG-ZENIX" ] \
     && ok "auto 前缀 ipapi 国家-公司首词" || bad "auto 前缀 ipapi: ${AUTO_OUT}"
 AUTO_OUT="$(
     curl() {
@@ -1772,7 +1772,7 @@ AUTO_OUT="$(
     }
     auto_node_name_prefix 2>/dev/null
 )"
-[ "${AUTO_OUT}" = "JP-EXAMPLE" ] \
+[ "${AUTO_OUT}" = "🇯🇵JP-EXAMPLE" ] \
     && ok "auto 前缀 ipapi 失败回退 ipinfo 公司首词" || bad "auto 前缀 ipinfo: ${AUTO_OUT}"
 # 首词清洗：标点去除/大写/截断；纯数字或过短回退 ASN
 [ "$(org_first_word 'Cloudflare, Inc.')" = "CLOUDFLARE" ] \
@@ -1790,7 +1790,7 @@ AUTO_OUT="$(
     }
     auto_node_name_prefix 2>/dev/null
 )"
-[ "${AUTO_OUT}" = "HK-AS12345" ] \
+[ "${AUTO_OUT}" = "🇭🇰HK-AS12345" ] \
     && ok "auto 前缀公司首词不合法回退 ASN" || bad "auto 前缀回退 ASN: ${AUTO_OUT}"
 AUTO_OUT="$(
     curl() { return 1; }
@@ -1835,8 +1835,8 @@ curl() {
     esac
 }
 cmd_set_node_name_prefix auto >/dev/null 2>&1
-[ "${CFG_NODE_NAME_PREFIX}" = "SG-ZENIX" ] \
-    && ok "set-node-name-prefix auto 重新探测" || bad "set auto: ${CFG_NODE_NAME_PREFIX}"
+[ "${CFG_NODE_NAME_PREFIX}" = "🇸🇬SG-ZENIX" ] \
+    && ok "set-node-name-prefix auto 重新探测带国旗" || bad "set auto: ${CFG_NODE_NAME_PREFIX}"
 unset -f curl
 cmd_set_node_name_prefix none >/dev/null 2>&1
 [ -z "${CFG_NODE_NAME_PREFIX}" ] \
@@ -2577,9 +2577,11 @@ printf '%s' "${MENU_OUT}" | grep -q '5) 健康自检（doctor）' \
     && printf '%s' "${MENU_OUT}" | grep -q '7) 查看日志' \
     && ok "主菜单 doctor/test-nodes/logs 入口" || bad "主菜单新入口"
 HELP_OUT="$(usage)"
-printf '%s' "${HELP_OUT}" | grep -q 'install.sh doctor' \
-    && printf '%s' "${HELP_OUT}" | grep -q 'install.sh test-nodes' \
-    && printf '%s' "${HELP_OUT}" | grep -q 'install.sh logs' \
+# 字符串匹配不用 grep -q：大文本 pipefail 下 grep 早退 SIGPIPE 会误报
+case "${HELP_OUT}" in *'install.sh doctor'*) HELP_OK=1 ;; *) HELP_OK=0 ;; esac
+case "${HELP_OUT}" in *'install.sh test-nodes'*) ;; *) HELP_OK=0 ;; esac
+case "${HELP_OUT}" in *'install.sh logs'*) ;; *) HELP_OK=0 ;; esac
+[ "${HELP_OK}" -eq 1 ] \
     && ok "help 含 doctor/test-nodes/logs" || bad "help 新命令"
 # 安装/修改完成提示：--yes 只提示不跑，抑制开关无输出
 ASSUME_YES=1
@@ -3678,13 +3680,12 @@ else
     bad "CF清理范围标记"
 fi
 CFG_TOKEN="invalid-token-p2"
-P2_CF_OUT="$(cf_cleanup_best_effort 1 1 1 2>&1)"
+cf_cleanup_best_effort 1 1 1 >"${TMP}/p2-cf.out" 2>&1
 P2_CF_RC=$?
-if [ "${P2_CF_RC}" -eq 0 ] \
-    && printf '%s' "${P2_CF_OUT}" | grep -q '手动清理'; then
-    ok "Token失效CF清理降级不卡卸载"
+if [ "${P2_CF_RC}" -eq 0 ] && [ -n "${CF_CLEANUP_PENDING}" ]; then
+    ok "Token失效CF清理降级不卡卸载且记未删项"
 else
-    bad "CF降级: rc=${P2_CF_RC} ${P2_CF_OUT}"
+    bad "CF降级: rc=${P2_CF_RC} pending=${CF_CLEANUP_PENDING}"
 fi
 CFG_TOKEN="test-token-dummy"; CFG_SSL_CHANGED=0; CFG_SSL_ORIGINAL=""
 CFG_FEATURES="reality,anytls,hy2,cdn,camo"; write_env_file; read_env_file
@@ -4070,9 +4071,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.7.3"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.7.3' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.7.3" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.7.4"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.7.4' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.7.4" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -6488,8 +6489,7 @@ menu = s[s.index("menu_warp()"):s.index("cert_groups()")]
 assert 'header = "CF-Client-Version: %s"\\n' in warp
 assert 'header = "Content-Type: application/json"\\n' in warp
 assert "tr '\\n' ';'" in warp
-assert "printf '\\n'" in menu
-assert "输入不合法，请重选。\\n" in menu
+assert "输入不合法，请重选。\\n\\n" in menu
 assert "printf '\n'" not in warp + menu
 assert "tr '\n'" not in warp
 PYEOF
@@ -6508,6 +6508,88 @@ if ( exec -a /dev/fd/63 bash -c '
     && [ "$(readlink "${TMP}/v273/bin/singbox")" = "${TMP}/v273/opt/install.sh" ]; then
     ok "v2.7.3 进程替换pipe自拷贝重新下载安装"
 else bad "v2.7.3 pipe自拷贝: $(cat "${TMP}/v273.log" 2>/dev/null)"; fi
+
+
+# ---- v2.7.4 输出空行统一 / 国旗前缀 / 静默日志 / 安装直达节点 ----
+[ "$(country_flag US)" = "🇺🇸" ] && [ -z "$(country_flag XX1)" ] \
+    && [ -z "$(country_flag '')" ] \
+    && ok "v2.7.4 country_flag生成且非法国家为空" || bad "v2.7.4 country_flag"
+valid_node_name_prefix "🇺🇸US-XTOM" && valid_node_name_prefix "HK-01" \
+    && ! valid_node_name_prefix "🇺🇸" && ! valid_node_name_prefix "US XTOM" \
+    && ok "v2.7.4 前缀校验接受国旗拒绝纯国旗" || bad "v2.7.4 前缀校验"
+CFG_NODE_NAME_PREFIX="🇺🇸US-XTOM"
+V274_NAME="$(node_name Reality direct v4)"
+[ "${V274_NAME}" = "🇺🇸US-XTOM-Reality-direct-v4" ] \
+    && [ "$(url_encode "${V274_NAME}")" = "%F0%9F%87%BA%F0%9F%87%B8US-XTOM-Reality-direct-v4" ] \
+    && ok "v2.7.4 节点名国旗且链接fragment百分号编码" || bad "v2.7.4 节点名编码: ${V274_NAME}"
+# YAML 名称双引号转义含国旗原文且可解析（复用当前凭据夹具时仅静态查生成代码）
+grep -q 'nname_yaml=.*yaml_dq_escape' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '#${nname_link}' "${SCRIPT_DIR}/install.sh" \
+    && ok "v2.7.4 YAML名称双引号转义链接用编码名" || bad "v2.7.4 YAML/链接名"
+# 查看节点菜单选项空行一致（无 SS 与有 SS 两种）
+V274_SAVED_FEATURES="${CFG_FEATURES}"
+CFG_FEATURES="reality,anytls,camo"
+V274_MENU="$(printf '0\n' | menu_show_nodes 2>&1)"
+CFG_FEATURES="reality,ss2022,camo"
+V274_MENU_SS="$(printf '0\n' | menu_show_nodes 2>&1)"
+CFG_FEATURES="${V274_SAVED_FEATURES}"
+printf '%s' "${V274_MENU}" | grep -qz '2) Clash YAML
+
+  0) 返回' \
+    && printf '%s' "${V274_MENU_SS}" | grep -qz '2) Clash YAML
+
+  3) 中转 outbound JSON
+
+  0) 返回' \
+    && ok "v2.7.4 查看节点菜单选项空行一致" || bad "v2.7.4 查看节点菜单空行"
+# prompt_read 读完补空行（stderr，不污染捕获）
+V274_PROMPT="$(printf 'x\n' | { prompt_read V274_V; printf 'V=%s' "${V274_V}"; } 2>&1)"
+[ "${V274_PROMPT}" = "
+V=x" ] && ok "v2.7.4 prompt_read后补空行" || bad "v2.7.4 prompt_read空行: [${V274_PROMPT}]"
+# run_quiet 成功收起、失败显示、rc2 可接受
+V274_QUIET="$(run_quiet 0 bash -c 'echo acme-detail' 2>&1)"
+V274_QUIET_FAIL="$(run_quiet 0 bash -c 'echo acme-error-detail; exit 3' 2>&1; printf 'rc=%s' "$?")"
+V274_QUIET_RC2="$(run_quiet "0 2" bash -c 'echo renew-skip-detail; exit 2' 2>&1; printf 'rc=%s' "$?")"
+[ -z "${V274_QUIET}" ] \
+    && printf '%s' "${V274_QUIET_FAIL}" | grep -q 'acme-error-detail' \
+    && printf '%s' "${V274_QUIET_FAIL}" | grep -q 'rc=3' \
+    && [ "${V274_QUIET_RC2}" = "rc=2" ] \
+    && ok "v2.7.4 run_quiet成功收起失败显示" || bad "v2.7.4 run_quiet"
+# curl 下载无进度条 + acme 静默 + 交互安装直达查看节点（静态）
+if grep -q 'curl -fL ' "${SCRIPT_DIR}/install.sh"; then
+    bad "v2.7.4 curl下载仍有进度条"
+elif grep -q 'run_quiet 0.*acme.sh.*--issue' "${SCRIPT_DIR}/install.sh" \
+    && grep -q 'run_quiet "0 2".*acme.sh.*--renew' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '证书签发完成' "${SCRIPT_DIR}/install.sh"; then
+    ok "v2.7.4 curl无进度acme静默只留结果"
+else bad "v2.7.4 静默日志静态"; fi
+python3 - "${SCRIPT_DIR}/install.sh" <<'PYEOF' && ok "v2.7.4 交互安装完成直达查看节点" || bad "v2.7.4 安装直达节点"
+import sys
+s = open(sys.argv[1]).read()
+seg = s[s.index("INSTALL_OK=1"):s.index("# ---------- 出站管理 ----------")]
+assert 'if [ "${interactive}" -eq 1 ]' in seg
+assert "menu_show_nodes" in seg
+assert "print_client_info" in seg  # 非交互仍直接输出
+PYEOF
+
+
+
+# 卸载完成提示：CF 清干净不提手动清理，未删项具体列出（静态+pending）
+python3 - "${SCRIPT_DIR}/install.sh" <<'PYEOF' && ok "v2.7.4 卸载CF清干净不提手动清理未删具体列" || bad "v2.7.4 卸载完成提示"
+import sys
+s = open(sys.argv[1]).read()
+seg = s[s.index("cmd_uninstall() {"):s.index("cert_group_needs_repair()")]
+assert "Cloudflare 侧未确认删除项需手动清理" not in seg
+assert "Cloudflare 侧已清干净" in seg
+assert "需手动清理: ${CF_CLEANUP_PENDING}" in seg
+assert "cf_pending" in seg  # 未选删除项也记清单
+PYEOF
+CFG_TOKEN=""; CFG_CAMO_DOMAIN="www.example.com"; CFG_CDN_DOMAIN=""
+CFG_LEGACY_NODE_DOMAIN=""; CFG_SSL_CHANGED=0; CFG_CAMO_SSL_CHANGED=0
+cf_cleanup_best_effort 1 0 0 >/dev/null 2>&1
+[ "${CF_CLEANUP_PENDING}" = "DNS记录www.example.com" ] \
+    && ok "v2.7.4 无Token未删DNS具体记清单" || bad "v2.7.4 pending清单: ${CF_CLEANUP_PENDING}"
+
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]

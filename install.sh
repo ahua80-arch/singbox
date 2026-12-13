@@ -36,7 +36,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.7.3"
+SCRIPT_VERSION="2.7.4"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -187,9 +187,9 @@ reset_cfg() {
 }
 reset_cfg
 
-# 输出提示行之间空一行（太密集眼睛累）：log/warn 每条后空一行；
-# 状态汇总/doctor/test-nodes/节点池说明同样行间空一行（见各函数）。
-# YAML/JSON/链接本身格式不受影响（链接本就空行分隔）。
+# 输出提示行之间空一行（太密集眼睛累）：log/warn 每条后空一行，
+# prompt_read 读完输入后补空行（见下），菜单/节点池/状态汇总
+# 同样行间空一行。YAML/JSON/链接本身格式不受影响。
 log()  { printf '%s\n\n' "$*"; }
 warn() { printf '警告: %s\n\n' "$*" >&2; }
 die()  { printf '错误: %s\n\n' "$*" >&2; exit 1; }
@@ -807,16 +807,45 @@ validate_reality_target() {
 # 注意：read 在 EOF 前有残余无换行内容时返回非零但变量有值，
 # 那是最后一行输入，按成功处理。
 prompt_read() {
+    # 读完一行后补一个空行（走 stderr，不污染命令替换捕获的
+    # stdout，如 choose_zone/prompt_prefix 的返回值）：输入行与
+    # 下一条提示/菜单标题之间统一空一行，不再挤在一起。
+    # silent 输入终端不回显换行，须补两个换行（结束提示行+空行）。
     local -n _pr_var="$1"
     local _pr_silent="${2:-}"
     _pr_var=""
     if [ "${_pr_silent}" = "silent" ]; then
-        if IFS= read -r -s _pr_var; then return 0; fi
+        if IFS= read -r -s _pr_var; then printf '\n\n' >&2; return 0; fi
     else
-        if IFS= read -r _pr_var; then return 0; fi
+        if IFS= read -r _pr_var; then printf '\n' >&2; return 0; fi
     fi
-    [ -n "${_pr_var}" ] && return 0
+    if [ -n "${_pr_var}" ]; then
+        [ "${_pr_silent}" = "silent" ] && printf '\n\n' >&2 || printf '\n' >&2
+        return 0
+    fi
     return 1
+}
+
+run_quiet() {
+    # $1 可接受的退出码列表（空格分隔，如 "0" 或 "0 2"），其余为命令。
+    # 收起不必要的详细输出（acme 签发/续期等）：成功只留调用方的
+    # 关键步骤与结果日志；失败时把捕获的详情打到 stderr 再返回原码。
+    local _ok=" $1 " _logf _rc=0
+    shift
+    _logf="$(mktemp "${TMPDIR:-/tmp}/singbox-lite-quiet.XXXXXX")" || return 1
+    chmod 600 "${_logf}" 2>/dev/null || true
+    "$@" >"${_logf}" 2>&1 || _rc=$?
+    case "${_ok}" in
+        *" ${_rc} "*) ;;
+        *)
+            if [ -s "${_logf}" ]; then
+                cat "${_logf}" >&2
+                printf '\n' >&2
+            fi
+            ;;
+    esac
+    rm -f "${_logf}"
+    return "${_rc}"
 }
 
 confirm() {
@@ -835,14 +864,14 @@ confirm() {
     while :; do
         printf '%s（回车=n）[y/N] ' "$1"
         if ! prompt_read answer; then
-            printf '\n已取消（输入结束），未做改动。\n'
+            printf '\n\n已取消（输入结束），未做改动。\n\n'
             return 1
         fi
         local _a="${answer,,}"; _a="${_a//[[:space:]]/}"
         case "${_a}" in
             y|yes) return 0 ;;
-            ''|n|no) printf '已取消，未做改动。\n'; return 1 ;;
-            *) printf '请输入 y 或 n（回车 = n）。\n' ;;
+            ''|n|no) printf '已取消，未做改动。\n\n'; return 1 ;;
+            *) printf '请输入 y 或 n（回车 = n）。\n\n' ;;
         esac
     done
 }
@@ -856,7 +885,7 @@ ask_yes_no() {
     while :; do
         printf '%s %s ' "$1" "${hint}"
         if ! prompt_read answer; then
-            printf '\n'
+            printf '\n\n'
             return 2
         fi
         local _a="${answer,,}"; _a="${_a//[[:space:]]/}"
@@ -864,7 +893,7 @@ ask_yes_no() {
             '') [ "$2" = "y" ] && return 0 || return 1 ;;
             y|yes) return 0 ;;
             n|no) return 1 ;;
-            *) printf '请输入 y 或 n（回车 = %s）。\n' "$2" ;;
+            *) printf '请输入 y 或 n（回车 = %s）。\n\n' "$2" ;;
         esac
     done
 }
@@ -2884,9 +2913,8 @@ load_input() {
             *) CFG_NODE_NAME_PREFIX="$(normalize_node_name_prefix "${prefix_raw}")" ;;
         esac
     fi
-    case "${CFG_NODE_NAME_PREFIX}" in
-        *[!A-Za-z0-9_-]*) die "NODE_NAME_PREFIX 不合法: ${CFG_NODE_NAME_PREFIX}（字母/数字/连字符/下划线）" ;;
-    esac
+    valid_node_name_prefix "${CFG_NODE_NAME_PREFIX}" \
+        || die "NODE_NAME_PREFIX 不合法: ${CFG_NODE_NAME_PREFIX}（字母/数字/连字符/下划线，可带国旗 emoji 前缀）"
     CFG_ACME_EMAIL="$(input_value ACME_EMAIL)"
     CFG_HY2_OBFS="$(input_value HY2_OBFS)"
     [ -n "${CFG_HY2_OBFS}" ] || CFG_HY2_OBFS=1
@@ -5397,7 +5425,7 @@ prompt_warp_domains() {
             CFG_WARP_DOMAINS="${normalized}"
             return 0
         fi
-        printf '%s 请重输。\n' "${normalized}" >&2
+        printf '%s 请重输。\n\n' "${normalized}" >&2
     done
 }
 
@@ -5468,7 +5496,7 @@ EOF
                 return 0 ;;
             2) CFG_WARP_MODE="free"; break ;;
             0) return 1 ;;
-            *) printf '输入不合法，请输入 1、2 或 0。\n' >&2 ;;
+            *) printf '输入不合法，请输入 1、2 或 0。\n\n' >&2 ;;
         esac
     done
     CFG_WARP_ENABLED=1
@@ -5656,7 +5684,6 @@ cmd_warp() {
 
 menu_warp() {
     while :; do
-        printf '\n'
         warp_status_text
         cat <<'EOF'
 
@@ -5681,7 +5708,7 @@ EOF
             3) menu_run cmd_warp_rebuild ;;
             4) menu_run cmd_warp_disable ;;
             0|'') return 0 ;;
-            *) printf '输入不合法，请重选。\n' ;;
+            *) printf '输入不合法，请重选。\n\n' ;;
         esac
         [ -f "${ENV_PATH}" ] || return 0
         read_env_file soft 2>/dev/null || return 0
@@ -5799,7 +5826,7 @@ download_singbox() {
     [ "${#digest}" -eq 64 ] || die "GitHub API 返回的 digest 长度异常，已停止。"
     tarball="${DL_TMP}/${asset}"
     log "下载 sing-box ${tag} (${arch})..."
-    curl -fL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 600 \
+    curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 600 \
         -o "${tarball}" "${url}" || die "下载失败: ${url}，检查网络后重试。"
     actual="$(sha256sum "${tarball}" | awk '{print $1}')"
     [ "${actual}" = "${digest}" ] \
@@ -5825,7 +5852,7 @@ download_acme() {
     DL_TMP_OWNER_PID="${BASHPID}"
     tarball="${DL_TMP}/acme.tar.gz"
     log "下载 acme.sh ${ACME_VERSION}..."
-    curl -fL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 300 \
+    curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 300 \
         -o "${tarball}" "${ACME_TARBALL_URL}" || die "下载 acme.sh 失败，检查网络后重试。"
     local actual
     actual="$(sha256sum "${tarball}" | awk '{print $1}')"
@@ -7023,6 +7050,38 @@ normalize_node_name_prefix() {
     printf '%s' "${prefix}"
 }
 
+country_flag() {
+    # $1 两字母国家代码 -> 国旗 emoji（区域指示符 U+1F1E6 起）。
+    # 直接拼 UTF-8 字节（F0 9F 87 A6+n），不依赖 locale：
+    # POSIX/C locale 下 bash printf 的 \\U 转义不生效。
+    local cc="$1" c1 c2 o1 o2 b1 b2 oct1 oct2
+    printf '%s' "${cc}" | grep -Eq '^[A-Z]{2}$' || return 0
+    c1="${cc:0:1}"; c2="${cc:1:1}"
+    printf -v o1 '%d' "'${c1}"; printf -v o2 '%d' "'${c2}"
+    b1=$((0xA6 + o1 - 65)); b2=$((0xA6 + o2 - 65))
+    printf -v oct1 '\\%03o' "${b1}"; printf -v oct2 '\\%03o' "${b2}"
+    printf "\360\237\207${oct1}\360\237\207${oct2}"
+}
+
+valid_node_name_prefix() {
+    # 合法前缀：空（清空）/ 字母数字连字符下划线 / 国旗 emoji
+    # （两区域指示符）+ 同上 ASCII 部分，如 🇺🇸US-XTOM。
+    # 纯国旗无 ASCII 部分不合法。按字节匹配（LC_ALL=C），
+    # 区域指示符 UTF-8 为 F0 9F 87 A6-BF 两组。
+    local LC_ALL=C
+    local prefix="$1" rest="$1"
+    [ -n "${prefix}" ] || return 0
+    local pre=$'\360\237\207' lo=$'\246' hi=$'\277'
+    local re="^${pre}[${lo}-${hi}]${pre}[${lo}-${hi}](.*)$"
+    if [[ "${prefix}" =~ ${re} ]]; then
+        rest="${BASH_REMATCH[1]}"
+    fi
+    case "${rest}" in
+        ''|*[!A-Za-z0-9_-]*) return 1 ;;
+    esac
+    return 0
+}
+
 node_name_prefix_pure_separators() {
     # $1 原始输入：非空、非 none，但规范化后为空（纯连字符/
     # 下划线/空格如 ---）返回 0。这类输入三处（非交互预校验/
@@ -7058,7 +7117,8 @@ org_first_word() {
 }
 
 auto_node_name_prefix() {
-    # 自动生成节点名前缀「国家代码-公司名首词」（如 SG-ZENIX），多台
+    # 自动生成节点名前缀「国旗+国家代码-公司名首词」（如
+    # 🇸🇬SG-ZENIX），多台
     # VPS 导入同一客户端时可区分。公司首词查不到/不合法时回退
     # 「国家-ASN」（如 SG-AS209604）。用本机公网 IP 查常规 IP 信息
     # 服务（ipapi.co / ipinfo.io），短超时、失败不阻断：都查不到
@@ -7104,10 +7164,11 @@ auto_node_name_prefix() {
         | tr 'a-z' 'A-Z' || true)"
     local prefix="" tag="${company:-${asn}}"
     if printf '%s' "${country}" | grep -Eq '^[A-Z]{2}$' && [ -n "${tag}" ]; then
-        prefix="${country}-${tag}"
+        prefix="$(country_flag "${country}")${country}-${tag}"
     elif printf '%s' "${country}" | grep -Eq '^[A-Z]{2}$'; then
-        prefix="${country}"
+        prefix="$(country_flag "${country}")${country}"
     elif [ -n "${tag}" ]; then
+        # 查不到国家不加国旗
         prefix="${tag}"
     fi
     if [ -z "${prefix}" ]; then
@@ -7126,13 +7187,14 @@ prompt_custom_node_name_prefix() {
         prompt_read answer || return 1
         [ "${answer}" = "0" ] && return 1
         answer="$(normalize_node_name_prefix "${answer}")"
-        case "${answer}" in
-            '') printf '未输入，请重输（无前缀请返回选 3）。\n' >&2 ;;
-            *[!A-Za-z0-9_-]*)
-                printf '节点名前缀不合法: %s（字母/数字/连字符/下划线），请重输。\n' \
-                    "${answer}" >&2 ;;
-            *) printf '%s' "${answer}"; return 0 ;;
-        esac
+        if [ -z "${answer}" ]; then
+            printf '未输入，请重输（无前缀请返回选 3）。\n\n' >&2
+        elif ! valid_node_name_prefix "${answer}"; then
+            printf '节点名前缀不合法: %s（字母/数字/连字符/下划线，可带国旗 emoji 前缀），请重输。\n\n' \
+                "${answer}" >&2
+        else
+            printf '%s' "${answer}"; return 0
+        fi
     done
 }
 
@@ -7142,7 +7204,7 @@ prompt_node_name_prefix_install() {
     local suggested choice=""
     suggested="$(auto_node_name_prefix)"
     while :; do
-        printf '\n节点名前缀:\n\n'
+        printf '节点名前缀:\n\n'
         printf '  1) 自动生成（%s）\n\n' "${suggested:-无}"
         printf '  2) 自定义\n\n'
         printf '  3) 无前缀\n\n'
@@ -7155,7 +7217,7 @@ prompt_node_name_prefix_install() {
             2) CFG_NODE_NAME_PREFIX="$(prompt_custom_node_name_prefix)" || return 1; break ;;
             3) CFG_NODE_NAME_PREFIX=""; break ;;
             0) return 1 ;;
-            *) printf '输入不合法，请选 1/2/3/0。\n' ;;
+            *) printf '输入不合法，请选 1/2/3/0。\n\n' ;;
         esac
     done
     CFG_NODE_NAME_PREFIX_SET=1
@@ -7166,7 +7228,7 @@ menu_set_node_name_prefix() {
     # 0 返回。选号后走 cmd_set_node_name_prefix（确认与落盘同命令行）。
     local choice="" custom=""
     while :; do
-        printf '\n改节点名前缀（当前 %s）:\n\n' "${CFG_NODE_NAME_PREFIX:-无}"
+        printf '改节点名前缀（当前 %s）:\n\n' "${CFG_NODE_NAME_PREFIX:-无}"
         printf '  1) 自动生成（国家-公司名首词）\n\n'
         printf '  2) 自定义\n\n'
         printf '  3) 无前缀\n\n'
@@ -7180,7 +7242,7 @@ menu_set_node_name_prefix() {
                menu_run cmd_set_node_name_prefix "${custom}"; return 0 ;;
             3) menu_run cmd_set_node_name_prefix none; return 0 ;;
             0|'') return 0 ;;
-            *) printf '输入不合法，请选 1/2/3/0。\n' ;;
+            *) printf '输入不合法，请选 1/2/3/0。\n\n' ;;
         esac
     done
 }
@@ -7230,15 +7292,21 @@ print_client_info() {
                 if [ "${suffix}" = "v6" ]; then link_addr="[${addr}]"; fi
                 local nname
                 nname="$(node_name "${display}" "${name}" "${suffix}")"
+                # 链接 fragment 百分号编码（国旗 emoji 等非 ASCII
+                # 客户端解码还原；纯 ASCII 名不变）；YAML 名称双引号
+                # 转义（emoji 开头 plain scalar 兼容性不一）。
+                local nname_link nname_yaml
+                nname_link="$(url_encode "${nname}")"
+                nname_yaml="\"$(yaml_dq_escape "${nname}")\"" 
                 case "${proto}" in
                     reality)
                         local uuid
                         uuid="$(cred_field "${name}" uuid)"
                         links="${links}
 
-vless://${uuid}@${link_addr}:${CFG_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${CFG_REALITY_TARGET}&fp=chrome&pbk=${CFG_REALITY_PUBLIC_KEY}&sid=${CFG_REALITY_SHORT_ID}&type=tcp&headerType=none#${nname}"
+vless://${uuid}@${link_addr}:${CFG_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${CFG_REALITY_TARGET}&fp=chrome&pbk=${CFG_REALITY_PUBLIC_KEY}&sid=${CFG_REALITY_SHORT_ID}&type=tcp&headerType=none#${nname_link}"
                         yaml="${yaml}
-  - name: ${nname}
+  - name: ${nname_yaml}
     type: vless
     server: ${yaml_addr}
     port: ${CFG_PORT}
@@ -7258,9 +7326,9 @@ vless://${uuid}@${link_addr}:${CFG_PORT}?encryption=none&flow=xtls-rprx-vision&s
                         pw="$(cred_field "${name}" anytls_password)"
                         links="${links}
 
-anytls://$(url_encode "${pw}")@${link_addr}:${CFG_ANYTLS_PORT}/?sni=${CFG_CAMO_DOMAIN}&fp=chrome#${nname}"
+anytls://$(url_encode "${pw}")@${link_addr}:${CFG_ANYTLS_PORT}/?sni=${CFG_CAMO_DOMAIN}&fp=chrome#${nname_link}"
                         yaml="${yaml}
-  - name: ${nname}
+  - name: ${nname_yaml}
     type: anytls
     server: ${yaml_addr}
     port: ${CFG_ANYTLS_PORT}
@@ -7275,14 +7343,14 @@ anytls://$(url_encode "${pw}")@${link_addr}:${CFG_ANYTLS_PORT}/?sni=${CFG_CAMO_D
                         if [ "${CFG_HY2_OBFS}" = "1" ] && [ -n "${CFG_HY2_OBFS_PASSWORD}" ]; then
                             links="${links}
 
-hysteria2://$(url_encode "${hpw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_CAMO_DOMAIN}&obfs=salamander&obfs-password=$(url_encode "${CFG_HY2_OBFS_PASSWORD}")#${nname}"
+hysteria2://$(url_encode "${hpw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_CAMO_DOMAIN}&obfs=salamander&obfs-password=$(url_encode "${CFG_HY2_OBFS_PASSWORD}")#${nname_link}"
                         else
                             links="${links}
 
-hysteria2://$(url_encode "${hpw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_CAMO_DOMAIN}#${nname}"
+hysteria2://$(url_encode "${hpw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_CAMO_DOMAIN}#${nname_link}"
                         fi
                         yaml="${yaml}
-  - name: ${nname}
+  - name: ${nname_yaml}
     type: hysteria2
     server: ${yaml_addr}
     port: ${CFG_PORT}
@@ -7302,9 +7370,9 @@ hysteria2://$(url_encode "${hpw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_CAMO_DOMA
                             | openssl base64 -A | tr '+/' '-_' | tr -d '=')"
                         links="${links}
 
-ss://${ss_userinfo}@${link_addr}:${CFG_SS_PORT}#${nname}"
+ss://${ss_userinfo}@${link_addr}:${CFG_SS_PORT}#${nname_link}"
                         yaml="${yaml}
-  - name: ${nname}
+  - name: ${nname_yaml}
     type: ss
     server: ${yaml_addr}
     port: ${CFG_SS_PORT}
@@ -7314,7 +7382,7 @@ ss://${ss_userinfo}@${link_addr}:${CFG_SS_PORT}#${nname}"
                         ;;
                 esac
                 group_names="${group_names}
-      - ${nname}"
+      - ${nname_yaml}"
             done
         done
     done
@@ -7325,11 +7393,14 @@ ss://${ss_userinfo}@${link_addr}:${CFG_SS_PORT}#${nname}"
             cdn_uuid="$(cred_field "${name}" cdn_uuid)"
             enc_path="$(url_encode "${CFG_CDN_PATH}")"
             nname="$(node_name CDN "${name}" "")"
+            local nname_link nname_yaml
+            nname_link="$(url_encode "${nname}")"
+            nname_yaml="\"$(yaml_dq_escape "${nname}")\"" 
             links="${links}
 
-vless://${cdn_uuid}@${CFG_CDN_PREFERRED_DOMAIN}:443?encryption=none&security=tls&sni=${CFG_CDN_DOMAIN}&fp=chrome&type=ws&host=${CFG_CDN_DOMAIN}&path=${enc_path}#${nname}"
+vless://${cdn_uuid}@${CFG_CDN_PREFERRED_DOMAIN}:443?encryption=none&security=tls&sni=${CFG_CDN_DOMAIN}&fp=chrome&type=ws&host=${CFG_CDN_DOMAIN}&path=${enc_path}#${nname_link}"
             yaml="${yaml}
-  - name: ${nname}
+  - name: ${nname_yaml}
     type: vless
     server: ${CFG_CDN_PREFERRED_DOMAIN}
     port: 443
@@ -7344,13 +7415,12 @@ vless://${cdn_uuid}@${CFG_CDN_PREFERRED_DOMAIN}:443?encryption=none&security=tls
       headers:
         Host: ${CFG_CDN_DOMAIN}"
             group_names="${group_names}
-      - ${nname}"
+      - ${nname_yaml}"
         done
     fi
 
     if [ "${mode}" = "links" ] || [ "${mode}" = "all" ]; then
         cat <<EOF
-
 ==================== 节点池 ====================
 
 功能: ${CFG_FEATURES}
@@ -7372,29 +7442,29 @@ EOF
     if [ "${mode}" = "links" ] || [ "${mode}" = "all" ]; then
         # 每条链接之间空一行便于逐条分辨/复制（show links 与
         # 安装/修改完成输出同走此处）；YAML 不受影响。
-        printf '\n--- 节点链接 ---%s\n' "${links}"
+        printf '\n--- 节点链接 ---%s\n\n' "${links}"
         if [ -z "${links}" ]; then
-            printf '（节点池为空：没有任何出站绑定入站协议。用 singbox set-binding <出站名> <协议列表|all> 绑定后，这里会出现对应节点。）\n'
+            printf '（节点池为空：没有任何出站绑定入站协议。用 singbox set-binding <出站名> <协议列表|all> 绑定后，这里会出现对应节点。）\n\n'
         fi
     fi
     if [ "${mode}" = "yaml" ] || [ "${mode}" = "all" ]; then
         if [ -z "${yaml}" ]; then
-            printf '\n--- Clash Verge (Mihomo) YAML 片段 ---\nproxies: []\n（节点池为空：先用 singbox set-binding 绑定出站与入站协议。）\n'
+            printf -- '--- Clash Verge (Mihomo) YAML 片段 ---\n\nproxies: []\n\n（节点池为空：先用 singbox set-binding 绑定出站与入站协议。）\n\n'
         else
             cat <<EOF
-
 --- Clash Verge (Mihomo) YAML 片段 ---
+
 proxies:${yaml}
 proxy-groups:
   - name: Singbox-Lite
     type: select
     proxies:${group_names}
+
 EOF
         fi
     fi
     if [ "${mode}" = "all" ]; then
         cat <<'EOF'
-
 导入说明:
 
 - Clash Verge: YAML 片段加进配置（Mihomo 需较新版本）。
@@ -7402,6 +7472,7 @@ EOF
 - v2rayN / Shadowrocket / Anywhere: 导入节点链接（需较新版本）。
 
 - 地址用 IP、SNI 用域名，做链式代理时不用解析入口域名。
+
 EOF
     fi
     # 中转 outbound JSON：本机启用 SS2022 即可显示（中转机
@@ -7409,11 +7480,11 @@ EOF
     local relay_only=0
     feature_enabled ss2022 && relay_only=1
     if [ "${mode}" = "outbound" ] && [ "${relay_only}" -ne 1 ]; then
-        printf '\n本机未启用 SS2022，不显示中转 outbound JSON（其它协议用节点链接导入入口机）。\n'
+        printf '本机未启用 SS2022，不显示中转 outbound JSON（其它协议用节点链接导入入口机）。\n\n'
     fi
     if { [ "${mode}" = "outbound" ] || [ "${mode}" = "all" ]; } \
         && [ "${relay_only}" -eq 1 ]; then
-        printf '\n--- 中转 outbound JSON（复制到入口机，add-outbound 时可选绑定节点，不绑则仅存储）---\n'
+        printf -- '--- 中转 outbound JSON（复制到入口机，add-outbound 时可选绑定节点，不绑则仅存储）---\n\n'
         for name in $(bound_outbounds_for ss2022); do
             local variant addr suffix
             local variants=""
@@ -7422,7 +7493,7 @@ EOF
             [ -n "${variants}" ] || variants=" v4:YOUR_SERVER_IP"
             for variant in ${variants}; do
                 suffix="${variant%%:*}"; addr="${variant#*:}"
-                printf '# 出站 %s（%s 地址）\n' "${name}" "${suffix}"
+                printf '# 出站 %s（%s 地址）\n\n' "${name}" "${suffix}"
                 cat <<EOF
 {
   "type": "shadowsocks",
@@ -7432,13 +7503,14 @@ EOF
   "password": "$(json_escape "${CFG_SS_SERVER_PSK}:$(cred_field "${name}" ss_user_psk)")"
 }
 EOF
+                printf '\n'
             done
         done
     fi
     if [ "${mode}" = "links" ]; then
-        printf '\nClash YAML 用 singbox show yaml。\n'
+        printf 'Clash YAML 用 singbox show yaml。\n\n'
     fi
-    printf '====================================================\n'
+    printf '====================================================\n\n'
 }
 
 save_client_info() {
@@ -7576,8 +7648,10 @@ EOF_CERTS
 }
 
 status_summary() {
-    # 状态汇总行间空一行便于阅读（内容不变）。
+    # 状态汇总行间空一行便于阅读（内容不变），末尾也空一行，
+    # 与后续节点池/菜单标题统一间隔。
     status_summary_lines | awk 'NR > 1 { print "" } { print }'
+    printf '\n'
 }
 
 # ---------- 变更事务（备份/回滚） ----------
@@ -8398,10 +8472,10 @@ register_acme_cert() {
     [ -x "${ACME_HOME}/acme.sh" ] \
         || die "证书（${domains}）需要 acme.sh 注册续期，但找不到 ${ACME_HOME}/acme.sh。已停止，避免证书静默过期。"
     ensure_acme_registration "${domains}" "${cert}" "${key}" "${mode}"
-    "${ACME_HOME}/acme.sh" --install-cert --home "${ACME_HOME}" \
+    run_quiet 0 "${ACME_HOME}/acme.sh" --install-cert --home "${ACME_HOME}" \
         -d "${first}" \
         --fullchain-file "${cert}" --key-file "${key}" \
-        --reloadcmd "$(cert_reload_cmd "${key}")" >/dev/null \
+        --reloadcmd "$(cert_reload_cmd "${key}")" \
         || die "证书（${domains}）注册到 acme.sh 失败，无法保证自动续期。已停止，避免静默过期；检查 acme.sh 后重试。"
     chmod 644 "${cert}"
     apply_key_owner "${key}"
@@ -8439,14 +8513,14 @@ issue_certs() {
                        printf '已有 %s 的有效证书备份（到期: %s），复用不重新申请？（回车=y）[Y/n] ' \
                            "${domains}" "${backup_end}"
                        if ! read -r reuse_answer < /dev/tty; then
-                           printf '\n已取消（输入结束），未做改动。\n' >&2
+                           printf '\n\n已取消（输入结束），未做改动。\n\n' >&2
                            reuse_rc=2; break
                        fi
                        local _ra="${reuse_answer,,}"; _ra="${_ra//[[:space:]]/}"
                        case "${_ra}" in
                            ''|y|yes) reuse_rc=0; break ;;
                            n|no) reuse_rc=1; break ;;
-                           *) printf '请输入 y 或 n（回车 = y）。\n' ;;
+                           *) printf '请输入 y 或 n（回车 = y）。\n\n' ;;
                        esac
                    done
                    [ "${reuse_rc}" -eq 2 ] && die "已取消，未做改动。"
@@ -8469,11 +8543,12 @@ issue_certs() {
         unset IFS
         log "签发证书（${group}，DNS-01，SAN: ${domains}）..."
         log "提示: Let's Encrypt 同一组域名 7 天最多签 5 张，勿反复重装/增删证书类功能。"
-        CF_Token="${CFG_TOKEN}" "${ACME_HOME}/acme.sh" --issue \
+        CF_Token="${CFG_TOKEN}" run_quiet 0 "${ACME_HOME}/acme.sh" --issue \
             --home "${ACME_HOME}" "${args[@]}" \
             --dns dns_cf --server letsencrypt --keylength ec-256 --force \
             || die "证书签发失败（${group}: ${domains}）。常见原因: Token 权限不足（需 Zone Read + Zone DNS Edit）、域名不在该 zone、Let's Encrypt 限流（同一组域名 168 小时最多 5 张）。"
         register_acme_cert "${domains}" "${cert}" "${key}" issued
+        log "证书签发完成（${group}，SAN: ${domains}，到期: $(cert_enddate "${cert}")）。"
     done <<EOF
 $(cert_groups)
 EOF
@@ -8492,17 +8567,17 @@ ensure_acme() {
     local src="${TMP_DIR}/acme-src/acme.sh-${ACME_VERSION}/acme.sh"
     # acme.sh --install 按当前目录找 acme.sh 文件，须在源码目录里运行。
     if [ -n "${CFG_ACME_EMAIL}" ]; then
-        (cd "$(dirname "${src}")" && ./acme.sh --install --home "${ACME_HOME}" \
-            --nocron --noprofile -m "${CFG_ACME_EMAIL}" >/dev/null) \
+        (cd "$(dirname "${src}")" && run_quiet 0 ./acme.sh --install --home "${ACME_HOME}" \
+            --nocron --noprofile -m "${CFG_ACME_EMAIL}") \
             || die "acme.sh 安装失败。"
     else
-        (cd "$(dirname "${src}")" && ./acme.sh --install --home "${ACME_HOME}" \
-            --nocron --noprofile >/dev/null) \
+        (cd "$(dirname "${src}")" && run_quiet 0 ./acme.sh --install --home "${ACME_HOME}" \
+            --nocron --noprofile) \
             || die "acme.sh 安装失败。"
     fi
     chmod 700 "${ACME_HOME}"
-    "${ACME_HOME}/acme.sh" --set-default-ca --server letsencrypt \
-        --home "${ACME_HOME}" >/dev/null || die "acme.sh 设置默认 CA 失败。"
+    run_quiet 0 "${ACME_HOME}/acme.sh" --set-default-ca --server letsencrypt \
+        --home "${ACME_HOME}" || die "acme.sh 设置默认 CA 失败。"
 }
 
 ensure_apt_deps() {
@@ -8694,10 +8769,9 @@ prompt_token_and_zones() {
         local token=""
         printf 'Cloudflare API Token（隐藏输入，0 返回）: '
         if ! prompt_read token silent; then
-            printf '\n已取消。\n'
+            printf '\n\n已取消。\n\n'
             return 2
         fi
-        printf '\n'
         if [ -z "${token}" ]; then
             warn "本脚本必须有域名：请输入 Cloudflare API Token（0 返回，无法继续安装）。"
             continue
@@ -8741,7 +8815,7 @@ choose_zone() {
         printf '%s' "${name}"
         return 0
     fi
-    printf '\n选择%s主域名:\n\n' "$1" >&2
+    printf '选择%s主域名:\n\n' "$1" >&2
     i=0
     while IFS= read -r name; do
         i=$((i + 1))
@@ -8765,16 +8839,16 @@ EOF
                     printf '%s' "$2"
                     return 0
                 fi
-                printf '请输入 1-%s 的编号（0 返回）。\n' "${count}" >&2 ;;
+                printf '请输入 1-%s 的编号（0 返回）。\n\n' "${count}" >&2 ;;
             0) return 1 ;;
-            *[!0-9]*) printf '请输入 1-%s 的编号（0 返回）。\n' "${count}" >&2 ;;
+            *[!0-9]*) printf '请输入 1-%s 的编号（0 返回）。\n\n' "${count}" >&2 ;;
             *)
                 if [ "${choice}" -ge 1 ] && [ "${choice}" -le "${count}" ]; then
                     printf '%s' "${CF_ZONES_JSON}" \
                         | jq -r --argjson i "$((10#${choice} - 1))" '.[$i].name'
                     return 0
                 fi
-                printf '请输入 1-%s 的编号（0 返回）。\n' "${count}" >&2 ;;
+                printf '请输入 1-%s 的编号（0 返回）。\n\n' "${count}" >&2 ;;
         esac
     done
 }
@@ -8883,7 +8957,7 @@ EOF
                 if [ -n "${CFG_FEATURES}" ]; then
                     return 0
                 fi
-                printf '至少选一个节点协议，请重新选择。\n'
+                printf '至少选一个节点协议，请重新选择。\n\n'
                 continue ;;
         esac
         local bad_token=""
@@ -8900,11 +8974,11 @@ EOF
         done
         if [ -n "${bad_token}" ]; then
             # 混入未知编号整组作废重问，不带着半组选择继续。
-            printf '不认识的选项: %s。本组选择已作废，请重新输入全部编号。\n' "${bad_token}"
+            printf '不认识的选项: %s。本组选择已作废，请重新输入全部编号。\n\n' "${bad_token}"
             continue
         fi
         if [ -z "${picked}" ]; then
-            printf '至少选一个节点协议，请重新选择。\n'
+            printf '至少选一个节点协议，请重新选择。\n\n'
             continue
         fi
         CFG_FEATURES="$(normalize_install_features "${picked}")"
@@ -8913,7 +8987,7 @@ EOF
             feature_enabled "${f}" && has_proto=1
         done
         if [ "${has_proto}" -ne 1 ]; then
-            printf '至少选一个节点协议，请重新选择。\n'
+            printf '至少选一个节点协议，请重新选择。\n\n'
             continue
         fi
         return 0
@@ -8934,7 +9008,7 @@ prompt_prefix() {
             printf '%s' "${answer}"
             return 0
         fi
-        printf '前缀不合法（字母/数字/连字符/点），请重输。\n' >&2
+        printf '前缀不合法（字母/数字/连字符/点），请重输。\n\n' >&2
     done
 }
 
@@ -8971,7 +9045,7 @@ prompt_cdn_prefix() {
             printf '%s' "${answer}"
             return 0
         fi
-        printf '前缀不合法（字母/数字/连字符/点），请重输。\n' >&2
+        printf '前缀不合法（字母/数字/连字符/点），请重输。\n\n' >&2
     done
 }
 
@@ -8994,7 +9068,7 @@ prompt_camo_prefix() {
             CFG_CAMO_PREFIX="${answer}"
             return 0
         fi
-        printf '前缀不合法（小写字母/数字/连字符/点），请重输。\n' >&2
+        printf '前缀不合法（小写字母/数字/连字符/点），请重输。\n\n' >&2
     done
 }
 
@@ -9041,11 +9115,11 @@ prompt_bindings() {
                                 esac
                             else
                                 ok=0
-                                printf '协议 %s 未启用，不能绑定。\n' "${token}" >&2
+                                printf '协议 %s 未启用，不能绑定。\n\n' "${token}" >&2
                             fi ;;
                         *)
                             ok=0
-                            printf '不认识的选项: %s\n' "${token}" >&2 ;;
+                            printf '不认识的选项: %s\n\n' "${token}" >&2 ;;
                     esac ;;
                 *)
                     if [ "${token}" -ge 1 ] && [ "${token}" -le "${#protos[@]}" ]; then
@@ -9056,7 +9130,7 @@ prompt_bindings() {
                         esac
                     else
                         ok=0
-                        printf '编号 %s 超出范围（1-%s）。\n' \
+                        printf '编号 %s 超出范围（1-%s）。\n\n' \
                             "${token}" "${#protos[@]}" >&2
                     fi ;;
             esac
@@ -9065,7 +9139,7 @@ prompt_bindings() {
             printf '%s' "${picked}"
             return 0
         fi
-        printf '输入不合法，请重新输入（或直接回车不绑定）。\n' >&2
+        printf '输入不合法，请重新输入（或直接回车不绑定）。\n\n' >&2
     done
 }
 
@@ -9109,7 +9183,7 @@ prompt_one_outbound() {
             *://*)
                 file="${TMP_DIR}/prompt-outbound-$$-${PROMPT_OB_SEQ}.json"
                 if ! parse_outbound_link "${input}" "${file}"; then
-                    printf '链接解析失败，请重输（或回车跳过这条）。\n' >&2
+                    printf '链接解析失败，请重输（或回车跳过这条）。\n\n' >&2
                     continue
                 fi
                 suggested="${LINK_OUTBOUND_NAME}"
@@ -9118,7 +9192,7 @@ prompt_one_outbound() {
                 if [ -r "${input}" ]; then
                     file="${input}"
                 else
-                    printf '既不是节点链接/JSON，也读不到文件: %s。请重输（或回车跳过这条）。\n' \
+                    printf '既不是节点链接/JSON，也读不到文件: %s。请重输（或回车跳过这条）。\n\n' \
                         "${input}" >&2
                     continue
                 fi
@@ -9128,7 +9202,7 @@ prompt_one_outbound() {
         # 让用户看清再确认；type 经全局变量回传，stdout 丢弃。
         # 校验失败原因已由 validate_outbound_json 写 stderr。
         if ! validate_outbound_json "${file}" >/dev/null; then
-            printf '请重输（或回车跳过这条）。\n' >&2
+            printf '请重输（或回车跳过这条）。\n\n' >&2
             continue
         fi
         otype="${VALIDATED_OUTBOUND_TYPE}"
@@ -9144,11 +9218,11 @@ prompt_one_outbound() {
                 [ "${name}" = "0" ] && return 1
                 [ -n "${name}" ] || name="${suggested}"
                 if ! validate_outbound_name "${name}"; then
-                    printf '出站名不合法（1-32 位字母/数字/连字符/下划线，不能是 direct），请改名。\n' >&2
+                    printf '出站名不合法（1-32 位字母/数字/连字符/下划线，不能是 direct），请改名。\n\n' >&2
                     continue
                 fi
                 if outbound_name_taken "${name}"; then
-                    printf '出站名 %s 已存在，请改名。\n' "${name}" >&2
+                    printf '出站名 %s 已存在，请改名。\n\n' "${name}" >&2
                     suggested="$(auto_outbound_name)"
                     continue
                 fi
@@ -9310,12 +9384,12 @@ prompt_port_value() {
                     continue
                 }
             else
-                printf '请输入端口。\n'
+                printf '请输入端口。\n\n'
                 continue
             fi
         fi
         if ! validate_port "${answer}"; then
-            printf '端口不合法: %s（应为 1-65535），请重输。\n' "${answer}"
+            printf '端口不合法: %s（应为 1-65535），请重输。\n\n' "${answer}"
             continue
         fi
         answer="$(normalize_port "${answer}")"
@@ -9397,7 +9471,7 @@ collect_install_ports() {
                     CFG_SS_ALLOW_IP="${ip_answer}"
                     break
                 fi
-                printf '入口 IP 不合法，请重输。\n'
+                printf '入口 IP 不合法，请重输。\n\n'
             done
         fi
         local merr=""
@@ -9499,7 +9573,7 @@ collect_selected_domains() {
                 CFG_REALITY_TARGET="${answer}"
                 break
             fi
-            printf '%s 请重输。\n' "${rerr}"
+            printf '%s 请重输。\n\n' "${rerr}"
         done
     fi
     derive_domains
@@ -9641,7 +9715,7 @@ EOF
             4) prompt_outbounds_interactive || continue ;;
             5) prompt_warp_install || continue ;;
             0|'') return 0 ;;
-            *) printf '输入不合法，请选 1-5 或 0。\n'; continue ;;
+            *) printf '输入不合法，请选 1-5 或 0。\n\n'; continue ;;
         esac
         return 0
     done
@@ -9681,7 +9755,7 @@ install_summary_and_confirm() {
             ''|1) return 0 ;;
             2) install_summary_modify || true ;;
             0) log "已取消安装，未写入任何文件。"; return 1 ;;
-            *) printf '输入不合法，请选 1/2/0。\n' ;;
+            *) printf '输入不合法，请选 1/2/0。\n\n' ;;
         esac
     done
 }
@@ -9815,10 +9889,9 @@ install_prevalidate_noninteractive() {
     case "$(printf '%s' "${node_prefix_in}" | tr 'A-Z' 'a-z')" in
         ''|none) ;;
         *)
-            case "$(normalize_node_name_prefix "${node_prefix_in}")" in
-                *[!A-Za-z0-9_-]*|'')
-                    problems+=("NODE_NAME_PREFIX 不合法: ${node_prefix_in}（字母/数字/连字符/下划线）") ;;
-            esac
+            valid_node_name_prefix "$(normalize_node_name_prefix "${node_prefix_in}")" \
+                && [ -n "$(normalize_node_name_prefix "${node_prefix_in}")" ] \
+                || problems+=("NODE_NAME_PREFIX 不合法: ${node_prefix_in}（字母/数字/连字符/下划线，可带国旗 emoji 前缀）")
             ;;
     esac
     # 端口模型暂定校验
@@ -10125,10 +10198,15 @@ cmd_install() {
     fi
     CF_JOURNAL_FILE=""
     INSTALL_OK=1
-    log ""
     log "安装完成。sing-box ${CFG_VERSION}，功能: ${CFG_FEATURES}。以后运行 singbox 进菜单。"
-    print_client_info
-    firewall_reminder
+    if [ "${interactive}" -eq 1 ]; then
+        # 交互安装完直接进查看节点选项（链接/YAML/返回），
+        # 不用再运行 singbox 选择；选链接时含防火墙提醒。
+        menu_show_nodes || true
+    else
+        print_client_info
+        firewall_reminder
+    fi
     offer_test_nodes
 }
 
@@ -10642,7 +10720,7 @@ EOF_DC
     doctor_cdn_origin_exposure
     doctor_clock
     doctor_resources
-    printf '汇总: ✓ %d 项，⚠ %d 项，✗ %d 项\n' \
+    printf '汇总: ✓ %d 项，⚠ %d 项，✗ %d 项\n\n' \
         "${DOCTOR_PASS}" "${DOCTOR_WARN}" "${DOCTOR_FAIL}"
     [ "${DOCTOR_FAIL}" -eq 0 ]
 }
@@ -10816,6 +10894,9 @@ test_nodes_run() {
     if feature_enabled cdn; then
         for name in $(bound_outbounds_for cdn); do
             nname="$(node_name CDN "${name}" "")"
+            local nname_link nname_yaml
+            nname_link="$(url_encode "${nname}")"
+            nname_yaml="\"$(yaml_dq_escape "${nname}")\"" 
             total=$((total + 1))
             if test_one_node cdn "${name}" "${CFG_CDN_PREFERRED_DOMAIN}" "${nname}"; then
                 passed=$((passed + 1))
@@ -10823,10 +10904,10 @@ test_nodes_run() {
         done
     fi
     if [ "${total}" -eq 0 ]; then
-        printf '节点池为空，没有可测节点（先绑定出站与入站协议）。\n'
+        printf '节点池为空，没有可测节点（先绑定出站与入站协议）。\n\n'
         return 1
     fi
-    printf '汇总: %d/%d 个节点通\n' "${passed}" "${total}"
+    printf '汇总: %d/%d 个节点通\n\n' "${passed}" "${total}"
     [ "${passed}" -eq "${total}" ]
 }
 
@@ -10881,7 +10962,6 @@ menu_logs() {
     local choice="" lines=""
     while :; do
         cat <<'EOF'
-
 查看日志:
 
   1) sing-box
@@ -10908,7 +10988,7 @@ EOF
                 esac
                 ;;
             0|'') return 0 ;;
-            *) printf '输入不合法，请重选。\n' ;;
+            *) printf '输入不合法，请重选。\n\n' ;;
         esac
     done
 }
@@ -10916,12 +10996,12 @@ EOF
 menu_show_nodes() {
     while :; do
         cat <<'EOF'
-
 查看现有节点:
 
   1) 节点链接
 
   2) Clash YAML
+
 EOF
         if feature_enabled ss2022; then
             printf '  3) 中转 outbound JSON\n\n'
@@ -10938,11 +11018,11 @@ EOF
                 if feature_enabled ss2022; then
                     print_client_info outbound
                 else
-                    printf '输入不合法，请重选。\n'
+                    printf '输入不合法，请重选。\n\n'
                 fi
                 ;;
             0|'') return 0 ;;
-            *) printf '输入不合法，请重选。\n' ;;
+            *) printf '输入不合法，请重选。\n\n' ;;
         esac
     done
 }
@@ -11448,7 +11528,7 @@ cmd_enable() {
                 CFG_REALITY_TARGET="$(normalize_domain "${CFG_REALITY_TARGET}")"
                 local rerr=""
                 rerr="$(reality_target_error "${CFG_REALITY_TARGET}")" && break
-                printf '%s 请重输。\n' "${rerr}"
+                printf '%s 请重输。\n\n' "${rerr}"
             done
         fi
         [ -n "${CFG_REALITY_TARGET}" ] \
@@ -11900,9 +11980,8 @@ cmd_set_node_name_prefix() {
         none|'') prefix="" ;;
         *) prefix="$(normalize_node_name_prefix "${1:-}")" ;;
     esac
-    case "${prefix}" in
-        *[!A-Za-z0-9_-]*) die "节点名前缀不合法: ${prefix}（字母/数字/连字符/下划线）" ;;
-    esac
+    valid_node_name_prefix "${prefix}" \
+        || die "节点名前缀不合法: ${prefix}（字母/数字/连字符/下划线，可带国旗 emoji 前缀）"
     confirm "确认把节点名前缀改为 '${prefix:-（清空）}'？（客户端节点名变化，凭据不变）" || return 1
     begin_change
     install_traps
@@ -11918,8 +11997,7 @@ cmd_set_token() {
     if [ -z "${new_token}" ]; then
         [ -t 0 ] || die "用法: $0 set-token（交互隐藏输入）或 CLOUDFLARE_TOKEN=... $0 set-token --yes"
         printf '新 Cloudflare API Token（隐藏输入，0 返回）: '
-        prompt_read new_token silent || { printf '\n已取消。\n'; return 1; }
-        printf '\n'
+        prompt_read new_token silent || { printf '\n\n已取消。\n\n'; return 1; }
         [ "${new_token}" != "0" ] || { log "已取消，未做改动。"; return 1; }
     fi
     [ -n "${new_token}" ] || die "Token 为空，已取消。"
@@ -12424,22 +12502,22 @@ update_item_num() {
 }
 
 print_update_table() {
-    printf '\n更新检查（当前版本 -> 最新版本）:\n'
-    printf '  [%s] %-10s %s -> %s  %s\n' "$(update_item_num script)" "脚本" \
+    printf '更新检查（当前版本 -> 最新版本）:\n\n'
+    printf '  [%s] %-10s %s -> %s  %s\n\n' "$(update_item_num script)" "脚本" \
         "${UPD_SCRIPT_CUR:-未知}" "${UPD_SCRIPT_LATEST:-未知}" \
         "$(update_state_cn "${UPD_SCRIPT_STATE}")"
-    printf '  [%s] %-10s %s -> %s  %s\n' "$(update_item_num singbox)" "sing-box" \
+    printf '  [%s] %-10s %s -> %s  %s\n\n' "$(update_item_num singbox)" "sing-box" \
         "${UPD_SINGBOX_CUR:-未知}" "${UPD_SINGBOX_LATEST:-未知}" \
         "$(update_state_cn "${UPD_SINGBOX_STATE}")"
     if [ "${UPD_NGINX_STATE}" = "not-needed" ]; then
-        printf '  [%s] %-10s %s  %s\n' "-" "nginx" \
+        printf '  [%s] %-10s %s  %s\n\n' "-" "nginx" \
             "${UPD_NGINX_CUR:-未安装}" \
             "$(update_state_cn "${UPD_NGINX_STATE}")"
     elif [ "${UPD_NGINX_STATE}" = "missing" ]; then
-        printf '  [%s] %-10s %s  %s\n' "$(update_item_num nginx)" "nginx" \
+        printf '  [%s] %-10s %s  %s\n\n' "$(update_item_num nginx)" "nginx" \
             "未安装" "$(update_state_cn "${UPD_NGINX_STATE}")"
     else
-        printf '  [%s] %-10s %s -> %s  %s\n' "$(update_item_num nginx)" "nginx" \
+        printf '  [%s] %-10s %s -> %s  %s\n\n' "$(update_item_num nginx)" "nginx" \
             "${UPD_NGINX_CUR:-未知}" "${UPD_NGINX_LATEST:-未知}" \
             "$(update_state_cn "${UPD_NGINX_STATE}")"
     fi
@@ -12790,14 +12868,34 @@ cf_cleanup_scope_needed() {
         || [ "${CFG_CAMO_SSL_CHANGED}" = "1" ]
 }
 
+CF_CLEANUP_PENDING=""
 cf_cleanup_best_effort() {
     # $1 delete_dns $2 remove_rules $3 restore_ssl。
-    # Token 失效/网络失败时逐项降级：失败项警告并列手动清理
-    # 清单，本机卸载继续，不 die 卡住。
+    # Token 失效/网络失败时逐项降级：未删/未恢复项记入
+    # CF_CLEANUP_PENDING，由卸载完成提示具体列出；本机卸载
+    # 继续，不 die 卡住。全部清干净时 pending 为空，完成
+    # 提示不再提手动清理。
     local delete_dns="$1" remove_rules="$2" restore_ssl="$3"
     local failures="" main_zone_id="" camo_zone_id=""
+    CF_CLEANUP_PENDING=""
     if [ -z "${CFG_TOKEN}" ]; then
-        warn "无 Cloudflare Token，跳过 Cloudflare 清理。请手动清理: DNS ${CFG_CAMO_DOMAIN:-} ${CFG_CDN_DOMAIN:-} ${CFG_LEGACY_NODE_DOMAIN:-}；Origin/Cache 规则 singbox_lite_cdn_origin_*/singbox_lite_cdn_cache_*（含旧版固定 ref）；zone SSL 原值 主=${CFG_SSL_ORIGINAL:-未改} 伪装=${CFG_CAMO_SSL_ORIGINAL:-未改}。"
+        local domain
+        if [ "${delete_dns}" -eq 1 ]; then
+            for domain in "${CFG_CAMO_DOMAIN}" "${CFG_CDN_DOMAIN}" \
+                    "${CFG_LEGACY_NODE_DOMAIN}"; do
+                [ -n "${domain}" ] \
+                    && failures="${failures} DNS记录${domain}"
+            done
+        fi
+        [ "${remove_rules}" -eq 1 ] \
+            && failures="${failures} Origin/Cache规则(singbox_lite_cdn_origin_*/singbox_lite_cdn_cache_*)"
+        if [ "${restore_ssl}" -eq 1 ]; then
+            [ "${CFG_SSL_CHANGED}" = "1" ] \
+                && failures="${failures} 主域名SSL恢复(${CFG_SSL_ORIGINAL})"
+            [ "${CFG_CAMO_SSL_CHANGED}" = "1" ] \
+                && failures="${failures} 伪装域名SSL恢复(${CFG_CAMO_SSL_ORIGINAL})"
+        fi
+        CF_CLEANUP_PENDING="${failures# }"
         return 0
     fi
     if [ -n "${CFG_ZONE}" ]; then
@@ -12862,9 +12960,7 @@ cf_cleanup_best_effort() {
             fi
         fi
     fi
-    if [ -n "${failures}" ]; then
-        warn "Cloudflare 清理部分失败（Token 可能已失效/权限不足/网络不通），本机卸载继续。需手动清理:${failures}。DNS 域名: ${CFG_CAMO_DOMAIN:-} ${CFG_CDN_DOMAIN:-} ${CFG_LEGACY_NODE_DOMAIN:-}；规则 ref: singbox_lite_cdn_origin_*、singbox_lite_cdn_cache_*（含旧版固定 ref）。"
-    fi
+    CF_CLEANUP_PENDING="${failures# }"
     return 0
 }
 
@@ -12888,7 +12984,7 @@ cmd_uninstall() {
     if [ "${full_uninstall}" -ne 1 ] && [ "${KEEP_CERT}" -ne 1 ] \
         && [ "${ASSUME_YES}" -ne 1 ] && [ -t 0 ]; then
         while :; do
-            printf '\n卸载方式:\n\n'
+            printf '卸载方式:\n\n'
             printf '  1) 普通卸载（保留证书备份到 /root/singbox-lite-cert-backup，重装同域名复用，免重签撞 Let'\''s Encrypt 上限）\n\n'
             printf '  2) 全量卸载（连证书、证书备份、acme 账户/证书数据一起删；apt 软件包/系统日志等系统残留不删，见下方说明）\n\n'
             printf '  0) 返回\n\n'
@@ -12900,7 +12996,7 @@ cmd_uninstall() {
                 ''|1) full_uninstall=0; break ;;
                 2) full_uninstall=1; break ;;
                 0) log "已取消卸载。"; return 0 ;;
-                *) printf '输入不合法，请输入 1、2 或 0。\n' ;;
+                *) printf '输入不合法，请输入 1、2 或 0。\n\n' ;;
             esac
         done
     fi
@@ -12909,8 +13005,12 @@ cmd_uninstall() {
     else
         log "普通卸载 singbox-lite: 停服务、删 unit/二进制/配置/凭据（含 WARP 凭据，凭据不是证书、不保留）/出站/伪装站/日志/快捷命令 singbox；证书备份保留到 /root/singbox-lite-cert-backup，重装同域名可复用。"
     fi
-    log "残留说明: apt 软件包（nginx 等）与 apt 索引/缓存保留不卸载；systemd journal 系统日志、shell 历史不删；预存目录里的外来文件保留；Cloudflare 侧未确认删除的 DNS/规则/SSL 与已签证书的 LE 记录无法由本机卸载消除。不碰系统 DNS 与其他服务。"
+    log "残留说明: apt 软件包（nginx 等）与 apt 索引/缓存保留不卸载；systemd journal 系统日志、shell 历史不删；预存目录里的外来文件保留；已签证书的 LE 记录无法由本机卸载消除。不碰系统 DNS 与其他服务。"
     confirm "确认$([ "${full_uninstall}" -eq 1 ] && printf '全量' || printf '普通')卸载？" || return 1
+    CF_CLEANUP_PENDING=""
+    if [ "${have_env}" -ne 1 ]; then
+        CF_CLEANUP_PENDING="Cloudflare侧记录（状态文件缺失，无法确认域名/规则/SSL）"
+    fi
     if [ "${have_env}" -eq 1 ] && cf_cleanup_scope_needed; then
         local delete_dns="${DELETE_DNS}" remove_rules=0 restore_ssl=0 yn=0
         if [ "${ASSUME_YES}" -ne 1 ] && [ -t 0 ]; then
@@ -12935,10 +13035,34 @@ cmd_uninstall() {
             [ "${DELETE_DNS}" -eq 1 ] && remove_rules=1
             [ "${DELETE_DNS}" -eq 1 ] && restore_ssl=1
         fi
+        # 未选删除/恢复的项记入未删清单，完成提示具体列出；
+        # 选了的由 cf_cleanup_best_effort 记录失败项。
+        local cf_pending=""
+        if [ "${delete_dns}" -ne 1 ]; then
+            local domain
+            for domain in "${CFG_CAMO_DOMAIN}" "${CFG_CDN_DOMAIN}" \
+                    "${CFG_LEGACY_NODE_DOMAIN}"; do
+                [ -n "${domain}" ] \
+                    && cf_pending="${cf_pending} DNS记录${domain}"
+            done
+        fi
+        if [ "${remove_rules}" -ne 1 ] && [ -n "${CFG_CDN_DOMAIN}" ]; then
+            cf_pending="${cf_pending} Origin/Cache规则(singbox_lite_cdn_origin_*/singbox_lite_cdn_cache_*)"
+        fi
+        if [ "${restore_ssl}" -ne 1 ]; then
+            [ "${CFG_SSL_CHANGED}" = "1" ] \
+                && cf_pending="${cf_pending} 主域名SSL恢复(${CFG_SSL_ORIGINAL})"
+            [ "${CFG_CAMO_SSL_CHANGED}" = "1" ] \
+                && cf_pending="${cf_pending} 伪装域名SSL恢复(${CFG_CAMO_SSL_ORIGINAL})"
+        fi
         if [ "${delete_dns}" -eq 1 ] || [ "${remove_rules}" -eq 1 ] \
             || [ "${restore_ssl}" -eq 1 ]; then
             cf_cleanup_best_effort "${delete_dns}" "${remove_rules}" "${restore_ssl}"
+        else
+            CF_CLEANUP_PENDING=""
         fi
+        CF_CLEANUP_PENDING="${CF_CLEANUP_PENDING}${cf_pending}"
+        CF_CLEANUP_PENDING="${CF_CLEANUP_PENDING# }"
     fi
     if [ "${have_env}" -eq 1 ] && [ -n "${CFG_FIREWALL_RULES}" ]; then
         if [ "${ASSUME_YES}" -eq 1 ]; then
@@ -12987,7 +13111,12 @@ cmd_uninstall() {
         userdel "${SERVICE_USER}" >/dev/null 2>&1 \
             || warn "删除系统用户 ${SERVICE_USER} 失败，可手动 userdel ${SERVICE_USER}。"
     fi
-    log "$([ "${full_uninstall}" -eq 1 ] && printf '全量' || printf '普通')卸载完成，脚本文件已删除，回到未安装状态（apt 软件包、systemd journal、shell 历史等系统残留不删；Cloudflare 侧未确认删除项需手动清理）。"
+    if [ -n "${CF_CLEANUP_PENDING}" ]; then
+        log "$([ "${full_uninstall}" -eq 1 ] && printf '全量' || printf '普通')卸载完成，脚本文件已删除，回到未安装状态（apt 软件包、systemd journal、shell 历史等系统残留不删）。"
+        warn "Cloudflare 侧以下未删除/未恢复，需手动清理: ${CF_CLEANUP_PENDING}。"
+    else
+        log "$([ "${full_uninstall}" -eq 1 ] && printf '全量' || printf '普通')卸载完成，脚本文件已删除，回到未安装状态（apt 软件包、systemd journal、shell 历史等系统残留不删；Cloudflare 侧已清干净）。"
+    fi
     if [ "${full_uninstall}" -ne 1 ]; then
         if [ -d "${cert_backup_dir}" ]; then
             log "证书已保留在备份目录 ${cert_backup_dir}，重装同域名时脚本会检测并提醒复用，不重新申请。"
@@ -13357,7 +13486,7 @@ EOF
     while IFS='|' read -r group domains cert key; do
         [ -n "${group}" ] || continue
         local renew_rc=0
-        CF_Token="${CFG_TOKEN}" "${ACME_HOME}/acme.sh" --renew \
+        CF_Token="${CFG_TOKEN}" run_quiet "0 2" "${ACME_HOME}/acme.sh" --renew \
             -d "${domains%%,*}" --ecc --home "${ACME_HOME}" \
             || renew_rc=$?
         case "${renew_rc}" in
@@ -13423,11 +13552,11 @@ menu_update() {
     local answer="" selection="" num items="" names="" item
     while :; do
         printf '输入要更新的编号（空格/逗号分隔多选，a=全部，0/回车=取消）: '
-        prompt_read answer || { printf '\n已取消。\n'; return 0; }
+        prompt_read answer || { printf '\n\n已取消。\n\n'; return 0; }
         if selection="$(parse_update_selection "${answer}" "${#UPD_SELECTABLE[@]}")"; then
             break
         fi
-        printf '输入不合法，请重输（编号 1-%d，或 a 全部）。\n' "${#UPD_SELECTABLE[@]}"
+        printf '输入不合法，请重输（编号 1-%d，或 a 全部）。\n\n' "${#UPD_SELECTABLE[@]}"
     done
     [ -n "${selection}" ] || { log "已取消，未做更新。"; return 0; }
     for num in ${selection}; do
@@ -13463,7 +13592,7 @@ menu_add_remove_protocol() {
     local mode="" answer="" feat="" i
     local all_feats=(reality anytls hy2 cdn ss2022)
     local listed=()
-    printf '\n当前协议: %s\n\n' "$(protocols_display)"
+    printf '当前协议: %s\n\n' "$(protocols_display)"
     printf '  1) 增加协议\n\n'
     printf '  2) 删除协议\n\n'
     printf '  0) 返回\n\n'
@@ -13472,7 +13601,7 @@ menu_add_remove_protocol() {
     mode="$(normalize_number "${mode}")"
     case "${mode}" in
         1)
-            printf '\n已安装: %s\n\n' "$(protocols_display)"
+            printf '已安装: %s\n\n' "$(protocols_display)"
             for feat in "${all_feats[@]}"; do
                 feature_enabled "${feat}" || listed+=("${feat}")
             done
@@ -13487,13 +13616,13 @@ menu_add_remove_protocol() {
                 feature_enabled "${feat}" && listed+=("${feat}")
             done
             if [ "${#listed[@]}" -eq 0 ]; then
-                printf '\n没有已安装的协议可删除。\n\n'
+                printf '没有已安装的协议可删除。\n\n'
                 return 0
             fi
-            printf '\n可删除（彻底删除、无反悔）:\n\n'
+            printf '可删除（彻底删除、无反悔）:\n\n'
             ;;
         0|'') return 0 ;;
-        *) printf '\n输入不合法，请选 1/2/0。\n\n'; return 0 ;;
+        *) printf '输入不合法，请选 1/2/0。\n\n'; return 0 ;;
     esac
     for i in "${!listed[@]}"; do
         printf '  %d) %s\n\n' "$((i + 1))" "$(menu_protocol_label "${listed[${i}]}")"
@@ -13504,10 +13633,10 @@ menu_add_remove_protocol() {
     answer="$(printf '%s' "${answer}" | tr -d '[:space:]')"
     case "${answer}" in
         0|'') return 0 ;;
-        *[!0-9]*) printf '\n请输入列表编号。\n\n'; return 0 ;;
+        *[!0-9]*) printf '请输入列表编号。\n\n'; return 0 ;;
     esac
     if [ "$((10#${answer}))" -lt 1 ] || [ "$((10#${answer}))" -gt "${#listed[@]}" ]; then
-        printf '\n编号超出范围（1-%d）。\n\n' "${#listed[@]}"
+        printf '编号超出范围（1-%d）。\n\n' "${#listed[@]}"
         return 0
     fi
     feat="${listed[$((10#${answer} - 1))]}"
@@ -13525,7 +13654,6 @@ menu_modify() {
                 || { log "状态文件已变化/版本不兼容，请退出后重新运行 singbox。"; return 0; }
         fi
         cat <<'EOF'
-
 修改:
 
   1) 增删协议
@@ -13564,10 +13692,10 @@ EOF
                     ob_names+=("${ob_name}")
                 done
                 if [ "${#ob_names[@]}" -gt 0 ]; then
-                    printf '中转出站:\n'
+                    printf '中转出站:\n\n'
                     local ob_i
                     for ob_i in "${!ob_names[@]}"; do
-                        printf '\n- [%s]\n' "${ob_names[${ob_i}]}"
+                        printf -- '- [%s]\n\n' "${ob_names[${ob_i}]}"
                     done
                 fi
                 cat <<'EOF'
@@ -13597,15 +13725,15 @@ EOF
                             menu_run cmd_add_outbound "${PROMPT_OB_NAME}" \
                                 "${PROMPT_OB_FILE}"
                         else
-                            printf '已跳过添加出站。\n'
+                            printf '已跳过添加出站。\n\n'
                         fi
                         ;;
                     2|3|4)
                         if [ "${#ob_names[@]}" -eq 0 ]; then
-                            printf '还没有中转出站，先选 1 添加。\n'
+                            printf '还没有中转出站，先选 1 添加。\n\n'
                             continue
                         fi
-                        printf '\n输入出站名（0 返回）: '
+                        printf '输入出站名（0 返回）: '
                         prompt_read name || continue
                         case "${name}" in ''|0) continue ;; esac
                         local ob_found=0
@@ -13613,7 +13741,7 @@ EOF
                             [ "${ob_name}" = "${name}" ] && ob_found=1
                         done
                         if [ "${ob_found}" -ne 1 ]; then
-                            printf '没有这个出站: %s\n' "${name}"
+                            printf '没有这个出站: %s\n\n' "${name}"
                             continue
                         fi
                         case "${answer}" in
@@ -13621,14 +13749,14 @@ EOF
                                 if prompt_one_outbound "${name}"; then
                                     menu_run cmd_edit_outbound "${name}" "${PROMPT_OB_FILE}"
                                 else
-                                    printf '已跳过编辑出站。\n'
+                                    printf '已跳过编辑出站。\n\n'
                                 fi ;;
                             3) menu_run cmd_remove_outbound "${name}" ;;
                             4) menu_run cmd_set_binding "${name}" ;;
                         esac
                         ;;
                     0|'') ;;
-                    *) printf '输入不合法，请输入 1-4。\n' ;;
+                    *) printf '输入不合法，请输入 1-4。\n\n' ;;
                 esac
                 ;;
             3)
@@ -13636,12 +13764,12 @@ EOF
                     "${CFG_PORT}" "${CFG_ANYTLS_PORT}"
                 prompt_read answer || continue
                 if [ "${answer}" = "1" ]; then
-                    printf '\n新主端口（0 返回）: '
+                    printf '新主端口（0 返回）: '
                     prompt_read answer || continue
                     [ -n "${answer}" ] && [ "${answer}" != "0" ] \
                         && menu_run cmd_set_port "${answer}"
                 elif [ "${answer}" = "2" ]; then
-                    printf '\n新 AnyTLS 端口（0 返回）: '
+                    printf '新 AnyTLS 端口（0 返回）: '
                     prompt_read answer || continue
                     [ -n "${answer}" ] && [ "${answer}" != "0" ] \
                         && menu_run cmd_set_anytls_port "${answer}"
@@ -13652,19 +13780,19 @@ EOF
                     "${CFG_CDN_ORIGIN_PORT:-未启用}" "${CFG_CDN_PREFERRED_DOMAIN}"
                 prompt_read answer || continue
                 if [ "${answer}" = "1" ]; then
-                    printf '\n新回源端口（任意未占用，random 随机，0 返回）: '
+                    printf '新回源端口（任意未占用，random 随机，0 返回）: '
                     prompt_read answer || continue
                     [ -n "${answer}" ] && [ "${answer}" != "0" ] \
                         && menu_run cmd_set_cdn_origin_port "${answer}"
                 elif [ "${answer}" = "2" ]; then
-                    printf '\n新优选域名（当前 %s，0 返回）: ' "${CFG_CDN_PREFERRED_DOMAIN}"
+                    printf '新优选域名（当前 %s，0 返回）: ' "${CFG_CDN_PREFERRED_DOMAIN}"
                     prompt_read answer || continue
                     [ -n "${answer}" ] && [ "${answer}" != "0" ] \
                         && menu_run cmd_set_cdn_preferred_domain "${answer}"
                 fi
                 ;;
             5)
-                printf '\n新 Reality 域名（当前 %s，完整域名，0 返回）: ' "${CFG_REALITY_TARGET:-未启用}"
+                printf '新 Reality 域名（当前 %s，完整域名，0 返回）: ' "${CFG_REALITY_TARGET:-未启用}"
                 prompt_read answer || continue
                 [ -n "${answer}" ] && [ "${answer}" != "0" ] \
                     && menu_run cmd_set_reality_domain "${answer}"
@@ -13677,7 +13805,7 @@ EOF
                     1|camo) answer="camo" ;;
                     2|cdn) answer="cdn" ;;
                     0|'') continue ;;
-                    *) printf '输入不合法。\n'; continue ;;
+                    *) printf '输入不合法。\n\n'; continue ;;
                 esac
                 local prefix="" zone="" default_prefix=""
                 if [ "${answer}" = "camo" ]; then
@@ -13689,19 +13817,19 @@ EOF
                 fi
                 if [ -n "${default_prefix}" ]; then
                     if [ "${answer}" = "cdn" ]; then
-                        printf '\n新前缀（只输前缀，回车=随机 %s，0 返回）: ' \
+                        printf '新前缀（只输前缀，回车=随机 %s，0 返回）: ' \
                             "${default_prefix}"
                     else
-                        printf '\n新前缀（只输前缀，回车=%s，0 返回）: ' \
+                        printf '新前缀（只输前缀，回车=%s，0 返回）: ' \
                             "${default_prefix}"
                     fi
                 else
-                    printf '\n新前缀（只输前缀，0 返回）: '
+                    printf '新前缀（只输前缀，0 返回）: '
                 fi
                 prompt_read prefix || continue
                 [ -n "${prefix}" ] || prefix="${default_prefix}"
                 [ -n "${prefix}" ] && [ "${prefix}" != "0" ] || continue
-                printf '\n新主域名（回车不换）: '
+                printf '新主域名（回车不换）: '
                 prompt_read zone || continue
                 menu_run cmd_set_domain "${answer}" "${prefix}" "${zone}"
                 ;;
@@ -13718,7 +13846,7 @@ EOF
                 if [ "${answer}" != "0" ]; then
                     local reset_ob=""
                     if [ "${answer:-all}" != "cdn-path" ]; then
-                        printf '\n出站名（回车 = 全部出站 + 共享密钥轮换；填名 = 只重置该出站）: '
+                        printf '出站名（回车 = 全部出站 + 共享密钥轮换；填名 = 只重置该出站）: '
                         prompt_read reset_ob || continue
                     fi
                     if [ -n "${reset_ob}" ]; then
@@ -13731,7 +13859,7 @@ EOF
             9) menu_set_node_name_prefix || true ;;
             10) menu_warp || true ;;
             0|'') return 0 ;;
-            *) printf '输入不合法，请重选。\n' ;;
+            *) printf '输入不合法，请重选。\n\n' ;;
         esac
         [ -f "${ENV_PATH}" ] || return 0
         read_env_file soft 2>/dev/null || return 0
@@ -13748,7 +13876,7 @@ menu_installed() {
         fi
         # 首页只留简短一行（版本+协议），完整状态汇总点
         # 「查看脚本设置/状态」再显示，不进菜单就刷一大段。
-        printf '\nsingbox-lite %s，协议: %s\n\n' \
+        printf 'singbox-lite %s，协议: %s\n\n' \
             "${SCRIPT_VERSION}" "$(protocols_display)"
         cat <<'EOF'
   1) 查看现有节点
@@ -13785,9 +13913,9 @@ EOF
             5) doctor_run || true ;;
             6) test_nodes_run || true ;;
             7) menu_logs || true ;;
-            8) printf '\n'; status_summary ;;
+            8) status_summary ;;
             0|'') return 0 ;;
-            *) printf '输入不合法，请重选。\n' ;;
+            *) printf '输入不合法，请重选。\n\n' ;;
         esac
         [ -f "${ENV_PATH}" ] || return 0
         read_env_file soft 2>/dev/null || return 0
@@ -13798,7 +13926,6 @@ menu_partial() {
     warn "检测到残缺安装（状态文件/二进制/服务缺一部分）。"
     while :; do
         cat <<'EOF'
-
   1) 修复（按保存状态补完）
 
   2) 卸载清理（清干净后重新安装）
@@ -13816,7 +13943,7 @@ EOF
             2) menu_run cmd_uninstall
                has_partial_install || return 0 ;;
             0|'') return 0 ;;
-            *) printf '输入不合法，请重选。\n' ;;
+            *) printf '输入不合法，请重选。\n\n' ;;
         esac
     done
 }
@@ -14203,6 +14330,7 @@ main() {
         # 菜单空闲不持运行锁（不挡 DDNS/续期定时器），
         # menu_run/menu_update 动作时取锁；未安装直接进安装
         # 流程属动作，全程持锁。
+        printf '\n'
         case "$(install_state)" in
             installed) menu_installed ;;
             partial) menu_partial ;;

@@ -13,7 +13,7 @@ Origin Rule 与 ACME DNS-01 证书。一台入口机可同时跑多个协议；
 
 本项目主要由 Muse AI 协助设计、编写与测试，需求与取舍由作者决定。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.7.3（RC3）
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.7.4（RC3）
 - 支持：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
 - **必须有域名**（Cloudflare 托管）：无域名无法使用本脚本，
   没有无域名中转入口；中转机同样全功能安装、任选协议作中转
@@ -45,7 +45,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
    不再问是否用不同域名；分开主域名则分开签证书，互不
    出现在对方 SAN 里。只有伪装、CDN 两个子域名，没有节点域名。
 5. Reality 域名完整输入；端口即时查占用/冲突。
-6. 节点名前缀选项式：`1` 自动「国家-公司首词」（如 `SG-ZENIX`，
+6. 节点名前缀选项式：`1` 自动「国旗+国家-公司首词」
+   （如 `🇸🇬SG-ZENIX`，查不到国家不加国旗；
    用公网 IP 查 ipapi.co / ipinfo.io，查不到回退 ASN/主机名）、
    `2` 自定义、`3` 无前缀，回车默认 `1`。
 7. 问是否有自定义出站：没有全部 `direct`；有则逐条输节点链接或
@@ -53,6 +54,9 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
 8. 问是否启用 WARP 分流（默认不启用，见下）。
 9. 确认汇总（可返回修改）→ 执行安装，失败自动回滚。
    WARP 注册在二进制就位后，失败不阻断，`singbox warp rebuild` 重试。
+   安装过程只显示关键步骤与结果（acme 签发详情、下载进度收起，
+   失败时才显示错误详情）；交互安装完成后直接进入查看节点
+   选项（链接 / Clash YAML / 返回），不用再运行 `singbox` 选择。
 
 非交互安装（环境变量 + 参数，缺项一次性列全）：
 
@@ -209,6 +213,8 @@ singbox warp status
   Token 随状态删除、重装需重新准备）与全量 `--full`（连证书/
   备份/acme 数据一起删）。可选删 DNS/规则、恢复 Zone SSL、
   删脚本防火墙规则；不删系统 nginx 包。状态版本损坏也能容错卸载。
+  Cloudflare 侧清干净时完成提示不再提手动清理；确有未删/未恢复
+  项时才具体列出需手动清理的项。
 - 证书 SAN 精确相等、非自签、30 天内不过期则复用不重签；
   安装扫描备份池提示复用。DDNS/续期定时器自动运行，
   状态摘要可见；续期逐组核对注册/SAN/剩余天数。
@@ -242,7 +248,10 @@ v2.7.1 双机测试小修：更新架构警告只在旧架构迁移时提示、
 v2.7.2 状态机小修：改伪装主域名同步主域名、安装返回修改清旧
 CDN 残留、删 CDN 留证书后再删伪装不误清主域名、非交互
 enable cdn 随机前缀。
-v2.7.3 修 bash <(curl ...) 进程替换安装自拷贝失败（pipe 无法 stat，改重新下载），本地测试全过。本地测试：`bash test/run-tests.sh`（单元/mock）、
+v2.7.3 修 bash <(curl ...) 进程替换安装自拷贝失败（pipe 无法 stat，改重新下载），本地测试全过。
+v2.7.4 输出美观：提示/菜单/节点池空行统一，交互安装完成直达
+查看节点，自动前缀带国旗（链接 fragment 百分号编码、YAML 名称
+双引号转义），acme/下载详细输出收起、失败才显示；卸载 CF 清干净不提手动清理。本地测试：`bash test/run-tests.sh`（单元/mock）、
 `bash test/integration-local.sh`（本地 nginx + sing-box 集成）。
 仍需验证：全量卸载、改 CF API、IPv6 实机、生产部署。
 是否转正式版待作者确认。
