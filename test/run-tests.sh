@@ -4070,9 +4070,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.7.1"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.7.1' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.7.1" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.7.2"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.7.2' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.7.2" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -6358,6 +6358,141 @@ if grep -q "绑定 %s）\\\\n\\\\n" "${SCRIPT_DIR}/install.sh" \
     && grep -q "健康自检（只读）\\\\n\\\\n" "${SCRIPT_DIR}/install.sh"; then
     ok "v2.7.1 出站页空行/存量无域名注明/doctor标题空行"
 else bad "v2.7.1 空行与存量注明"; fi
+
+# ---- v2.7.2 状态机/边界小修 ----
+# 1) 未启用 CDN 时 set-domain camo 换主域名同步 CFG_ZONE，
+# 不误入分主域名（探针/上行/证书组都走新主域名）
+CFG_FEATURES="reality,camo"
+CFG_ZONE="a.com"; CFG_CAMO_ZONE="a.com"; CFG_SEPARATE_CAMO_ZONE=0
+CFG_CAMO_PREFIX="www"; CFG_CAMO_DOMAIN="www.a.com"
+CFG_CDN_PREFIX=""; CFG_CDN_DOMAIN=""; CFG_CDN_ORIGIN_PORT=""
+CFG_CDN_RETAINED=0; CFG_TOKEN="test-token-272"
+CFG_REALITY_TARGET="www.debian.org"; CFG_PORT=443
+CFG_PUBLIC_IPV4="203.0.113.10"; CFG_PUBLIC_IPV6="2001:db8::10"
+CFG_PUBLIC_IPV4_SOURCE="manual"; CFG_PUBLIC_IPV6_SOURCE="manual"
+write_env_file
+rm -f "${TMP}/v272-setdomain.capture" "${TMP}/v272-setdomain.upsert" \
+    "${TMP}/v272-setdomain.check" "${TMP}/v272-setdomain.delete" \
+    "${TMP}/v272-setdomain.groups"
+if ( ensure_cf_for_feature() { CFG_ZONE_ID="zone-${CFG_ZONE}"; CFG_CAMO_ZONE_ID="zone-${CFG_CAMO_ZONE}"; }
+     cf_check_dns_conflicts() { printf '%s %s\n' "$1" "$2" >> "${TMP}/v272-setdomain.check"; }
+     cf_upsert_domain_ips() { printf '%s %s\n' "$1" "$2" >> "${TMP}/v272-setdomain.upsert"; }
+     cf_ensure_ssl_strict_for_proxied() { :; }
+     ensure_acme() { :; }
+     issue_certs() { cert_groups >> "${TMP}/v272-setdomain.groups"; }
+     cert_reusable() { return 0; }
+     begin_change() { :; }
+     install_traps() { :; }
+     finish_change() { printf '%s|%s|%s\n' "${CFG_ZONE}" "${CFG_CAMO_ZONE}" "${CFG_SEPARATE_CAMO_ZONE}" > "${TMP}/v272-setdomain.capture"; }
+     cleanup_stale_acme_registrations() { :; }
+     offer_test_nodes() { :; }
+     print_client_info() { :; }
+     cf_zone_id_for() { printf 'zone-%s' "$1"; }
+     cf_delete_domain_records() { printf '%s %s\n' "$1" "$2" >> "${TMP}/v272-setdomain.delete"; }
+     ASSUME_YES=1 cmd_set_domain camo blog b.com ) >"${TMP}/v272-setdomain.log" 2>&1 \
+    && grep -qx 'b.com|b.com|0' "${TMP}/v272-setdomain.capture" \
+    && grep -qx 'zone-b.com blog.b.com' "${TMP}/v272-setdomain.check" \
+    && grep -qx 'zone-b.com blog.b.com' "${TMP}/v272-setdomain.upsert" \
+    && grep -qx 'zone-a.com www.a.com' "${TMP}/v272-setdomain.delete" \
+    && grep -q '^main|blog\.b\.com|' "${TMP}/v272-setdomain.groups"; then
+    ok "v2.7.2 set-domain camo换主域名同步CFG_ZONE不误判分主域名"
+else bad "v2.7.2 set-domain camo换主域名: capture=$(cat "${TMP}/v272-setdomain.capture" 2>/dev/null) log=$(cat "${TMP}/v272-setdomain.log" 2>/dev/null)"; fi
+# 2A) 汇总页返回改伪装主域名（未选 CDN）：CFG_ZONE 同步新伪装主域名
+CFG_FEATURES="reality,camo"
+CFG_ZONE="a.com"; CFG_ZONE_ID="zone-a"; CFG_CAMO_ZONE="b.com"
+CFG_CAMO_PREFIX="blog"; CFG_CAMO_DOMAIN="blog.b.com"
+CFG_CDN_PREFIX=""; CFG_CDN_DOMAIN=""; CFG_CDN_ORIGIN_PORT=""
+CFG_CDN_RETAINED=0; CFG_TOKEN="test-token-272"
+CFG_REALITY_TARGET="www.debian.org"; CFG_PORT=443
+CFG_PUBLIC_IPV4="203.0.113.10"; CFG_PUBLIC_IPV6="2001:db8::10"
+if collect_selected_domains >"${TMP}/v272-collect-a.log" 2>&1 <<<"" \
+    && [ "${CFG_ZONE}" = "b.com" ] && [ -z "${CFG_ZONE_ID}" ] \
+    && [ "${CFG_SEPARATE_CAMO_ZONE}" = "0" ] \
+    && [ "${CFG_CAMO_DOMAIN}" = "blog.b.com" ]; then
+    ok "v2.7.2 安装返回改伪装主域名同步CFG_ZONE"
+else bad "v2.7.2 collect改伪装主域名: zone=${CFG_ZONE} id=${CFG_ZONE_ID} sep=${CFG_SEPARATE_CAMO_ZONE} log=$(cat "${TMP}/v272-collect-a.log" 2>/dev/null)"; fi
+# 2B) 汇总页返回去掉 CDN：旧 CFG_CDN_* 与旧 zone id 清空
+CFG_FEATURES="reality,camo"
+CFG_ZONE="a.com"; CFG_ZONE_ID="zone-a"; CFG_CAMO_ZONE="a.com"
+CFG_CAMO_PREFIX="www"; CFG_CAMO_DOMAIN="www.a.com"
+CFG_CDN_PREFIX="cdn"; CFG_CDN_DOMAIN="cdn.a.com"
+CFG_CDN_ORIGIN_PORT=23456; CFG_CDN_RETAINED=1
+CFG_TOKEN="test-token-272"; CFG_REALITY_TARGET="www.debian.org"
+CFG_PORT=443; CFG_PUBLIC_IPV4="203.0.113.10"; CFG_PUBLIC_IPV6="2001:db8::10"
+if collect_selected_domains >"${TMP}/v272-collect-b.log" 2>&1 <<<"" \
+    && [ -z "${CFG_CDN_PREFIX}" ] && [ -z "${CFG_CDN_DOMAIN}" ] \
+    && [ -z "${CFG_CDN_ORIGIN_PORT}" ] && [ "${CFG_CDN_RETAINED}" = "0" ] \
+    && [ "${CFG_ZONE}" = "a.com" ] && [ -z "${CFG_ZONE_ID}" ]; then
+    ok "v2.7.2 安装返回去掉CDN清旧CDN残留"
+else bad "v2.7.2 collect去掉CDN: prefix=${CFG_CDN_PREFIX} domain=${CFG_CDN_DOMAIN} origin=${CFG_CDN_ORIGIN_PORT} zone=${CFG_ZONE} log=$(cat "${TMP}/v272-collect-b.log" 2>/dev/null)"; fi
+# 3) disable cdn 留证书后再 disable camo：purge 不清 CFG_ZONE
+# （needs_cf_cert 仍真，DDNS 不在空 zone 处持续失败）；无保留时照清
+CFG_FEATURES="reality"
+CFG_ZONE="example.com"; CFG_ZONE_ID="zone-id"; CFG_CAMO_ZONE="example.com"
+CFG_CDN_DOMAIN="cdn.example.com"; CFG_CDN_RETAINED=1
+purge_feature_state camo
+V272_PURGE_OK=0
+if [ "${CFG_ZONE}" = "example.com" ] && [ "${CFG_ZONE_ID}" = "zone-id" ] \
+    && [ -z "${CFG_CAMO_ZONE}" ] && needs_cf_cert; then
+    CFG_ZONE="example.com"; CFG_ZONE_ID="zone-id"
+    CFG_CAMO_ZONE="example.com"; CFG_CDN_DOMAIN=""; CFG_CDN_RETAINED=0
+    purge_feature_state camo
+    [ -z "${CFG_ZONE}" ] && [ -z "${CFG_ZONE_ID}" ] && V272_PURGE_OK=1
+fi
+if [ "${V272_PURGE_OK}" -eq 1 ]; then
+    ok "v2.7.2 删CDN留证书后删camo不清CFG_ZONE"
+else bad "v2.7.2 purge camo保留zone: zone=${CFG_ZONE} id=${CFG_ZONE_ID}"; fi
+# 4) 非交互 enable cdn --yes 未给前缀/域名随机生成（同 install）
+CFG_FEATURES="reality,camo"
+CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.com"; CFG_SEPARATE_CAMO_ZONE=0
+CFG_CAMO_PREFIX="www"; CFG_CAMO_DOMAIN="www.example.com"
+CFG_CDN_PREFIX=""; CFG_CDN_DOMAIN=""; CFG_CDN_ORIGIN_PORT=23456
+CFG_CDN_RETAINED=0; CFG_TOKEN="test-token-272"
+CFG_REALITY_TARGET="www.debian.org"; CFG_PORT=443
+CFG_PUBLIC_IPV4="203.0.113.10"; CFG_PUBLIC_IPV6="2001:db8::10"
+CFG_PUBLIC_IPV4_SOURCE="manual"; CFG_PUBLIC_IPV6_SOURCE="manual"
+write_env_file
+: > "${TMP}/v272-empty.env"
+rm -f "${TMP}/v272-enable.capture"
+if ( unset CDN_PREFIX CDN_DOMAIN CAMO_PREFIX CAMO_DOMAIN CDN_ORIGIN_PORT
+     CLI_CDN_ORIGIN_PORT=""
+     SINGBOX_ENV_FILE="${TMP}/v272-empty.env"
+     ensure_cf_for_feature() { CFG_ZONE_ID="zone-${CFG_ZONE}"; }
+     enable_new_listener_checks() { :; }
+     cf_check_dns_conflicts() { :; }
+     cert_reissue_needed() { return 1; }
+     begin_change() { :; }
+     install_traps() { :; }
+     ensure_apt_deps() { :; }
+     prepare_secrets() { :; }
+     cf_upsert_domain_ips() { :; }
+     cf_set_cdn_rules() { :; }
+     cf_ensure_ssl_strict_for_proxied() { :; }
+     ensure_acme() { :; }
+     issue_certs() { :; }
+     prompt_new_feature_bindings() { :; }
+     finish_change() { printf '%s|%s\n' "${CFG_CDN_PREFIX}" "${CFG_CDN_DOMAIN}" > "${TMP}/v272-enable.capture"; }
+     print_client_info() { :; }
+     firewall_reminder() { :; }
+     ASSUME_YES=1 cmd_enable cdn ) >"${TMP}/v272-enable.log" 2>&1 \
+    && grep -Eq '^cdn[0-9a-f]{8}\|cdn[0-9a-f]{8}\.example\.com$' "${TMP}/v272-enable.capture" \
+    && grep -q 'CDN 前缀随机生成' "${TMP}/v272-enable.log"; then
+    ok "v2.7.2 非交互enable cdn自动随机前缀"
+else bad "v2.7.2 enable cdn随机前缀: capture=$(cat "${TMP}/v272-enable.capture" 2>/dev/null) log=$(cat "${TMP}/v272-enable.log" 2>/dev/null)"; fi
+# 5) warp 两处字面换行改回 \n 转义（静态断言）
+V272_INSTALL="${SCRIPT_DIR}/install.sh" python3 - <<'PYEOF' && ok "v2.7.2 warp字面换行改回反斜杠n" || bad "v2.7.2 warp换行转义"
+import os
+s = open(os.environ["V272_INSTALL"]).read()
+warp = s[s.index("warp_register_api_once()"):s.index("warp_register_api()")]
+menu = s[s.index("menu_warp()"):s.index("cert_groups()")]
+assert 'header = "CF-Client-Version: %s"\\n' in warp
+assert 'header = "Content-Type: application/json"\\n' in warp
+assert "tr '\\n' ';'" in warp
+assert "printf '\\n'" in menu
+assert "输入不合法，请重选。\\n" in menu
+assert "printf '\n'" not in warp + menu
+assert "tr '\n'" not in warp
+PYEOF
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]

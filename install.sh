@@ -36,7 +36,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.7.1"
+SCRIPT_VERSION="2.7.2"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -5211,14 +5211,10 @@ warp_register_api_once() {
     chmod 600 "${tmp_cfg}" "${tmp_body}"
     printf '%s' "${body}" > "${tmp_body}"
     {
-        printf 'header = "CF-Client-Version: %s"
-' "${client_version}"
-        printf 'header = "User-Agent: %s"
-' "${user_agent}"
-        printf 'header = "Content-Type: application/json"
-'
-        printf 'header = "Accept: application/json"
-'
+        printf 'header = "CF-Client-Version: %s"\n' "${client_version}"
+        printf 'header = "User-Agent: %s"\n' "${user_agent}"
+        printf 'header = "Content-Type: application/json"\n'
+        printf 'header = "Accept: application/json"\n'
     } > "${tmp_cfg}"
     if [ -n "${SINGBOX_WARP_API_BASE:-${WARP_API_BASE:-}}" ]; then
         base_url="${SINGBOX_WARP_API_BASE:-${WARP_API_BASE}}"
@@ -5245,8 +5241,7 @@ warp_register_api_once() {
             local err
             err="$(printf '%s' "${response}" \
                 | jq -r '.errors[]? | "\(.code // ""): \(.message // "")"' \
-                    2>/dev/null | head -n 2 | tr '
-' ';' || true)"
+                    2>/dev/null | head -n 2 | tr '\n' ';' || true)"
             printf 'WARP 注册被拒绝（HTTP %s，客户端版本 %s%s）。' \
                 "${http_code}" "${client_version}" "${err:+，${err}}" >&2
             # 版本相关拒绝：429（不像官方客户端）/404（接口路径淘汰）/
@@ -5661,8 +5656,7 @@ cmd_warp() {
 
 menu_warp() {
     while :; do
-        printf '
-'
+        printf '\n'
         warp_status_text
         cat <<'EOF'
 
@@ -5687,8 +5681,7 @@ EOF
             3) menu_run cmd_warp_rebuild ;;
             4) menu_run cmd_warp_disable ;;
             0|'') return 0 ;;
-            *) printf '输入不合法，请重选。
-' ;;
+            *) printf '输入不合法，请重选。\n' ;;
         esac
         [ -f "${ENV_PATH}" ] || return 0
         read_env_file soft 2>/dev/null || return 0
@@ -9404,7 +9397,13 @@ collect_camo_domain() {
     CFG_CAMO_DOMAIN=""
     CFG_CAMO_ZONE="$(choose_zone "伪装站 " "${CFG_CAMO_ZONE}")" || return 1
     CFG_CAMO_ZONE_ID=""
-    [ -n "${CFG_ZONE}" ] || CFG_ZONE="${CFG_CAMO_ZONE}"
+    if ! feature_enabled cdn; then
+        # 未选 CDN 时主域名就是伪装主域名：汇总页返回改伪装
+        # 主域名须同步 CFG_ZONE，不能残留旧值误判分主域名。
+        CFG_ZONE="${CFG_CAMO_ZONE}"; CFG_ZONE_ID=""
+    elif [ -z "${CFG_ZONE}" ]; then
+        CFG_ZONE="${CFG_CAMO_ZONE}"
+    fi
     derive_domains
     return 0
 }
@@ -9413,6 +9412,13 @@ collect_selected_domains() {
     # 选完节点协议后按需收集：选了 CDN 才建 CDN 域名+证书
     # （选 CDN 主域名默认同伪装主域名+前缀回车随机），不选
     # 不建、不留垃圾数据；选了 Reality 才问 Reality 域名。
+    if ! feature_enabled cdn; then
+        # 汇总页返回修改去掉 CDN / 改伪装主域名后，旧 CDN
+        # 域名与旧主域名不得残留干扰冲突校验与落盘清理。
+        CFG_CDN_PREFIX=""; CFG_CDN_DOMAIN=""; CFG_CDN_ORIGIN_PORT=""
+        CFG_CDN_RETAINED=0
+        CFG_ZONE="${CFG_CAMO_ZONE}"; CFG_ZONE_ID=""
+    fi
     while :; do
         if feature_enabled cdn; then
             CFG_ZONE="$(choose_zone "CDN " "${CFG_ZONE:-${CFG_CAMO_ZONE}}")" || return 1
@@ -11309,9 +11315,11 @@ purge_feature_state() {
             CFG_CAMO_COMPANY=""; CFG_CAMO_THEME=""
             CFG_CAMO_NEWS_DAYS=""; CFG_CAMO_UPTIME=""
             CFG_CAMO_EMPLOYEES=""; CFG_CAMO_OFFICES=""; CFG_CAMO_EXT=""
-            if ! feature_enabled cdn; then
-                # 无 CDN 时主域名只是为伪装站选的，一并清；
-                # 有 CDN 时主域名归 CDN 保留。
+            if ! feature_enabled cdn && ! cdn_domain_retained; then
+                # 无 CDN 且无保留 CDN 证书时主域名只是为伪装站
+                # 选的，一并清；有 CDN / 保留证书时主域名归
+                # CDN 保留（needs_cf_cert 仍真，DDNS/续期要用，
+                # 清空会导致 DDNS 每轮在空 zone 处失败）。
                 CFG_ZONE=""; CFG_ZONE_ID=""
             fi
             CFG_CAMO_ZONE=""; CFG_CAMO_ZONE_ID=""
@@ -11491,6 +11499,13 @@ cmd_enable() {
             ensure_camo_identity
             CFG_CAMO_PREFIX="$(camo_company_prefix)"
             log "伪装站公司 ${CFG_CAMO_COMPANY}，伪装前缀默认 ${CFG_CAMO_PREFIX}（未给 CAMO_PREFIX）。"
+        fi
+        # 非交互 enable cdn 未给 CDN_PREFIX/CDN_DOMAIN：与
+        # install 同口径随机生成前缀，不掉到域名校验报错。
+        if [ "${feature}" = "cdn" ] && [ -z "${CFG_CDN_DOMAIN}" ] \
+            && [ -z "${CFG_CDN_PREFIX}" ]; then
+            CFG_CDN_PREFIX="$(random_cdn_prefix "${CFG_ZONE}")"
+            log "CDN 前缀随机生成: ${CFG_CDN_PREFIX}（未给 CDN_PREFIX/CDN_DOMAIN）。"
         fi
     fi
     if [ "${feature}" = "anytls" ]; then
@@ -12085,7 +12100,14 @@ cmd_set_domain() {
         camo)
             CFG_CAMO_PREFIX="${prefix}"; CFG_CAMO_DOMAIN=""
             CFG_CAMO_ZONE="${zone}"; CFG_CAMO_ZONE_ID=""
-            if [ "${zone}" != "${CFG_ZONE}" ]; then
+            if ! feature_enabled cdn && ! cdn_domain_retained; then
+                # 未启用 CDN 且无保留 CDN 证书时主域名就是伪装
+                # 主域名：换主域名须同步 CFG_ZONE，否则误入分
+                # 主域名模式（旧 zone 继续被探针/DDNS 查询、新
+                # 证书写 camo-cert.pem、旧 cert.pem 残留）。
+                CFG_ZONE="${zone}"; CFG_ZONE_ID=""
+                CFG_SEPARATE_CAMO_ZONE=0
+            elif [ "${zone}" != "${CFG_ZONE}" ]; then
                 CFG_SEPARATE_CAMO_ZONE=1
             else
                 CFG_SEPARATE_CAMO_ZONE=0

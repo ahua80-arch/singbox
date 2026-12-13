@@ -5,9 +5,15 @@ Origin Rule 与 ACME DNS-01 证书。一台入口机可同时跑多个协议；
 `direct` 始终绑全部协议，中转出站绑定了入站才生成对应节点
 （不绑只存储，不做协议 × 出站全展开），用哪个节点就是哪个出站。
 
+能做的都尽量做，只为降低 VPS 被封的概率：默认 443 端口对外
+提供内容完整的伪装站，域名、证书与站内公司身份彼此一致，
+主动探测看到的只是一个正常的企业内部门户；AnyTLS 独立端口
+也用伪装域名证书，像公司网站的其他服务；即使 IP 被封，
+启用 CDN 节点还能兜底。
+
 本项目主要由 Muse AI 协助设计、编写与测试，需求与取舍由作者决定。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.7.1（RC3）
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.7.2（RC3）
 - 支持：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
 - **必须有域名**（Cloudflare 托管）：无域名无法使用本脚本，
   没有无域名中转入口；中转机同样全功能安装、任选协议作中转
@@ -229,8 +235,10 @@ v2.7.0 定版（必须有域名、删 install-relay、CDN 选了才建、
 v2.7.0 后 doctor/test-nodes 全过、增加 SS2022 成功、菜单增删
 拆分/出站列表/空行正常。
 v2.7.1 双机测试小修：更新架构警告只在旧架构迁移时提示、
-菜单/出站页/doctor 空行与文案统一、存量无域名安装状态注明，
-本地 705 项测试全过。本地测试：`bash test/run-tests.sh`（单元/mock）、
+菜单/出站页/doctor 空行与文案统一、存量无域名安装状态注明。
+v2.7.2 状态机小修：改伪装主域名同步主域名、安装返回修改清旧
+CDN 残留、删 CDN 留证书后再删伪装不误清主域名、非交互
+enable cdn 随机前缀，本地 711 项测试全过。本地测试：`bash test/run-tests.sh`（单元/mock）、
 `bash test/integration-local.sh`（本地 nginx + sing-box 集成）。
 仍需验证：全量卸载、改 CF API、IPv6 实机、生产部署。
 是否转正式版待作者确认。
