@@ -4070,9 +4070,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.7.2"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.7.2' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.7.2" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.7.3"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.7.3' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.7.3" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -6493,6 +6493,21 @@ assert "输入不合法，请重选。\\n" in menu
 assert "printf '\n'" not in warp + menu
 assert "tr '\n'" not in warp
 PYEOF
+
+# ---- v2.7.3 进程替换自拷贝 ----
+mkdir -p "${TMP}/v273/opt" "${TMP}/v273/bin" "${TMP}/v273/tmp"
+if ( exec -a /dev/fd/63 bash -c '
+        source "$1"
+        OPT_DIR="$2"; SHORTCUT_PATH="$3"; TMP_DIR="$4"
+        export SINGBOX_LITE_UPDATE_URL="file://$1" SINGBOX_LITE_ALLOW_FILE_UPDATE=1
+        install_self_script
+     ' _ "${SCRIPT_DIR}/install.sh" "${TMP}/v273/opt" "${TMP}/v273/bin/singbox" "${TMP}/v273/tmp" ) \
+    >"${TMP}/v273.log" 2>&1 \
+    && cmp -s "${SCRIPT_DIR}/install.sh" "${TMP}/v273/opt/install.sh" \
+    && [ "$(stat -c %a "${TMP}/v273/opt/install.sh")" = "700" ] \
+    && [ "$(readlink "${TMP}/v273/bin/singbox")" = "${TMP}/v273/opt/install.sh" ]; then
+    ok "v2.7.3 进程替换pipe自拷贝重新下载安装"
+else bad "v2.7.3 pipe自拷贝: $(cat "${TMP}/v273.log" 2>/dev/null)"; fi
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]

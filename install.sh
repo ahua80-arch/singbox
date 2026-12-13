@@ -36,7 +36,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.7.2"
+SCRIPT_VERSION="2.7.3"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -5873,6 +5873,26 @@ download_script_update() {
     printf '%s' "${new_version}"
 }
 
+install_self_script() {
+    # 自拷贝到 ${OPT_DIR}/install.sh。bash <(curl ...) 进程替换时
+    # $0 是 /dev/fd/63 之类 pipe，readlink -f 得到 /proc/<pid>/fd/pipe:[...]
+    # 且内容已被 bash 消费，install/cp 都 stat 失败。此时从更新源
+    # 重新下载同一脚本（版本校验不降级）再安装。
+    local self_path
+    self_path="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
+    if [ "${self_path}" = "${OPT_DIR}/install.sh" ]; then
+        chmod 0700 "${OPT_DIR}/install.sh"
+    elif [ -f "${self_path}" ]; then
+        install -m 0700 "${self_path}" "${OPT_DIR}/install.sh"
+    else
+        log "经管道/进程替换运行，重新下载脚本安装到 ${OPT_DIR}/install.sh ..."
+        local tmp_self="${TMP_DIR:-/tmp}/install-self.sh"
+        download_script_update "${tmp_self}" >/dev/null
+        install -m 0700 "${tmp_self}" "${OPT_DIR}/install.sh"
+    fi
+    ln -sfn "${OPT_DIR}/install.sh" "${SHORTCUT_PATH}"
+}
+
 # ---------- 配置生成 ----------
 
 users_json_for() {
@@ -10024,14 +10044,7 @@ cmd_install() {
     mkdir -p "${UNIT_DIR}" "${PREFIX}/run" "$(dirname "${SHORTCUT_PATH}")"
     ensure_dir_perms
     install -m 0755 "${TMP_DIR}/sing-box" "${BIN_PATH}"
-    local self_path
-    self_path="$(readlink -f "$0")"
-    if [ "${self_path}" != "${OPT_DIR}/install.sh" ]; then
-        install -m 0700 "${self_path}" "${OPT_DIR}/install.sh"
-    else
-        chmod 0700 "${OPT_DIR}/install.sh"
-    fi
-    ln -sfn "${OPT_DIR}/install.sh" "${SHORTCUT_PATH}"
+    install_self_script
 
     if needs_cf_cert; then
         ensure_acme
@@ -13032,14 +13045,7 @@ cmd_repair() {
         download_singbox "${arch}" "${BIN_PATH}"
         CFG_VERSION="${DOWNLOADED_VERSION}"
     fi
-    local self_path
-    self_path="$(readlink -f "$0")"
-    if [ "${self_path}" != "${OPT_DIR}/install.sh" ]; then
-        install -m 0700 "${self_path}" "${OPT_DIR}/install.sh"
-    else
-        chmod 0700 "${OPT_DIR}/install.sh"
-    fi
-    ln -sfn "${OPT_DIR}/install.sh" "${SHORTCUT_PATH}"
+    install_self_script
     prepare_secrets "${BIN_PATH}"
     if needs_cf_cert; then
         # 逐证书组校验（含独立伪装证书）：缺失/过期/SAN 不覆盖/

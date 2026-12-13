@@ -13,7 +13,7 @@ Origin Rule 与 ACME DNS-01 证书。一台入口机可同时跑多个协议；
 
 本项目主要由 Muse AI 协助设计、编写与测试，需求与取舍由作者决定。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.7.2（RC3）
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.7.3（RC3）
 - 支持：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
 - **必须有域名**（Cloudflare 托管）：无域名无法使用本脚本，
   没有无域名中转入口；中转机同样全功能安装、任选协议作中转
@@ -241,7 +241,8 @@ v2.7.1 双机测试小修：更新架构警告只在旧架构迁移时提示、
 菜单/出站页/doctor 空行与文案统一、存量无域名安装状态注明。
 v2.7.2 状态机小修：改伪装主域名同步主域名、安装返回修改清旧
 CDN 残留、删 CDN 留证书后再删伪装不误清主域名、非交互
-enable cdn 随机前缀，本地 711 项测试全过。本地测试：`bash test/run-tests.sh`（单元/mock）、
+enable cdn 随机前缀。
+v2.7.3 修 bash <(curl ...) 进程替换安装自拷贝失败（pipe 无法 stat，改重新下载），本地测试全过。本地测试：`bash test/run-tests.sh`（单元/mock）、
 `bash test/integration-local.sh`（本地 nginx + sing-box 集成）。
 仍需验证：全量卸载、改 CF API、IPv6 实机、生产部署。
 是否转正式版待作者确认。
