@@ -7,8 +7,10 @@ Origin Rule 与 ACME DNS-01 证书。一台入口机可同时跑多个协议；
 
 本项目主要由 Muse AI 协助设计、编写与测试，需求与取舍由作者决定。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.6.3（RC2）
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.7.0（RC2）
 - 支持：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
+- **必须有域名**（Cloudflare 托管）：无域名无法使用本脚本，
+  没有无域名中转入口；中转机同样全功能安装、任选协议作中转
 - 不使用 Docker、不带面板；装好后用快捷命令 `singbox` 管理
 - 模型是要么安装、要么卸载：没有备份/恢复、订阅、流量统计、
   多用户、二维码与系统调优（BBR 等不在本脚本功能内）
@@ -22,20 +24,17 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
 交互流程（未安装时）：
 
 1. 预检系统 / 架构 / root / 磁盘 / 时钟 / 基础依赖（缺失询问 apt 安装）。
-2. 先选协议：多选，**默认全不选**，至少选一个（只选伪装站
-   不算）；选 AnyTLS / Hy2 自动带伪装站。各阶段输 `0` 或
-   Ctrl-D 取消。
-3. 按需问 Cloudflare API Token（隐藏输入）：只选 Reality /
-   SS2022 时不问 API、不问伪装域名；选了 AnyTLS / Hy2 才问
-   API + 伪装域名（提示用作 TLS）；选了 CDN 才问 CDN 域名。
-   增删协议添加时同理按需。
-4. 先定伪装 TLS：问伪装域名名字（回车默认公司名首词小写，
-   如 `harborlight`，也可自输）→选伪装主域名；选协议时选了
-   CDN 才问 CDN 域名（没选不问，增删协议添加 CDN 时同理），选
-   CDN 主域名（默认同伪装主域名）+前缀（回车随机生成且不与
-   本机已有域名重复，也可自输）。不再问是否用不同域名；
-   分开主域名则分开签证书，互不出现在对方 SAN 里。只有
-   伪装、CDN 两个子域名，没有节点域名。
+2. 先输 Cloudflare API Token（隐藏输入）：Token 无效或 Token
+   下没有可用域名直接提示无法继续。各阶段输 `0` 或 Ctrl-D 取消。
+3. 统一建伪装站 + nginx：先定伪装 TLS，问伪装域名名字
+   （回车默认公司名首词小写，如 `harborlight`，也可自输，
+   提示同时用作 AnyTLS/Hy2 的 TLS）→选伪装主域名。
+4. 再选节点协议：多选，**默认全不选**，至少选一个。选了
+   CDN 才建 CDN 域名+证书（选 CDN 主域名，默认同伪装主域名，
+   +前缀回车随机生成且不与本机已有域名重复，也可自输），
+   不选不建、不留垃圾数据；增删协议添加 CDN 时同理。
+   不再问是否用不同域名；分开主域名则分开签证书，互不
+   出现在对方 SAN 里。只有伪装、CDN 两个子域名，没有节点域名。
 5. Reality 域名完整输入；端口即时查占用/冲突。
 6. 节点名前缀选项式：`1` 自动「国家-公司首词」（如 `SG-ZENIX`，
    用公网 IP 查 ipapi.co / ipinfo.io，查不到回退 ASN/主机名）、
@@ -78,7 +77,7 @@ bash install.sh install --yes \
 ```
 
 - 查看节点默认只出链接（每条空一行）；YAML 用 `singbox show yaml`，
-  全量 `singbox show all`。中转 outbound JSON 只在纯中转机显示。
+  全量 `singbox show all`。中转 outbound JSON 在启用 SS2022 时显示。
 - 修改：增删协议（先选增加/删除，增加只列未安装并提示已安装、
   删除只列已安装；伪装站不是协议、不进增删列表，随 AnyTLS/Hy2
   自动存在，协议行只注明「含伪装站」）、出站管理与绑定、
@@ -100,7 +99,7 @@ bash install.sh install --yes \
 | AnyTLS | 伪装域名正规证书，sing-box 直连 | AnyTLS 端口 TCP（默认 8443） |
 | Hysteria2 | UDP，Salamander 混淆默认开，masquerade 伪装站 | 主端口同号 UDP（默认 443） |
 | CDN | VLESS + WS + TLS，经 Cloudflare 橙云回源 | 客户端 443，回源端口任意 |
-| SS2022 | 入口机可启用；中转站只装它 | 随机 20000–59999，可自定义 |
+| SS2022 | 入口机可启用；也可作中转入站 | 随机 20000–59999，可自定义 |
 | 伪装站 | 英文公司内部门户多页网站 | 主端口 TCP（SNI 分流） |
 
 主端口(默认 443)由 nginx SNI 分流：Reality 域名 → Reality；
@@ -135,11 +134,12 @@ Full (Strict) 并记录原值、卸载可恢复；这是 Zone 级设置）；
 - 节点地址用本机 IPv4/IPv6（名称带 `-v4`/`-v6`），SNI/Host 为域名，
   链式代理无 DNS 问题；CDN 例外用优选域名。IP 变化后重新导入。
 
-中转站部署（同一脚本，只装 SS2022，无需域名/Token）：
+中转站部署（同一脚本全功能安装、必须有域名，任选协议作
+中转入站，如 Hy2/SS2022，不必死磕 SS）：
 
 ```bash
-bash install.sh install-relay --yes
-singbox show outbound   # 在中转机看 outbound JSON
+bash install.sh install --yes --with hy2,ss2022  # 示例，域名/Token 同上
+singbox show outbound   # 启用 SS2022 时看 outbound JSON；其它协议用节点链接
 # 入口机导入：
 singbox add-outbound relay-hk /root/relay-hk.json --yes
 singbox set-binding relay-hk anytls,hy2 --yes
@@ -185,8 +185,9 @@ singbox warp status
   重新添加全新凭据须重新导入；伪装站随 AnyTLS/Hy2 自动存在、
   不单独增删，删 AnyTLS/Hy2 等协议不连带删伪装站/证书/DNS
   （只在卸载或明确操作时才清）；最后一个协议只能卸载。
-  CDN 域名数据与伪装站同等保留：删 CDN 节点不连带删其
-  域名/DNS/Origin Rule/证书，保留以备重建。
+  删 CDN 节点同步删 CDN 域名 DNS 与 Origin/Cache 规则，
+  但证书与证书域名保留复用；下次添加 CDN 时提示直接
+  使用该证书域名（也可改用新域名）。
 - 改伪装/CDN 域名：确认前明示老站脚本内数据及 Cloudflare
   上旧数据（旧 DNS 记录、旧证书登记，CDN 换 zone 另含旧规则）
   一并删除、无反悔；先建新 DNS、签新证书并确认生效、
@@ -222,8 +223,9 @@ singbox warp status
 已实机测试（RC2）：双机节点（入口全节点 + 中转 SS2022，
 AnyTLS 经中转出口正确）、客户端导入五协议可用、misub 导入可用、
 免费 WARP 分流出口正确（direct 走 WARP、中转不走）、
-doctor/test-nodes 正常、普通卸载+重装清理干净、无域名
-Reality+SS2022。本地测试：`bash test/run-tests.sh`（单元/mock）、
+doctor/test-nodes 正常、普通卸载+重装清理干净。
+v2.7.0 定版（必须有域名、删 install-relay、CDN 选了才建、
+删 CDN 同步删 DNS/规则留证书复用）本地测试通过，待实机复验。本地测试：`bash test/run-tests.sh`（单元/mock）、
 `bash test/integration-local.sh`（本地 nginx + sing-box 集成）。
 仍需验证：全量卸载、改 CF API、IPv6 实机、生产部署。
 是否转正式版待作者确认。

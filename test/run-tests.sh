@@ -109,7 +109,7 @@ check "选协议+camo 通过" validate_feature_selection "anytls,camo"
 
 # ---- load_input：前缀、任意 CDN 回源端口、缺参数报错 ----
 cat > "${TMP}/.env" <<'EOF'
-CLOUDFLARE_TOKEN=test-token-dummy
+CLOUDFLARE_TOKEN=testtoken123
 ZONE_NAME=Example.COM
 CAMO_PREFIX=www
 CDN_PREFIX=cdn
@@ -131,7 +131,7 @@ SINGBOX_ENV_FILE="${TMP}/.env" load_input
 [ "${CFG_HY2_OBFS}" = "1" ] && ok "Hy2 混淆默认开" || bad "Hy2 混淆默认开"
 # 分主域名
 cat > "${TMP}/sep.env" <<'EOF'
-CLOUDFLARE_TOKEN=test-token-dummy
+CLOUDFLARE_TOKEN=testtoken123
 ZONE_NAME=example.com
 CAMO_ZONE_NAME=example.org
 CAMO_PREFIX=www
@@ -142,7 +142,7 @@ EOF
     && [ "${CFG_SEPARATE_CAMO_ZONE}" = "1" ] ) \
     && ok "load_input 伪装分主域名" || bad "load_input 伪装分主域名"
 # 缺 FEATURES 报错（默认全不选）
-printf 'CLOUDFLARE_TOKEN=test-token-dummy\n' > "${TMP}/nofeat.env"
+printf 'CLOUDFLARE_TOKEN=testtoken123\n' > "${TMP}/nofeat.env"
 if (SINGBOX_ENV_FILE="${TMP}/nofeat.env" load_input) >/dev/null 2>&1; then
     bad "缺 FEATURES 应报错"
 else
@@ -163,12 +163,18 @@ else
     ok "reality 缺域名报错"
 fi
 printf 'FEATURES=ss2022\n' > "${TMP}/relay.env"
+if (SINGBOX_ENV_FILE="${TMP}/relay.env" load_input) >/dev/null 2>&1; then
+    bad "ss2022 无域名应无法继续"
+else
+    ok "ss2022 无域名无法继续（必须有域名）"
+fi
+printf 'CLOUDFLARE_TOKEN=testtoken123\nZONE_NAME=example.com\nCAMO_PREFIX=www\nFEATURES=ss2022\n' > "${TMP}/relay.env"
 ( SINGBOX_ENV_FILE="${TMP}/relay.env" load_input \
-    && [ "${CFG_FEATURES}" = "ss2022" ] ) \
-    && ok "ss2022 单装无需 CF/域名" || bad "ss2022 单装无需 CF/域名"
+    && [ "${CFG_FEATURES}" = "ss2022,camo" ] ) \
+    && ok "ss2022 有域名统一带伪装" || bad "ss2022 有域名统一带伪装"
 # Reality 与自有域名冲突（大小写/尾点）
 cat > "${TMP}/clash.env" <<'EOF'
-CLOUDFLARE_TOKEN=test-token-dummy
+CLOUDFLARE_TOKEN=testtoken123
 ZONE_NAME=example.com
 CAMO_PREFIX=www
 FEATURES=reality,anytls
@@ -299,8 +305,8 @@ if printf '%s' "${YAML_INFO}" | grep -qE '^(vless|anytls|hysteria2|ss)://'; then
 else
     ok "yaml 模式不含节点链接"
 fi
-print_client_info outbound | grep -q '不是纯中转机' \
-    && ok "入口机不显示中转 JSON" || bad "入口机不显示中转 JSON"
+print_client_info outbound | grep -q '未启用 SS2022' \
+    && ok "未启用SS2022不显示中转 JSON" || bad "未启用SS2022不显示中转 JSON"
 ALL_INFO="$(print_client_info all)"
 printf '%s' "${ALL_INFO}" | grep -q 'proxies:' \
     && printf '%s' "${ALL_INFO}" | grep -q 'vless://' \
@@ -867,7 +873,7 @@ write_env_file
 
 # ---- 交互：选协议默认全不选后重选、绑定多选、选 zone ----
 CFG_FEATURES=""
-printf '\n1 2 6\n' > "${TMP}/menu-input.txt"
+printf '\n1 2\n' > "${TMP}/menu-input.txt"
 prompt_features_interactive < "${TMP}/menu-input.txt" > "${TMP}/menu-out.txt" 2>&1
 [ "${CFG_FEATURES}" = "reality,anytls,camo" ] \
     && ok "交互选协议（空选重问）" || bad "交互选协议: ${CFG_FEATURES}"
@@ -1797,7 +1803,7 @@ CFG_NODE_NAME_PREFIX="${AUTO_OUT}"
 [ "$(node_name AnyTLS direct v4)" = "my-vps-01-AnyTLS-direct-v4" ] \
     && ok "node_name 带自动前缀" || bad "node_name 自动前缀"
 # load_input：CLI 自定义覆盖 / none 无前缀 / 未给标记待自动生成
-printf 'FEATURES=ss2022\n' > "${TMP}/prefix.env"
+printf 'CLOUDFLARE_TOKEN=testtoken123\nZONE_NAME=example.com\nCAMO_PREFIX=www\nFEATURES=ss2022\n' > "${TMP}/prefix.env"
 ( CLI_NODE_NAME_PREFIX="HK-01"; CLI_NODE_NAME_PREFIX_SET=1
   unset NODE_NAME_PREFIX
   SINGBOX_ENV_FILE="${TMP}/prefix.env" load_input
@@ -1814,7 +1820,7 @@ printf 'FEATURES=ss2022\n' > "${TMP}/prefix.env"
   [ -z "${CFG_NODE_NAME_PREFIX}" ] && [ "${CFG_NODE_NAME_PREFIX_SET}" = "0" ] ) \
     && ok "load_input 未给前缀待自动生成" || bad "load_input 未给前缀"
 ( unset NODE_NAME_PREFIX
-  printf 'FEATURES=ss2022\nNODE_NAME_PREFIX=none\n' > "${TMP}/prefix2.env"
+  printf 'CLOUDFLARE_TOKEN=testtoken123\nZONE_NAME=example.com\nCAMO_PREFIX=www\nFEATURES=ss2022\nNODE_NAME_PREFIX=none\n' > "${TMP}/prefix2.env"
   CLI_NODE_NAME_PREFIX_SET=0
   SINGBOX_ENV_FILE="${TMP}/prefix2.env" load_input
   [ -z "${CFG_NODE_NAME_PREFIX}" ] && [ "${CFG_NODE_NAME_PREFIX_SET}" = "1" ] ) \
@@ -1976,14 +1982,14 @@ if [ "$(bindings_display direct)" = "reality,anytls,hy2,cdn" ] \
     ok "v2.6.3 残留绑定清理且出站列表非菜单编号"
 else bad "v2.6.3 残留绑定: direct=$(bindings_display direct) stale=$(cred_field relay-stale bindings) stale2=$(cred_field relay-stale2 bindings)"; fi
 rm -f "${CREDENTIALS_DIR}/relay-stale.json" "${CREDENTIALS_DIR}/relay-stale2.json"
-# v2.6.3 安装域名顺序：伪装名字→伪装主域名→问CDN→CDN主域名默认同伪装
-if grep -q '选了 CDN 才问 CDN 域名' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '只选 reality/ss2022 不问 API' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '伪装域名用作 AnyTLS/Hy2 的 TLS' "${SCRIPT_DIR}/install.sh" \
-    && ! grep -q '伪装站和 CDN 用同一主域名' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '先问伪装域名名字' "${SCRIPT_DIR}/install.sh"; then
-    ok "v2.6.3 安装先定伪装TLS选CDN才问CDN域名"
-else bad "v2.6.3 安装域名流程"; fi
+# v2.7.0 安装顺序：先输API→统一伪装→选协议→选CDN才建CDN域名
+if grep -q '本脚本必须有域名（Cloudflare 托管）：先输入 Cloudflare API' "${SCRIPT_DIR}/install.sh" \
+    && grep -q 'collect_camo_domain || return 1' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '选了 CDN 才建 CDN 域名+证书' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '伪装域名同时用作 AnyTLS/Hy2 的 TLS' "${SCRIPT_DIR}/install.sh" \
+    && ! grep -q '只选 reality/ss2022 不问 API' "${SCRIPT_DIR}/install.sh"; then
+    ok "v2.7.0 安装先API统一伪装选CDN才建CDN域名"
+else bad "v2.7.0 安装域名流程"; fi
 prompt_camo_prefix example.com <<<"portal" 2>/dev/null
 [ "${CFG_CAMO_PREFIX}" = "portal" ] \
     && [ "${CFG_CAMO_COMPANY}" = "Harborlight Technologies" ] \
@@ -2138,6 +2144,9 @@ WARP_KP="$(gen_wg_keypair /nonexistent)"
 
 # load_input WARP 非交互输入
 cat > "${TMP}/warp.env" <<'EOF'
+CLOUDFLARE_TOKEN=testtoken123
+ZONE_NAME=example.com
+CAMO_PREFIX=www
 FEATURES=ss2022
 WARP_MODE=free
 WARP_DOMAINS=*.openai.com,example.org
@@ -2733,7 +2742,7 @@ for bad_args in \
     "install --delete-dns" \
     "uninstall --with reality" \
     "update-all --all" \
-    "install-relay --with ss2022" \
+    "install-relay" \
     "warp status --yes" \
     "warp enable --warp free" \
     "enable --yes" \
@@ -2877,8 +2886,9 @@ apply_cli_install_defaults
 reset_cfg
 WITH_FEATURES="ss2022"; CLI_PORT=""; CLI_ANYTLS_PORT=""
 apply_cli_install_defaults
-if [ "${INSTALL_FEATURES_PRESET}" -eq 1 ] && ! needs_cf_cert; then
-    ok "--with ss2022预选且不用证书（跳过Token）"
+if [ "${INSTALL_FEATURES_PRESET}" -eq 1 ] && needs_cf_cert \
+    && [ "${CFG_FEATURES}" = "ss2022,camo" ]; then
+    ok "--with ss2022预选统一伪装需域名"
 else
     bad "--with ss2022预选"
 fi
@@ -2890,13 +2900,13 @@ PREVAL_RC=$?
 if [ "${PREVAL_RC}" -ne 0 ] \
     && printf '%s' "${PREVAL_OUT}" | grep -q 'CLOUDFLARE_TOKEN' \
     && printf '%s' "${PREVAL_OUT}" | grep -q 'ZONE_NAME' \
-    && printf '%s' "${PREVAL_OUT}" | grep -q 'CDN_PREFIX'; then
+    && ! printf '%s' "${PREVAL_OUT}" | grep -q 'CDN_PREFIX'; then
     ok "非交互预校验一次性列全缺失"
 else
     bad "非交互预校验列全: rc=${PREVAL_RC} ${PREVAL_OUT}"
 fi
 cat > "${TMP}/preval.env" <<'EOF'
-CLOUDFLARE_TOKEN=test-token-dummy
+CLOUDFLARE_TOKEN=testtoken123
 ZONE_NAME=example.com
 CAMO_PREFIX=www
 EOF
@@ -4060,9 +4070,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.6.3"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.6.3' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.6.3" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.7.0"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.7.0' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.7.0" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -5679,7 +5689,7 @@ else bad "v2.5.6 前缀纯分隔符判定"; fi
 V256_INSTALL="${SCRIPT_DIR}/install.sh" python3 - <<'PYEOF' && ok "v2.5.6 交互探IP/升级重写/原子回滚/journal逐条" || bad "v2.5.6 静态断言"
 import os
 s = open(os.environ["V256_INSTALL"]).read()
-collect = s[s.index("collect_install_domains()"):s.index("install_probe_and_dns_check()")]
+collect = s[s.index("collect_selected_domains()"):s.index("install_probe_and_dns_check()")]
 assert collect.index("detect_public_ipv4") < collect.index("reality_target_error")
 assert 'CFG_PUBLIC_IPV4_SOURCE="auto"' in collect
 upd = s[s.index("cmd_update_singbox()"):s.index("migrate_state()")]
@@ -5732,7 +5742,7 @@ exit 0
 MOCKACME257
 chmod +x "${ACME_HOME}/acme.sh"
 
-# 1a) 同主域名合并证书删 cdn：CDN 域名数据保留，合并证书
+# 1a) 同主域名合并证书删 cdn：同步删DNS/规则，证书域名保留，合并证书
 # 与注册不动，续期继续覆盖两域名
 CFG_FEATURES="anytls,cdn,camo"
 CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.com"; CFG_SEPARATE_CAMO_ZONE=0
@@ -5761,7 +5771,7 @@ if (ASSUME_YES=1 cmd_disable cdn) >"${TMP}/v257-disable-cdn.log" 2>&1; then
         && [ "$(cert_sans "${CERT_PATH}" | tr '\n' ',')" = "www257.example.com,cdn257.example.com," ] \
         && acme_registration_matches "www257.example.com,cdn257.example.com" "${CERT_PATH}" "${KEY_PATH}" \
         && (cmd_renew_cert) >>"${TMP}/v257-disable-cdn.log" 2>&1; then
-        ok "v2.6.3 删cdn保留域名/证书/注册+续期"
+        ok "v2.7.0 删cdn同步删DNS/规则且保留证书域名/注册+续期"
     else bad "v2.5.7 删cdn证书: feat=${CFG_FEATURES} sans=$(cert_sans "${CERT_PATH}" | tr '\n' ',') log=$(cat "${TMP}/v257-disable-cdn.log")"; fi
 else bad "v2.5.7 删cdn应成功: $(cat "${TMP}/v257-disable-cdn.log")"; fi
 
@@ -6097,7 +6107,7 @@ if cf_probe_zone zone123 0 >/dev/null 2>&1; then
     if [ "${V259_MARKER}" = "0" ] && [ "${V259_USER}" = "1" ] \
         && grep -q 'local probe_name="_singbox-lite-probe"' "${SCRIPT_DIR}/install.sh" \
         && awk '/^cmd_install\(\)/,/^}/' "${SCRIPT_DIR}/install.sh" \
-            | grep -q 'cf_cleanup_probe_records "${CFG_ZONE_ID}" 1'; then
+            | grep 'cf_cleanup_probe_records "${CFG_ZONE_ID}" 1' >/dev/null; then
         ok "v2.5.9固定探针名探针前与安装结束清理残留"
     else bad "v2.5.9探针清理: marker=${V259_MARKER} user=${V259_USER}"; fi
 else bad "v2.5.9 cf_probe_zone应通过: ${CF_MISSING_PERMISSIONS}"; fi
@@ -6254,6 +6264,85 @@ if grep -q '只放行 CF IP 段\|只放行 Cloudflare\|不要全网放行' "${SC
 else
     ok "v2.6.0 无提示只放行CF IP段文案"
 fi
+
+
+# ---- v2.7.0 定版：必须有域名 / 删 relay / CDN 选了才建 / 删CDN留证书 ----
+[ "$(normalize_install_features 'reality,ss2022')" = "reality,ss2022,camo" ] \
+    && [ "$(normalize_install_features 'cdn')" = "cdn,camo" ] \
+    && ok "v2.7.0 安装统一带伪装站" || bad "v2.7.0 安装统一伪装"
+if grep -q 'install-relay)' "${SCRIPT_DIR}/install.sh" \
+    || grep -q 'bash install.sh install-relay' "${SCRIPT_DIR}/README.md"; then
+    bad "v2.7.0 install-relay 入口未删干净"
+else
+    ok "v2.7.0 install-relay 入口已删除"
+fi
+# 非交互无 Token/无域名预校验明确无法继续；只选 reality 也要域名
+cat > "${TMP}/v270.env" <<'EOF'
+FEATURES=reality
+REALITY_DOMAIN=www.debian.org
+EOF
+V270_PRE="$(SINGBOX_ENV_FILE="${TMP}/v270.env" WITH_FEATURES="" \
+    install_prevalidate_noninteractive 2>&1)"; V270_RC=$?
+if [ "${V270_RC}" -ne 0 ] \
+    && printf '%s' "${V270_PRE}" | grep -q '必须有域名' \
+    && printf '%s' "${V270_PRE}" | grep -q 'CLOUDFLARE_TOKEN'; then
+    ok "v2.7.0 非交互无域名无法继续"
+else bad "v2.7.0 非交互无域名: rc=${V270_RC} ${V270_PRE}"; fi
+# 非交互选 CDN 未给前缀随机生成；不选 CDN 不生成 CDN 域名
+cat > "${TMP}/v270-cdn.env" <<'EOF'
+CLOUDFLARE_TOKEN=testtoken123
+ZONE_NAME=example.com
+CAMO_PREFIX=www
+FEATURES=cdn
+PUBLIC_IPV4=203.0.113.10
+EOF
+V270_CDN="$(SINGBOX_ENV_FILE="${TMP}/v270-cdn.env" WITH_FEATURES="" \
+    bash -c 'source "$1/install.sh"; load_input >/dev/null 2>&1; printf "%s|%s" "${CFG_FEATURES}" "${CFG_CDN_DOMAIN}"' _ "${SCRIPT_DIR}")"
+cat > "${TMP}/v270-nocdn.env" <<'EOF'
+CLOUDFLARE_TOKEN=testtoken123
+ZONE_NAME=example.com
+CAMO_PREFIX=www
+FEATURES=reality
+REALITY_DOMAIN=www.debian.org
+PUBLIC_IPV4=203.0.113.10
+EOF
+V270_NOCDN="$(SINGBOX_ENV_FILE="${TMP}/v270-nocdn.env" WITH_FEATURES="" \
+    bash -c 'source "$1/install.sh"; load_input >/dev/null 2>&1; printf "%s|%s" "${CFG_FEATURES}" "${CFG_CDN_DOMAIN}"' _ "${SCRIPT_DIR}")"
+if printf '%s' "${V270_CDN}" | grep -Eq '^cdn,camo\|cdn[0-9a-f]{8}\.example\.com$' \
+    && [ "${V270_NOCDN}" = "reality,camo|" ]; then
+    ok "v2.7.0 CDN选了才建域名不选不建"
+else bad "v2.7.0 CDN按需建: cdn=${V270_CDN} nocdn=${V270_NOCDN}"; fi
+# 删 CDN 同步删 DNS/规则、证书域名保留；重加提示复用
+CFG_FEATURES="anytls,cdn,camo"
+CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.com"; CFG_SEPARATE_CAMO_ZONE=0
+CFG_CAMO_PREFIX="www270"; CFG_CDN_PREFIX="cdn270"
+CFG_CAMO_DOMAIN="www270.example.com"; CFG_CDN_DOMAIN="cdn270.example.com"
+CFG_TOKEN="test-token-dummy"; CFG_PORT=443; CFG_ANYTLS_PORT=8443
+CFG_CDN_ORIGIN_PORT=23456; CFG_CDN_RETAINED=0
+gen_credentials direct all
+make_test_cert "${CERT_PATH}" "${KEY_PATH}" 365 www270.example.com \
+    www270.example.com,cdn270.example.com
+rm -f "${ENV_PATH}"
+write_env_file
+: > "${TMP}/v270-deleted.log"
+if ( cf_zone_id_for() { printf 'zone-id'; }
+     cf_delete_domain_records() { printf 'dns %s\n' "$2" >> "${TMP}/v270-deleted.log"; }
+     cf_remove_cdn_rules() { printf 'rules\n' >> "${TMP}/v270-deleted.log"; }
+     ASSUME_YES=1 cmd_disable cdn ) >"${TMP}/v270-disable.log" 2>&1; then
+    read_env_file
+    if grep -qx 'dns cdn270.example.com' "${TMP}/v270-deleted.log" \
+        && grep -qx 'rules' "${TMP}/v270-deleted.log" \
+        && [ "${CFG_CDN_RETAINED}" = "1" ] \
+        && [ "${CFG_CDN_DOMAIN}" = "cdn270.example.com" ] \
+        && grep -q '证书与证书域名 ${CFG_CDN_DOMAIN} 保留复用' "${SCRIPT_DIR}/install.sh"; then
+        ok "v2.7.0 删CDN同步删DNS/规则留证书域名"
+    else bad "v2.7.0 删CDN: deleted=$(cat "${TMP}/v270-deleted.log") retained=${CFG_CDN_RETAINED} domain=${CFG_CDN_DOMAIN} log=$(cat "${TMP}/v270-disable.log")"; fi
+else bad "v2.7.0 删CDN应成功: $(cat "${TMP}/v270-disable.log")"; fi
+if grep -q '检测到保留的 CDN 证书域名' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '直接使用这个域名' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '复用保留的 CDN 证书域名' "${SCRIPT_DIR}/install.sh"; then
+    ok "v2.7.0 重加CDN提示复用保留证书域名"
+else bad "v2.7.0 重加CDN复用提示"; fi
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]

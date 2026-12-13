@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # singbox-lite: 全二进制轻量版节点（sing-box + nginx），不用 Docker、不用面板。
 #
-# 五协议 + 伪装站，按需选装（默认一个都不选，至少选一个协议）：
+# 必须有域名（Cloudflare 托管）：安装先输 CF API，无效/无域名无法继续；
+# 有效后统一建伪装站 + nginx，再选节点协议（默认一个都不选，至少选一个；
+# CDN 选了才建其域名+证书，不选不建；无 install-relay 无域名入口，
+# 中转机同样全功能安装、任选协议作中转入站）：
 #   reality  VLESS+Reality，SNI 为用户输入的域名（不扫描、不验可用性）
 #   anytls   AnyTLS 独立 TCP 端口（默认 8443），TLS 用伪装域名+证书
 #   hy2      Hysteria2 UDP，TLS 用伪装域名+证书，Salamander 混淆默认开，
 #            masquerade 指向伪装站
 #   cdn      VLESS+WS 经 Cloudflare 橙云回源，任意回源端口 + Origin Rule，
 #            客户端统一显示优选域名 cf.877774.xyz:443
-#   ss2022   SS2022 多用户入站（入口机可启用，中转站只装它；随机端口 20000-59999）
+#   ss2022   SS2022 多用户入站（也可作中转入站；随机端口 20000-59999）
 #   camo     公司内部门户伪装站（登录框不收集、不传输任何输入）
 #
 # WARP 可选（默认关）：direct 用户访问指定域名改走 Cloudflare WARP
@@ -33,7 +36,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.6.3"
+SCRIPT_VERSION="2.7.0"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -653,6 +656,18 @@ normalize_features() {
     printf '%s' "${out}"
 }
 
+normalize_install_features() {
+    # 安装定版（v2.7.0）：必须有域名，伪装站 + nginx 统一建，
+    # 协议选择只决定节点；camo 恒带上（存量状态读取不走这里，
+    # 旧无伪装形态不被静默改写）。
+    local out
+    out="$(normalize_features "$1")"
+    case ",${out}," in
+        *",camo,"*) printf '%s' "${out}" ;;
+        *) printf '%s,camo' "${out}" ;;
+    esac
+}
+
 validate_feature_selection() {
     local f
     for f in ${PROTOCOL_FEATURES}; do
@@ -684,9 +699,9 @@ protocols_display() {
 }
 
 cdn_domain_retained() {
-    # 删 CDN 节点后域名数据保留（与伪装站同等重要）：DNS/
-    # Origin Rule/证书/续期/DDNS 保留以备重建，只有改 CDN
-    # 域名确认后才删老域名数据。标记落盘区分存量残留。
+    # 删 CDN 节点同步删 CDN 域名 DNS/Origin/Cache 规则，但
+    # 证书与证书域名保留复用（续期继续覆盖、DDNS 不重建 DNS）；
+    # 下次添加 CDN 时提示直接使用该证书域名。标记落盘。
     [ "${CFG_CDN_RETAINED:-0}" = "1" ] && [ -n "${CFG_CDN_DOMAIN:-}" ]
 }
 
@@ -2785,7 +2800,7 @@ validate_cfg_domains() {
     fi
     if needs_cf_cert; then
         [ -n "${CFG_TOKEN}" ] \
-            || die "所选功能 (${CFG_FEATURES}) 需要域名证书，缺少 CLOUDFLARE_TOKEN。Token 权限需 Zone Read + Zone DNS Edit（CDN 另需 Origin Rules Edit；Zone Settings Edit 与 Cache Rules Edit 可选，缺了只提示手动设置）。"
+            || die "本脚本必须有域名，缺少 CLOUDFLARE_TOKEN，无法继续。Token 权限需 Zone Read + Zone DNS Edit（CDN 另需 Origin Rules Edit；Zone Settings Edit 与 Cache Rules Edit 可选，缺了只提示手动设置）。"
         validate_cf_token "${CFG_TOKEN}" \
             || die "CLOUDFLARE_TOKEN 含非法字符（只允许字母/数字/._~-），请检查是否复制完整。"
         [ -n "${CFG_ZONE}" ] || die "缺少 ZONE_NAME（主域名，如 example.com；伪装分主域名时另给 CAMO_ZONE_NAME）。"
@@ -2914,12 +2929,17 @@ load_input() {
     esac
     local features_input="${WITH_FEATURES:-$(input_value FEATURES)}"
     [ -n "${features_input}" ] \
-        || die "缺少要安装的协议：用 --with reality,anytls,hy2,cdn,ss2022,camo 或 FEATURES 指定（默认一个都不选，至少选一个协议；只选 camo 不算）。"
-    CFG_FEATURES="$(normalize_features "${features_input}")"
+        || die "缺少要安装的节点协议：用 --with reality,anytls,hy2,cdn,ss2022 或 FEATURES 指定（默认一个都不选，至少选一个；伪装站+nginx 统一建）。"
+    CFG_FEATURES="$(normalize_install_features "${features_input}")"
     validate_feature_selection "${CFG_FEATURES}"
     if feature_enabled cdn; then
         local origin_spec="${CLI_CDN_ORIGIN_PORT:-$(input_value CDN_ORIGIN_PORT)}"
         CFG_CDN_ORIGIN_PORT="$(resolve_cdn_origin_port "${origin_spec}")" || return 1
+    fi
+    if feature_enabled cdn && [ -z "${CFG_CDN_PREFIX}" ] \
+        && [ -z "${CFG_CDN_DOMAIN}" ]; then
+        CFG_CDN_PREFIX="$(random_cdn_prefix "${CFG_ZONE}")"
+        log "CDN 前缀随机生成: ${CFG_CDN_PREFIX}（未给 CDN_PREFIX/CDN_DOMAIN）。"
     fi
     # 非交互未给伪装前缀/完整域名时：先抽伪装公司，前缀默认公司名
     # 首词小写（如 Harborlight Technologies -> harborlight），与伪装站
@@ -7371,14 +7391,14 @@ EOF
 - 地址用 IP、SNI 用域名，做链式代理时不用解析入口域名。
 EOF
     fi
-    # 中转 outbound JSON 只在纯中转机（只装 ss2022）显示，入口机不显示：
-    # 需要时到中转机上运行脚本查看，第三方中转去第三方处看。
+    # 中转 outbound JSON：本机启用 SS2022 即可显示（中转机
+    # 同样全功能安装，任选协议作中转；其它协议用节点链接导入）。
     local relay_only=0
-    [ "${CFG_FEATURES}" = "ss2022" ] && relay_only=1
+    feature_enabled ss2022 && relay_only=1
     if [ "${mode}" = "outbound" ] && [ "${relay_only}" -ne 1 ]; then
-        printf '\n本机不是纯中转机，不显示中转 outbound JSON（到中转机上运行脚本查看）。\n'
+        printf '\n本机未启用 SS2022，不显示中转 outbound JSON（其它协议用节点链接导入入口机）。\n'
     fi
-    if { [ "${mode}" = "outbound" ] || [ "${mode}" = "all" ] || [ "${mode}" = "links" ]; } \
+    if { [ "${mode}" = "outbound" ] || [ "${mode}" = "all" ]; } \
         && [ "${relay_only}" -eq 1 ]; then
         printf '\n--- 中转 outbound JSON（复制到入口机，add-outbound 时可选绑定节点，不绑则仅存储）---\n'
         for name in $(bound_outbounds_for ss2022); do
@@ -8648,8 +8668,8 @@ parse_cli_outbound_specs() {
 # ---------- 交互输入 ----------
 
 prompt_token_and_zones() {
-    # 输入 CF API：验证 -> 列域名。先选协议后按需调用：
-    # 只选 reality/ss2022 不问；anytls/hy2/cdn/camo 才问。
+    # 输入 CF API：验证 -> 列域名。脚本必须有域名，安装第一步
+    # 就问；Token 无效或 Token 下没有可用域名都明确提示无法继续。
     # 返回: 0 成功, 2 取消
     # （0/EOF/拒绝继续/重试超限），调用方按取消普通返回，不 die。
     local attempt=0
@@ -8663,7 +8683,7 @@ prompt_token_and_zones() {
         fi
         printf '\n'
         if [ -z "${token}" ]; then
-            warn "所选协议需要域名证书，请输入 Cloudflare API Token（0 返回）。"
+            warn "本脚本必须有域名：请输入 Cloudflare API Token（0 返回，无法继续安装）。"
             continue
         fi
         if [ "${token}" = "0" ]; then
@@ -8677,11 +8697,11 @@ prompt_token_and_zones() {
         CFG_TOKEN="${token}"
         local fail_reason=""
         if ! cf_verify_token; then
-            fail_reason="Token 验证失败：可能无效/过期，或缺 Zone Read 权限。"
+            fail_reason="Cloudflare API Token 无效（或过期/缺 Zone Read 权限），无法继续安装：本脚本必须有域名。"
         elif ! cf_list_zones >/dev/null; then
-            fail_reason="列出域名失败：Token 可能缺 Zone Read 权限。"
+            fail_reason="列出域名失败：Token 可能缺 Zone Read 权限，无法继续安装。"
         elif [ "$(printf '%s' "${CF_ZONES_JSON}" | jq 'length')" = "0" ]; then
-            fail_reason="该 Token 下没有可用域名（Zone Read 权限或域名托管有问题）。"
+            fail_reason="该 Token 下没有可用域名，无法继续安装：本脚本必须有域名，请先把域名托管到 Cloudflare 并给 Token Zone Read 权限。"
         else
             return 0
         fi
@@ -8819,7 +8839,7 @@ probe_selected_zones_or_retry() {
 prompt_features_interactive() {
     while :; do
         cat <<'EOF'
-选择要安装的协议（可多选，逗号或空格分隔；默认一个都不选）:
+选择要安装的节点协议（可多选，逗号或空格分隔；默认一个都不选；伪装站+nginx 已统一建，CDN 选了才建其域名+证书）:
 
   1) reality  VLESS+Reality（SNI 用你输入的域名，不扫描）
 
@@ -8829,18 +8849,16 @@ prompt_features_interactive() {
 
   4) cdn      VLESS+WS 套 Cloudflare CDN 回源
 
-  5) ss2022   SS2022 入站（入口机可启用；中转站只装它）
-
-  6) camo     伪装站（公司内部门户页）
+  5) ss2022   SS2022 入站（也可作中转入站）
 
   0) 返回
 
 EOF
         local answer="" picked="" token
         if [ -n "${CFG_FEATURES}" ]; then
-            printf '输入编号（如 1 2 3 6；回车保留当前 %s）: ' "${CFG_FEATURES}"
+            printf '输入编号（如 1 2 3；回车保留当前 %s）: ' "${CFG_FEATURES}"
         else
-            printf '输入编号（如 1 2 3 6）: '
+            printf '输入编号（如 1 2 3）: '
         fi
         prompt_read answer || return 1
         case "$(printf '%s' "${answer}" | tr -d '[:space:],')" in
@@ -8849,7 +8867,7 @@ EOF
                 if [ -n "${CFG_FEATURES}" ]; then
                     return 0
                 fi
-                printf '至少选一个协议（只选伪装站不算），请重新选择。\n'
+                printf '至少选一个节点协议，请重新选择。\n'
                 continue ;;
         esac
         local bad_token=""
@@ -8861,7 +8879,6 @@ EOF
                 3|hy2) picked="${picked:+${picked},}hy2" ;;
                 4|cdn) picked="${picked:+${picked},}cdn" ;;
                 5|ss2022) picked="${picked:+${picked},}ss2022" ;;
-                6|camo) picked="${picked:+${picked},}camo" ;;
                 *) bad_token="${bad_token:+${bad_token} }${token}" ;;
             esac
         done
@@ -8871,16 +8888,16 @@ EOF
             continue
         fi
         if [ -z "${picked}" ]; then
-            printf '至少选一个协议（只选伪装站不算），请重新选择。\n'
+            printf '至少选一个节点协议，请重新选择。\n'
             continue
         fi
-        CFG_FEATURES="$(normalize_features "${picked}")"
+        CFG_FEATURES="$(normalize_install_features "${picked}")"
         local has_proto=0 f
         for f in ${PROTOCOL_FEATURES}; do
             feature_enabled "${f}" && has_proto=1
         done
         if [ "${has_proto}" -ne 1 ]; then
-            printf '至少选一个协议（只选伪装站不算），请重新选择。\n'
+            printf '至少选一个节点协议，请重新选择。\n'
             continue
         fi
         return 0
@@ -9192,7 +9209,7 @@ apply_cli_install_defaults() {
     fi
     if [ -n "${WITH_FEATURES}" ]; then
         local normalized=""
-        if normalized="$(normalize_features "${WITH_FEATURES}" 2>/dev/null)" \
+        if normalized="$(normalize_install_features "${WITH_FEATURES}" 2>/dev/null)" \
             && (validate_feature_selection "${normalized}") 2>/dev/null; then
             CFG_FEATURES="${normalized}"
             INSTALL_FEATURES_PRESET=1
@@ -9375,22 +9392,25 @@ collect_install_ports() {
     done
 }
 
-collect_install_domains() {
-    # 顺序：先问伪装域名名字（默认公司名前缀）→选伪装主域名
-    # →选了 CDN 才问 CDN 域名：选 CDN 主域名（默认同伪装
-    # 主域名）+前缀（回车随机）。不再问是否用不同域名。
+collect_camo_domain() {
+    # 统一先定伪装 TLS（伪装站+nginx 恒建）：问伪装域名名字
+    # （默认公司名前缀）→选伪装主域名。伪装域名同时用作
+    # AnyTLS/Hy2 的 TLS（SNI 与证书）。
+    log "伪装站与 nginx 统一建；伪装域名同时用作 AnyTLS/Hy2 的 TLS（SNI 与证书），先定伪装 TLS。"
+    prompt_camo_prefix "${CFG_CAMO_ZONE}" || return 1
+    CFG_CAMO_DOMAIN=""
+    CFG_CAMO_ZONE="$(choose_zone "伪装站 " "${CFG_CAMO_ZONE}")" || return 1
+    CFG_CAMO_ZONE_ID=""
+    [ -n "${CFG_ZONE}" ] || CFG_ZONE="${CFG_CAMO_ZONE}"
+    derive_domains
+    return 0
+}
+
+collect_selected_domains() {
+    # 选完节点协议后按需收集：选了 CDN 才建 CDN 域名+证书
+    # （选 CDN 主域名默认同伪装主域名+前缀回车随机），不选
+    # 不建、不留垃圾数据；选了 Reality 才问 Reality 域名。
     while :; do
-        if feature_enabled camo; then
-            if feature_enabled anytls || feature_enabled hy2; then
-                log "伪装域名用作 AnyTLS/Hy2 的 TLS（SNI 与证书），先定伪装 TLS。"
-            fi
-            prompt_camo_prefix "${CFG_CAMO_ZONE}" || return 1
-            CFG_CAMO_DOMAIN=""
-            CFG_CAMO_ZONE="$(choose_zone "伪装站 " "${CFG_CAMO_ZONE}")" || return 1
-            CFG_CAMO_ZONE_ID=""
-        fi
-        # 先定伪装 TLS；选协议时选了 CDN 才问 CDN 域名，
-        # 没选 CDN 不问（增删协议添加 CDN 时同理走 enable）。
         if feature_enabled cdn; then
             CFG_ZONE="$(choose_zone "CDN " "${CFG_ZONE:-${CFG_CAMO_ZONE}}")" || return 1
             CFG_ZONE_ID=""
@@ -9458,6 +9478,13 @@ collect_install_domains() {
     return 0
 }
 
+collect_install_domains() {
+    # 汇总页返回修改域名时全量重问：伪装→CDN（选了才问）→Reality。
+    collect_camo_domain || return 1
+    collect_selected_domains || return 1
+    return 0
+}
+
 install_probe_and_dns_check() {
     needs_cf_cert || return 0
     probe_selected_zones_or_retry || return 1
@@ -9485,21 +9512,19 @@ interactive_install_input() {
         parse_cli_outbound_specs
         validate_pending_outbounds 0
     fi
-    # 1) 先选协议（默认全不选；--with 预选则跳过）
+    # 1) 必须有域名：先输 CF API，无效/无域名无法继续；
+    #    有效后统一建伪装站+nginx（先定伪装 TLS）。
+    log "本脚本必须有域名（Cloudflare 托管）：先输入 Cloudflare API，无效或没有可用域名将无法继续。"
+    local trc=0
+    prompt_token_and_zones || trc=$?
+    [ "${trc}" -eq 0 ] || return 1
+    collect_camo_domain || return 1
+    # 2) 再选节点协议（默认全不选；--with 预选则跳过）
     if [ "${INSTALL_FEATURES_PRESET}" -ne 1 ]; then
         prompt_features_interactive || return 1
     fi
-    # 2) 按需问 CF API：只选 reality/ss2022 不问 API、不问
-    #    伪装域名；anytls/hy2/cdn/camo 才问 API 并定域名。
-    if needs_cf_cert; then
-        local trc=0
-        prompt_token_and_zones || trc=$?
-        [ "${trc}" -eq 0 ] || return 1
-    else
-        log "所选功能 (${CFG_FEATURES}) 不需要域名证书，跳过 Cloudflare API 与伪装域名。"
-    fi
-    # 3) 域名前缀 / Reality / 端口（字段级校验，只问用到的）
-    collect_install_domains || return 1
+    # 3) 选了 CDN 才建 CDN 域名+证书，不选不建；Reality 按需问
+    collect_selected_domains || return 1
     collect_install_ports || return 1
     # 节点名前缀（--node-name-prefix 已给则跳过）
     if [ "${CFG_NODE_NAME_PREFIX_SET}" -ne 1 ]; then
@@ -9527,7 +9552,7 @@ print_install_summary() {
     feature_enabled anytls && log "  AnyTLS: TCP ${CFG_ANYTLS_PORT} 独立端口，TLS SNI=${CFG_CAMO_DOMAIN}（伪装域名证书）"
     feature_enabled hy2 && log "  Hysteria2: UDP ${CFG_PORT}（正规证书，混淆 $([ "${CFG_HY2_OBFS}" = "1" ] && printf '开' || printf '关')）"
     feature_enabled cdn && log "  CDN: ${CFG_CDN_DOMAIN} 橙云回源端口 ${CFG_CDN_ORIGIN_PORT}，客户端 ${CFG_CDN_PREFERRED_DOMAIN}:443"
-    feature_enabled ss2022 && log "  SS2022: TCP+UDP ${CFG_SS_PORT:-随机}（入口机可启用，中转站只装它）"
+    feature_enabled ss2022 && log "  SS2022: TCP+UDP ${CFG_SS_PORT:-随机}（也可作中转入站）"
     feature_enabled camo && log "  伪装站: https://${CFG_CAMO_DOMAIN}/（${CFG_CAMO_COMPANY:-公司}内部门户页，前缀 ${CFG_CAMO_PREFIX}）"
     needs_cf_cert && log "  主域名: ${CFG_ZONE}；伪装主域名: ${CFG_CAMO_ZONE}$(separate_camo_cert && printf '（证书分开签）')"
     if feature_enabled camo; then
@@ -9575,13 +9600,7 @@ EOF
         case "${choice}" in
             1)
                 prompt_features_interactive || continue
-                if needs_cf_cert && [ -z "${CFG_TOKEN}" ]; then
-                    log "所选功能需要域名证书，补输入 Cloudflare API。"
-                    local trc=0
-                    prompt_token_and_zones || trc=$?
-                    [ "${trc}" -eq 0 ] || continue
-                fi
-                collect_install_domains || continue
+                collect_selected_domains || continue
                 collect_install_ports || continue
                 install_probe_and_dns_check || continue
                 ;;
@@ -9648,11 +9667,11 @@ install_prevalidate_noninteractive() {
     local features_input="${WITH_FEATURES:-$(input_value FEATURES)}"
     local features=""
     if [ -z "${features_input}" ]; then
-        problems+=("缺少要安装的协议：--with reality,anytls,hy2,cdn,ss2022,camo 或 FEATURES（默认全不选，至少选一个协议）")
-    elif ! features="$(normalize_features "${features_input}" 2>/dev/null)"; then
-        problems+=("协议列表不合法: ${features_input}（可选 reality/anytls/hy2/cdn/ss2022/camo）")
+        problems+=("缺少要安装的节点协议：--with reality,anytls,hy2,cdn,ss2022 或 FEATURES（默认全不选，至少选一个；伪装站+nginx 统一建）")
+    elif ! features="$(normalize_install_features "${features_input}" 2>/dev/null)"; then
+        problems+=("协议列表不合法: ${features_input}（可选 reality/anytls/hy2/cdn/ss2022）")
     elif ! (validate_feature_selection "${features}") 2>/dev/null; then
-        problems+=("至少选一个协议（只选 camo 不算）: ${features_input}")
+        problems+=("至少选一个节点协议: ${features_input}")
         features=""
     fi
     CFG_FEATURES="${features}"
@@ -9686,14 +9705,11 @@ install_prevalidate_noninteractive() {
     derive_domains
     if [ -n "${features}" ] && needs_cf_cert; then
         [ -n "${token_in}" ] \
-            || problems+=("缺少 CLOUDFLARE_TOKEN（所选功能需要域名证书）")
+            || problems+=("缺少 CLOUDFLARE_TOKEN（本脚本必须有域名，无域名无法继续）")
         [ -n "${zone_in}" ] \
-            || problems+=("缺少 ZONE_NAME（主域名，如 example.com）")
-        if feature_enabled cdn \
-            && [ -z "$(input_value CDN_PREFIX)" ] \
-            && [ -z "$(input_value CDN_DOMAIN)" ]; then
-            problems+=("cdn 缺少 CDN_PREFIX（如 cdn）或 CDN_DOMAIN")
-        fi
+            || problems+=("缺少 ZONE_NAME（主域名，如 example.com；无域名无法继续）")
+        # CDN 选了才建域名+证书：未给前缀/域名时安装时随机生成
+        # （与交互回车随机一致），不选 CDN 不建、不留垃圾数据。
         # camo 前缀可默认公司名首词，不算缺失
         if feature_enabled cdn && [ -n "${CFG_CDN_DOMAIN}" ] \
             && [ -n "${CFG_ZONE}" ] \
@@ -9869,9 +9885,11 @@ cmd_install() {
         validate_pending_outbounds 1
         if needs_cf_cert; then
             cf_verify_token \
-                || die "Cloudflare Token 验证失败：可能无效/过期，或缺 Zone Read 权限。"
+                || die "Cloudflare API Token 无效（或过期/缺 Zone Read 权限），无法继续安装：本脚本必须有域名。"
             cf_list_zones >/dev/null \
-                || die "列出 Cloudflare 域名失败：Token 可能缺 Zone Read 权限。"
+                || die "列出 Cloudflare 域名失败，无法继续安装：本脚本必须有域名。"
+            [ "$(printf '%s' "${CF_ZONES_JSON}" | jq 'length')" != "0" ] \
+                || die "该 Token 下没有可用域名，无法继续安装：本脚本必须有域名，请先把域名托管到 Cloudflare 并给 Token Zone Read 权限。"
             CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
             local need_origin=0
             feature_enabled cdn && need_origin=1
@@ -10883,7 +10901,7 @@ menu_show_nodes() {
 
   2) Clash YAML
 EOF
-        if [ "${CFG_FEATURES}" = "ss2022" ]; then
+        if feature_enabled ss2022; then
             printf '  3) 中转 outbound JSON\n\n'
         fi
         printf '  0) 返回\n\n'
@@ -10895,7 +10913,7 @@ EOF
             1) print_client_info links; firewall_reminder ;;
             2) print_client_info yaml ;;
             3)
-                if [ "${CFG_FEATURES}" = "ss2022" ]; then
+                if feature_enabled ss2022; then
                     print_client_info outbound
                 else
                     printf '输入不合法，请重选。\n'
@@ -11277,8 +11295,9 @@ purge_feature_state() {
         hy2)
             CFG_HY2_OBFS=1; CFG_HY2_OBFS_PASSWORD="" ;;
         cdn)
-            # 只清节点秘密路径；域名/前缀/回源端口/优选域名
-            # 保留（DNS/Origin Rule/证书不动），重建直接复用。
+            # 只清节点秘密路径；证书域名/前缀/回源端口/优选
+            # 域名保留复用（DNS/Origin/Cache 规则已同步删除，
+            # 证书保留），下次添加时提示直接使用该证书域名。
             CFG_CDN_PATH=""; CFG_CDN_RETAINED=1 ;;
         ss2022)
             CFG_SS_PORT=""; CFG_SS_SERVER_PSK=""; CFG_SS_ALLOW_IP="" ;;
@@ -11370,6 +11389,22 @@ cmd_enable() {
         return 0
     fi
     parse_env_file "${SINGBOX_ENV_FILE:-.env}"
+    # 删 CDN 后保留的证书域名（证书复用）：添加 CDN 时提示
+    # 直接使用；环境变量给了不同的 CDN_DOMAIN/CDN_PREFIX
+    # 则视为改用新域名，不再复用保留域名。
+    local retained_cdn_domain="" env_cdn_domain="" env_cdn_prefix=""
+    if [ "${feature}" = "cdn" ] && cdn_domain_retained; then
+        retained_cdn_domain="${CFG_CDN_DOMAIN}"
+        env_cdn_domain="$(normalize_domain "$(input_value CDN_DOMAIN)")"
+        env_cdn_prefix="$(normalize_domain "$(input_value CDN_PREFIX)")"
+        if { [ -n "${env_cdn_domain}" ] \
+                && [ "${env_cdn_domain}" != "${retained_cdn_domain}" ]; } \
+            || { [ -n "${env_cdn_prefix}" ] \
+                && [ "${env_cdn_prefix}" != "${CFG_CDN_PREFIX}" ]; }; then
+            retained_cdn_domain=""
+            CFG_CDN_DOMAIN=""; CFG_CDN_PREFIX=""
+        fi
+    fi
     # 新功能输入：环境变量/.env 优先，交互补问前缀
     [ -n "${CFG_CAMO_PREFIX}" ] \
         || CFG_CAMO_PREFIX="$(normalize_domain "$(input_value CAMO_PREFIX)")"
@@ -11398,16 +11433,31 @@ cmd_enable() {
     local old_features="${CFG_FEATURES}" feature_needs_cert=0
     [ "${feature}" = "cdn" ] && CFG_CDN_RETAINED=0
     CFG_FEATURES="$(normalize_features "${CFG_FEATURES},${feature}")"
-    # 增删添加按需：reality/ss2022 不问 API/伪装域名；
-    # anytls/hy2 问 API+伪装域名（TLS），cdn 问 CDN 域名。
+    # 增删添加 CDN 才建 CDN 域名+证书（有保留证书域名时
+    # 提示直接复用）；其余协议不涉及新域名。
     case "${feature}" in anytls|hy2|cdn|camo) feature_needs_cert=1 ;; *) feature_needs_cert=0 ;; esac
     if [ "${feature_needs_cert}" -eq 1 ]; then
         ensure_cf_for_feature "${feature}"
+        if [ "${feature}" = "cdn" ] && [ -n "${retained_cdn_domain}" ]; then
+            if [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ]; then
+                local use_retained=0
+                ask_yes_no "检测到保留的 CDN 证书域名 ${retained_cdn_domain}（证书保留复用），直接使用这个域名？" y \
+                    || use_retained=$?
+                if [ "${use_retained}" -eq 2 ]; then
+                    return 1
+                elif [ "${use_retained}" -ne 0 ]; then
+                    retained_cdn_domain=""
+                    CFG_CDN_DOMAIN=""; CFG_CDN_PREFIX=""
+                fi
+            else
+                log "复用保留的 CDN 证书域名 ${retained_cdn_domain}（证书保留复用，重新建 DNS/规则）。"
+            fi
+        fi
         if [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ]; then
             if [ "${feature}" = "cdn" ] && [ -z "${CFG_CDN_DOMAIN}" ] \
                 && [ -z "${CFG_CDN_PREFIX}" ]; then
                 # 添加 CDN 才问 CDN 域名：选主域名（默认同伪装
-                # 主域名）+前缀（回车随机/自输）；保留域名直接复用不问。
+                # 主域名）+前缀（回车随机/自输）。
                 local old_cdn_zone="${CFG_ZONE}"
                 CFG_ZONE="$(choose_zone "CDN " "${CFG_ZONE:-${CFG_CAMO_ZONE}}")" \
                     || return 1
@@ -11584,8 +11634,18 @@ cmd_disable() {
     local del_domain="" del_zone="" restore_main_ssl=0 restore_camo_ssl=0
     case "${feature}" in
         cdn)
-            # CDN 域名数据与伪装站同等保留：不删 DNS/Origin
-            # Rule/证书，不恢复 zone SSL，保留以备重建。
+            # 删 CDN 节点同步删 CDN 域名 DNS + Origin/Cache
+            # 规则；证书与证书域名保留复用（见 purge_feature_state）。
+            # 主 zone 删后不再有橙云域名时恢复 SSL 原值：伪装
+            # 同 zone 且橙云时仍需要 Strict，不恢复。
+            del_domain="${CFG_CDN_DOMAIN}"
+            del_zone="${CFG_ZONE}"
+            if separate_camo_zone_retained; then
+                restore_main_ssl=1
+            elif ! feature_enabled camo \
+                || [ "$(domain_proxied)" != "true" ]; then
+                restore_main_ssl=1
+            fi
             ;;
         camo)
             del_domain="${CFG_CAMO_DOMAIN}"
@@ -11628,7 +11688,7 @@ cmd_disable() {
             feature_enabled camo \
                 && retain_note="；伪装站/证书/DNS 保留不连带删除" ;;
         cdn)
-            retain_note="；CDN 域名/DNS/Origin Rule/证书保留不连带删除（重建复用，改 CDN 域名才删老数据）" ;;
+            retain_note="；证书与证书域名 ${CFG_CDN_DOMAIN} 保留复用，下次添加 CDN 时提示直接使用" ;;
     esac
     confirm "确认彻底删除功能 ${feature}？（其配置/凭据/绑定/节点全部删除、无反悔，重新添加是全新凭据、客户端须重新导入${cf_note}${retain_note}；${cert_note}）" || return 1
     begin_change
@@ -13141,7 +13201,9 @@ cmd_ddns_inner() {
     CFG_DDNS_MISS_IPV6="${miss6}"
     if needs_cf_cert; then
         CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
-        if feature_enabled cdn || cdn_domain_retained; then
+        if feature_enabled cdn; then
+            # 删 CDN 后保留的只是证书域名：DNS 已同步删除，
+            # DDNS 不重建（下次添加 CDN 时才重新建记录）。
             cf_sync_domain_ips "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}" true \
                 "${act4}" "${act6}"
         fi
@@ -13728,21 +13790,21 @@ EOF
 
 usage() {
     cat <<EOF
-singbox-lite ${SCRIPT_VERSION}: 全二进制轻量版（sing-box + nginx），五协议+伪装站按需选装。
+singbox-lite ${SCRIPT_VERSION}: 全二进制轻量版（sing-box + nginx），必须有域名（Cloudflare 托管），统一建伪装站+nginx 再选节点协议；CDN 选了才建其域名+证书。
 direct 始终绑全部协议；中转出站可绑定任意条入站协议，也可不绑定仅存储。节点地址用本机 IPv4/IPv6（CDN 用优选域名）。
 仓库: ${REPO_URL}（安装后快捷命令: singbox）
 
 用法:
   singbox                               交互菜单（三态判断；已安装第一项查看现有节点）
-  ./install.sh install [--with reality,anytls,hy2,cdn,camo] [--port 主端口]
+  ./install.sh install [--with reality,anytls,hy2,cdn,ss2022] [--port 主端口]
                        [--anytls-port 端口] [--cdn-origin-port 端口|random]
                        [--outbound name=file:reality,anytls]
                        [--node-name-prefix 前缀|none]
                        [--warp free|off --warp-domains 域名列表] [--yes]
                                         （--outbound 不写绑定 = 仅存储不绑定）
-                                        安装（默认协议全不选，至少选一个协议）
-  ./install.sh install-relay [端口] [--yes]
-                                        中转机 = install --with ss2022
+                                        安装（先输 CF API，无效/无域名无法继续；
+                                        默认节点协议全不选，至少选一个；
+                                        中转机同样全功能安装、任选协议作中转）
   ./install.sh --version                显示脚本版本（-V / version 同效，不需 root）
   ./install.sh show [links|yaml|outbound|all]
                                         查看节点（默认只链接；yaml/outbound/all 按需）
@@ -13758,7 +13820,7 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
   ./install.sh update [--yes]           更新 sing-box（官方源校验）
   ./install.sh update --all [--yes]     更新全部可更新项（脚本/sing-box/nginx）
   ./install.sh update-nginx [--yes]     更新 nginx（apt 只升级 nginx 与 stream 模块；
-                                        纯中转不用 nginx 时不更新系统 nginx；缺失/stream 缺失补装；
+                                        当前功能不需要 nginx 时不更新系统 nginx；缺失/stream 缺失补装；
                                         脚本/sing-box/nginx 均拒绝降级）
   ./install.sh update-script [--yes]    更新脚本本身（${DEFAULT_UPDATE_URL}）
   ./install.sh uninstall [--yes] [--delete-dns] [--keep-cert|--full]
@@ -13860,13 +13922,12 @@ cli_check_positional() {
 }
 
 cli_validate_opts() {
-    # $1 有效命令（install-relay 与 install 区分）$2 warp 子命令
+    # $1 有效命令 $2 warp 子命令
     # 参数按命令校验：无关参数以前静默忽略，现在报错。
     local effective="$1" sub="${2:-}" allowed="" opt
     case "${effective}" in
         install)
             allowed=" --with --port --anytls-port --cdn-origin-port --node-name-prefix --outbound --warp --domains --warp-domains --firewall-auto --yes " ;;
-        install-relay) allowed=" --yes " ;;
         update) allowed=" --all --yes " ;;
         update-all|update-script|update-nginx|repair) allowed=" --yes " ;;
         uninstall) allowed=" --yes --delete-dns --keep-cert --full " ;;
@@ -13908,7 +13969,7 @@ main() {
         migrate_state
         return 0
     fi
-    local cmd="" cmd_arg="" cmd_arg2="" cmd_arg3="" is_relay=0
+    local cmd="" cmd_arg="" cmd_arg2="" cmd_arg3=""
     CLI_SEEN_OPTS=" "
     CLI_CMD_SEEN=""
     while [ $# -gt 0 ]; do
@@ -13921,19 +13982,6 @@ main() {
                 cmd="$1"
                 if [ $# -ge 2 ]; then
                     case "$2" in --*) ;; *) shift; cmd_arg="$1" ;; esac
-                fi ;;
-            install-relay)
-                cli_set_cmd "$1"
-                cmd="install"
-                is_relay=1
-                WITH_FEATURES="ss2022"
-                if [ $# -ge 2 ]; then
-                    case "$2" in
-                        --yes|-y) ;;
-                        --*) ;;
-                        *) cli_check_positional "$0 install-relay [端口] [--yes]" "$2"
-                           SS_PORT="$2"; export SS_PORT; shift ;;
-                    esac
                 fi ;;
             add-outbound|edit-outbound)
                 cli_set_cmd "$1"
@@ -14013,7 +14061,7 @@ main() {
                     cmd_arg="status"
                 fi ;;
             --with) cli_seen_opt --with; shift
-                [ $# -gt 0 ] || die "用法: --with reality,anytls,hy2,cdn,ss2022,camo"
+                [ $# -gt 0 ] || die "用法: --with reality,anytls,hy2,cdn,ss2022"
                 cli_check_value --with "$1"; WITH_FEATURES="$1" ;;
             --with=*) cli_seen_opt --with
                 cli_check_value --with "${1#--with=}"
@@ -14100,11 +14148,7 @@ main() {
         die "未指定命令时不能带参数:${CLI_SEEN_OPTS}。交互菜单请不带参数运行；动作命令如: $0 install --with reality,anytls --yes。$0 --help 查看用法。"
     fi
     if [ -n "${cmd}" ]; then
-        if [ "${is_relay}" -eq 1 ]; then
-            cli_validate_opts install-relay ""
-        else
-            cli_validate_opts "${cmd}" "${cmd_arg}"
-        fi
+        cli_validate_opts "${cmd}" "${cmd_arg}"
     fi
     if [ "${cmd}" = "help" ]; then
         usage
