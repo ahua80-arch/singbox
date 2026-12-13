@@ -4070,9 +4070,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.7.0"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.7.0' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.7.0" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.7.1"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.7.1' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.7.1" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -6343,6 +6343,21 @@ if grep -q '检测到保留的 CDN 证书域名' "${SCRIPT_DIR}/install.sh" \
     && grep -q '复用保留的 CDN 证书域名' "${SCRIPT_DIR}/install.sh"; then
     ok "v2.7.0 重加CDN提示复用保留证书域名"
 else bad "v2.7.0 重加CDN复用提示"; fi
+
+# ---- v2.7.1 双机测试小修 ----
+if grep -q 'legacy_node_domain="${CFG_LEGACY_NODE_DOMAIN}"' "${SCRIPT_DIR}/install.sh" \
+    && grep -A2 '架构警告只在旧架构' "${SCRIPT_DIR}/install.sh" | grep -q 'legacy_node_domain'; then
+    ok "v2.7.1 更新架构警告只在旧架构迁移时提示"
+else bad "v2.7.1 架构警告条件"; fi
+if grep -q 'WARP 域名分流（开关/改域名/重新注册）' "${SCRIPT_DIR}/install.sh" \
+    && ! grep -q '换模式' "${SCRIPT_DIR}/install.sh"; then
+    ok "v2.7.1 修改菜单WARP文案去换模式"
+else bad "v2.7.1 WARP菜单文案"; fi
+if grep -q "绑定 %s）\\\\n\\\\n" "${SCRIPT_DIR}/install.sh" \
+    && grep -q '存量无域名安装' "${SCRIPT_DIR}/install.sh" \
+    && grep -q "健康自检（只读）\\\\n\\\\n" "${SCRIPT_DIR}/install.sh"; then
+    ok "v2.7.1 出站页空行/存量无域名注明/doctor标题空行"
+else bad "v2.7.1 空行与存量注明"; fi
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]

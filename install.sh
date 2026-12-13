@@ -36,7 +36,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.7.0"
+SCRIPT_VERSION="2.7.1"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -7493,6 +7493,9 @@ status_summary_lines() {
     nginx_ver="$(nginx_current_version)"
     [ -n "${nginx_ver}" ] && printf 'nginx 版本: %s\n' "${nginx_ver}"
     printf '已装协议: %s\n' "$(protocols_display)"
+    if [ -z "${CFG_CAMO_DOMAIN}" ] && [ -z "${CFG_ZONE}" ]; then
+        printf '存量无域名安装: v2.7.0 起新装必须有域名；现有节点可继续使用，添加 AnyTLS/Hy2/CDN 需先补域名（修改菜单增删协议时会询问）\n'
+    fi
     local name
     for name in $(all_outbound_names); do
         printf '出站 %s 绑定: %s\n' "${name}" "$(bindings_display "${name}")"
@@ -10548,7 +10551,7 @@ doctor_resources() {
 
 doctor_run() {
     DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
-    printf 'singbox-lite 健康自检（只读）\n'
+    printf 'singbox-lite 健康自检（只读）\n\n'
     doctor_service singbox-lite.service "sing-box 服务" 1
     if needs_nginx; then
         doctor_service singbox-lite-nginx.service "nginx 服务" 1
@@ -11079,11 +11082,11 @@ cmd_list_outbounds() {
     require_root
     is_installed || die "尚未安装。先运行: $0 install"
     read_env_file
-    printf 'direct（本机直连，不可删，始终绑全部已启用协议；绑定 %s）\n' "$(bindings_display direct)"
+    printf 'direct（本机直连，不可删，始终绑全部已启用协议；绑定 %s）\n\n' "$(bindings_display direct)"
     local name f
     for name in $(outbound_names); do
         f="${OUTBOUNDS_DIR}/${name}.json"
-        printf '%s（%s -> %s；绑定 %s）\n' \
+        printf '%s（%s -> %s；绑定 %s）\n\n' \
             "${name}" \
             "$(jq -r '.type // "?"' "${f}" 2>/dev/null || printf '?')" \
             "$(outbound_endpoint_display "${f}")" \
@@ -12631,6 +12634,7 @@ migrate_state() {
     # read_env_file 给默认值；v2.3.0 取消节点域名，旧
     # NODE_DOMAIN 在此废弃并提示。
     read_env_file
+    local legacy_node_domain="${CFG_LEGACY_NODE_DOMAIN}"
     migrate_legacy_node_domain
     if [ "${CFG_WARP_ENABLED}" = "1" ]; then
         case "${CFG_WARP_MODE}" in
@@ -12639,7 +12643,10 @@ migrate_state() {
         esac
     fi
     write_env_file || die "状态迁移写入失败（见上）。"
-    warn "脚本已更新：如需应用新架构（AnyTLS 独立端口 ${CFG_ANYTLS_PORT}、TLS 改伪装域名），请运行 singbox repair 或在修改菜单做一次变更，之后重新导入 AnyTLS/Hy2 节点。"
+    # 架构警告只在旧架构（旧节点域名）迁移时提示；普通更新不吵。
+    if [ -n "${legacy_node_domain}" ]; then
+        warn "脚本已更新：如需应用新架构（AnyTLS 独立端口 ${CFG_ANYTLS_PORT}、TLS 改伪装域名），请运行 singbox repair 或在修改菜单做一次变更，之后重新导入 AnyTLS/Hy2 节点。"
+    fi
 }
 
 cmd_update_script() {
@@ -13511,7 +13518,7 @@ menu_modify() {
 
   9) 改节点名前缀
 
- 10) WARP 域名分流（开关/改域名/换模式/重建）
+ 10) WARP 域名分流（开关/改域名/重新注册）
 
   0) 返回
 
@@ -13534,10 +13541,8 @@ EOF
                     for ob_i in "${!ob_names[@]}"; do
                         printf '\n- [%s]\n' "${ob_names[${ob_i}]}"
                     done
-                    printf '\n'
                 fi
                 cat <<'EOF'
-
   1) 添加出站
 
   2) 编辑出站
