@@ -647,10 +647,10 @@ state["records"].append({"id": "cname1", "type": "CNAME", "zone_id": "zone123",
                          "proxied": False, "ttl": 300})
 json.dump(state, open(sys.argv[1], "w"))
 PY
-if (cf_check_dns_conflicts zone123 www.example.com) >/dev/null 2>&1; then
-    bad "CNAME 冲突应报错"
+if (ASSUME_YES=0 cf_check_dns_conflicts zone123 www.example.com <<<"0") >/dev/null 2>&1; then
+    bad "CNAME 冲突选取消应失败"
 else
-    ok "CNAME 冲突报错"
+    ok "CNAME 冲突提示后取消"
 fi
 # 错误 Token 不回显
 if (CFG_TOKEN="wrong-token-value" cf_verify_token) >"${TMP}/err.out" 2>&1; then
@@ -1760,7 +1760,7 @@ AUTO_OUT="$(
     }
     auto_node_name_prefix 2>/dev/null
 )"
-[ "${AUTO_OUT}" = "🇸🇬SG-ZENIX" ] \
+[ "${AUTO_OUT}" = "🇸🇬 SG-ZENIX" ] \
     && ok "auto 前缀 ipapi 国家-公司首词" || bad "auto 前缀 ipapi: ${AUTO_OUT}"
 AUTO_OUT="$(
     curl() {
@@ -1772,7 +1772,7 @@ AUTO_OUT="$(
     }
     auto_node_name_prefix 2>/dev/null
 )"
-[ "${AUTO_OUT}" = "🇯🇵JP-EXAMPLE" ] \
+[ "${AUTO_OUT}" = "🇯🇵 JP-EXAMPLE" ] \
     && ok "auto 前缀 ipapi 失败回退 ipinfo 公司首词" || bad "auto 前缀 ipinfo: ${AUTO_OUT}"
 # 首词清洗：标点去除/大写/截断；纯数字或过短回退 ASN
 [ "$(org_first_word 'Cloudflare, Inc.')" = "CLOUDFLARE" ] \
@@ -1790,7 +1790,7 @@ AUTO_OUT="$(
     }
     auto_node_name_prefix 2>/dev/null
 )"
-[ "${AUTO_OUT}" = "🇭🇰HK-AS12345" ] \
+[ "${AUTO_OUT}" = "🇭🇰 HK-AS12345" ] \
     && ok "auto 前缀公司首词不合法回退 ASN" || bad "auto 前缀回退 ASN: ${AUTO_OUT}"
 AUTO_OUT="$(
     curl() { return 1; }
@@ -1835,7 +1835,7 @@ curl() {
     esac
 }
 cmd_set_node_name_prefix auto >/dev/null 2>&1
-[ "${CFG_NODE_NAME_PREFIX}" = "🇸🇬SG-ZENIX" ] \
+[ "${CFG_NODE_NAME_PREFIX}" = "🇸🇬 SG-ZENIX" ] \
     && ok "set-node-name-prefix auto 重新探测带国旗" || bad "set auto: ${CFG_NODE_NAME_PREFIX}"
 unset -f curl
 cmd_set_node_name_prefix none >/dev/null 2>&1
@@ -4071,9 +4071,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.7.5"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.7.5' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.7.5" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.7.6"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.7.6' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.7.6" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -5203,7 +5203,7 @@ curl() { return 1; }
 # 外部6 旧节点域名: 非交互不删 / 交互确认才删 / 交互默认不删
 CFG_ZONE="example.com"; CFG_CAMO_DOMAIN="www.example.com"
 CFG_CDN_DOMAIN="cdn.example.com"; CFG_ANYTLS_PORT=8443
-CFG_TOKEN="test-token"; ASSUME_YES=0
+CFG_TOKEN="test-token-dummy"; ASSUME_YES=0
 rm -f "${TMP}/p3-legacy-deleted"
 cf_delete_domain_records() { : > "${TMP}/p3-legacy-deleted"; }
 CFG_LEGACY_NODE_DOMAIN="node.example.com"
@@ -5216,7 +5216,7 @@ cf_zone_id_for() { printf 'zone1'; }
 cf_delete_domain_records() { : > "${TMP}/p3-legacy-deleted"; }
 CFG_ZONE="example.com"; CFG_CAMO_DOMAIN="www.example.com"
 CFG_CDN_DOMAIN="cdn.example.com"; CFG_ANYTLS_PORT=8443
-CFG_TOKEN="test-token"; ASSUME_YES=0
+CFG_TOKEN="test-token-dummy"; ASSUME_YES=0
 CFG_LEGACY_NODE_DOMAIN="node.example.com"
 migrate_legacy_node_domain
 EOF
@@ -6514,13 +6514,13 @@ else bad "v2.7.3 pipe自拷贝: $(cat "${TMP}/v273.log" 2>/dev/null)"; fi
 [ "$(country_flag US)" = "🇺🇸" ] && [ -z "$(country_flag XX1)" ] \
     && [ -z "$(country_flag '')" ] \
     && ok "v2.7.4 country_flag生成且非法国家为空" || bad "v2.7.4 country_flag"
-valid_node_name_prefix "🇺🇸US-XTOM" && valid_node_name_prefix "HK-01" \
+valid_node_name_prefix "🇺🇸 US-XTOM" && valid_node_name_prefix "🇺🇸US-XTOM" && valid_node_name_prefix "HK-01" \
     && ! valid_node_name_prefix "🇺🇸" && ! valid_node_name_prefix "US XTOM" \
     && ok "v2.7.4 前缀校验接受国旗拒绝纯国旗" || bad "v2.7.4 前缀校验"
 CFG_NODE_NAME_PREFIX="🇺🇸US-XTOM"
 V274_NAME="$(node_name Reality direct v4)"
-[ "${V274_NAME}" = "🇺🇸US-XTOM-Reality-direct-v4" ] \
-    && [ "$(url_encode "${V274_NAME}")" = "%F0%9F%87%BA%F0%9F%87%B8US-XTOM-Reality-direct-v4" ] \
+[ "${V274_NAME}" = "🇺🇸 US-XTOM-Reality-direct-v4" ] \
+    && [ "$(url_encode "${V274_NAME}")" = "%F0%9F%87%BA%F0%9F%87%B8%20US-XTOM-Reality-direct-v4" ] \
     && ok "v2.7.4 节点名国旗且链接fragment百分号编码" || bad "v2.7.4 节点名编码: ${V274_NAME}"
 # YAML 名称双引号转义含国旗原文且可解析（复用当前凭据夹具时仅静态查生成代码）
 grep -q 'nname_yaml=.*yaml_dq_escape' "${SCRIPT_DIR}/install.sh" \
@@ -6724,6 +6724,255 @@ if [ "${CFG_CAMO_DOMAIN}" != "longbridge.sunshh.com" ] \
 else bad "v2.7.5 临期备份: domain=${CFG_CAMO_DOMAIN} log=$(cat "${TMP}/v275-short.log")"; fi
 rm -rf "${CERT_BACKUP_DIR}"
 BACKUP_CAMO_REUSE_APPROVED=0
+
+# ---- v2.7.6 两个假警报 ----
+# doctor 暂无记录：定时器正常 + 证书 >30 天显示 ✓ 注明尚未首跑
+reset_cfg
+CFG_FEATURES="reality,camo"; CFG_ZONE="example.com"
+CFG_CAMO_ZONE="example.com"; CFG_CAMO_DOMAIN="www.example.com"
+make_test_cert "${CERT_PATH}" "${KEY_PATH}" 90 www.example.com
+rm -f "${DDNS_STATUS_PATH}" "${RENEW_STATUS_PATH}"
+V276_TIMER_STATE="active"
+systemctl() {
+    if [ "$1" = "is-active" ]; then
+        printf '%s\n' "${V276_TIMER_STATE}"
+        [ "${V276_TIMER_STATE}" = "active" ]
+        return
+    fi
+    return 0
+}
+DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
+V276_OUT="$(doctor_status_file "${DDNS_STATUS_PATH}" "DDNS 最近结果" 1 \
+    singbox-lite-ddns.timer
+doctor_status_file "${RENEW_STATUS_PATH}" "续期最近结果" 1 \
+    singbox-lite-renew.timer 1)"
+if printf '%s' "${V276_OUT}" | grep -q '✓ DDNS 最近结果：暂无记录（定时器尚未首跑' \
+    && printf '%s' "${V276_OUT}" | grep -q '✓ 续期最近结果：暂无记录（定时器尚未首跑，定时器正常，证书剩余' \
+    && ! printf '%s' "${V276_OUT}" | grep -q '⚠'; then
+    ok "v2.7.6 doctor暂无记录定时器正常证书充足显示✓"
+else bad "v2.7.6 doctor暂无记录✓: ${V276_OUT}"; fi
+# 证书临期（≤30 天）：续期暂无记录 ⚠，DDNS 与证书无关仍 ✓
+make_test_cert "${CERT_PATH}" "${KEY_PATH}" 10 www.example.com
+V276_OUT="$(doctor_status_file "${DDNS_STATUS_PATH}" "DDNS 最近结果" 1 \
+    singbox-lite-ddns.timer
+doctor_status_file "${RENEW_STATUS_PATH}" "续期最近结果" 1 \
+    singbox-lite-renew.timer 1)"
+if printf '%s' "${V276_OUT}" | grep -q '✓ DDNS 最近结果：暂无记录（定时器尚未首跑' \
+    && printf '%s' "${V276_OUT}" | grep -q '⚠ 续期最近结果：暂无记录，且证书剩余'; then
+    ok "v2.7.6 doctor证书临期续期暂无记录⚠"
+else bad "v2.7.6 doctor临期⚠: ${V276_OUT}"; fi
+# 定时器异常：暂无记录 ⚠（证书充足也不掩盖）
+make_test_cert "${CERT_PATH}" "${KEY_PATH}" 90 www.example.com
+V276_TIMER_STATE="inactive"
+V276_OUT="$(doctor_status_file "${DDNS_STATUS_PATH}" "DDNS 最近结果" 1 \
+    singbox-lite-ddns.timer
+doctor_status_file "${RENEW_STATUS_PATH}" "续期最近结果" 1 \
+    singbox-lite-renew.timer 1)"
+if printf '%s' "${V276_OUT}" | grep -q '⚠ DDNS 最近结果：暂无记录，且定时器 singbox-lite-ddns.timer 状态 inactive' \
+    && printf '%s' "${V276_OUT}" | grep -q '⚠ 续期最近结果：暂无记录，且定时器 singbox-lite-renew.timer 状态 inactive'; then
+    ok "v2.7.6 doctor定时器异常暂无记录⚠"
+else bad "v2.7.6 doctor定时器异常⚠: ${V276_OUT}"; fi
+V276_TIMER_STATE="active"
+# 定时任务抢不到运行锁：skip 返回 2 并说明本轮跳过（flock 路径）
+rm -rf "${LOCK_PATH}.d"
+( flock -x "${LOCK_PATH}" sleep 5 ) &
+V276_HOLDER_PID=$!
+sleep 0.3
+( SINGBOX_LITE_LOCK_WAIT=0; acquire_lock skip ) \
+    >"${TMP}/v276-lock.log" 2>&1
+V276_RC=$?
+if [ "${V276_RC}" -eq 2 ] \
+    && grep -q '本轮定时任务跳过，下个周期自动重试' "${TMP}/v276-lock.log"; then
+    ok "v2.7.6 定时任务抢锁失败skip返回2"
+else bad "v2.7.6 skip rc=${V276_RC}: $(cat "${TMP}/v276-lock.log")"; fi
+# main 入口 ddns/renew-cert 抢锁失败正常退出 0，不记 failed
+SINGBOX_LITE_LOCK_WAIT=0 bash "${SCRIPT_DIR}/install.sh" ddns \
+    >"${TMP}/v276-main-ddns.log" 2>&1
+V276_RC=$?
+SINGBOX_LITE_LOCK_WAIT=0 bash "${SCRIPT_DIR}/install.sh" renew-cert \
+    >"${TMP}/v276-main-renew.log" 2>&1
+V276_RC2=$?
+if [ "${V276_RC}" -eq 0 ] && [ "${V276_RC2}" -eq 0 ] \
+    && grep -q '本轮定时任务跳过' "${TMP}/v276-main-ddns.log" \
+    && grep -q '本轮定时任务跳过' "${TMP}/v276-main-renew.log"; then
+    ok "v2.7.6 main ddns/renew-cert抢锁失败退出0"
+else bad "v2.7.6 main跳过 rc=${V276_RC}/${V276_RC2}: $(cat "${TMP}/v276-main-ddns.log" "${TMP}/v276-main-renew.log")"; fi
+kill "${V276_HOLDER_PID}" 2>/dev/null; wait "${V276_HOLDER_PID}" 2>/dev/null
+# lockdir fallback 同口径：活属主时 skip 返回 2、锁保留
+mkdir -p "${LOCK_PATH}.d"
+printf '%s %s othertoken\n' "$$" "$(proc_start_time $$)" > "${LOCK_PATH}.d/pid"
+( PATH="${TMP}/p2-nolock-bin"; acquire_lock skip ) \
+    >"${TMP}/v276-lockdir.log" 2>&1
+V276_RC=$?
+if [ "${V276_RC}" -eq 2 ] && [ -d "${LOCK_PATH}.d" ] \
+    && grep -q '本轮定时任务跳过' "${TMP}/v276-lockdir.log"; then
+    ok "v2.7.6 lockdir抢锁失败skip返回2"
+else bad "v2.7.6 lockdir skip rc=${V276_RC}: $(cat "${TMP}/v276-lockdir.log")"; fi
+rm -rf "${LOCK_PATH}.d"
+
+# ---- v2.7.6 DNS 冲突检测 / 国旗空格 ----
+# 国旗后空格：规范化补空格、校验接受、纯国旗仍拒绝
+if [ "$(normalize_node_name_prefix '🇺🇸US-XTOM')" = "🇺🇸 US-XTOM" ] \
+    && [ "$(normalize_node_name_prefix '🇺🇸  US-XTOM')" = "🇺🇸 US-XTOM" ] \
+    && valid_node_name_prefix "🇺🇸 US-XTOM" \
+    && ! valid_node_name_prefix "🇺🇸 " \
+    && ! valid_node_name_prefix "🇺🇸"; then
+    ok "v2.7.6 国旗后空格规范化与校验"
+else bad "v2.7.6 国旗空格: $(normalize_node_name_prefix '🇺🇸US-XTOM')"; fi
+# 冲突夹具：伪装域名已有 A 指向别的 IP
+reset_cfg
+CFG_FEATURES="reality,camo,cdn"; CFG_ZONE="example.com"
+CFG_CAMO_ZONE="example.com"; CFG_CAMO_DOMAIN="www.example.com"
+CFG_CAMO_PREFIX="www"; CFG_CDN_DOMAIN="cdn.example.com"; CFG_CDN_PREFIX="cdn"
+CFG_PUBLIC_IPV4="203.0.113.10"; CFG_PUBLIC_IPV6="2001:db8::10"
+CFG_PUBLIC_IPV4_SOURCE="manual"; CFG_PUBLIC_IPV6_SOURCE="manual"
+CFG_TOKEN="test-token-dummy"; ASSUME_YES=0
+python3 - "${TMP}/cf-state.json" <<'PYEOF'
+import json, sys
+state = json.load(open(sys.argv[1]))
+state["records"] = [r for r in state["records"]
+                    if r["name"] not in ("www.example.com", "cdn.example.com",
+                                         "portal.example.com")]
+state["records"].append({"id": "conflict-a", "type": "A", "zone_id": "zone123",
+                         "name": "www.example.com", "content": "198.51.100.9",
+                         "proxied": True, "ttl": 300})
+json.dump(state, open(sys.argv[1], "w"))
+PYEOF
+# 指向本机直接用（先把记录改回本机测，再改回冲突值）
+python3 - "${TMP}/cf-state.json" <<'PYEOF'
+import json, sys
+state = json.load(open(sys.argv[1]))
+for r in state["records"]:
+    if r["id"] == "conflict-a":
+        r["content"] = "203.0.113.10"
+json.dump(state, open(sys.argv[1], "w"))
+PYEOF
+V276_OUT="$(cf_check_dns_conflicts zone123 www.example.com </dev/null 2>&1)"
+V276_RC=$?
+if [ "${V276_RC}" -eq 0 ] \
+    && printf '%s' "${V276_OUT}" | grep -q '已有 DNS 记录且指向本机.*直接使用'; then
+    ok "v2.7.6 DNS指向本机直接使用"
+else bad "v2.7.6 指向本机 rc=${V276_RC}: ${V276_OUT}"; fi
+python3 - "${TMP}/cf-state.json" <<'PYEOF'
+import json, sys
+state = json.load(open(sys.argv[1]))
+for r in state["records"]:
+    if r["id"] == "conflict-a":
+        r["content"] = "198.51.100.9"
+json.dump(state, open(sys.argv[1], "w"))
+PYEOF
+# 冲突选取消：返回 1，域名不变，未记覆盖批准
+DNS_OVERWRITE_APPROVED=" "
+if cf_check_dns_conflicts zone123 www.example.com >"${TMP}/v276-conflict-cancel.log" 2>&1 <<'EOF'
+0
+EOF
+then
+    bad "v2.7.6 冲突取消应返回1"
+elif [ "${CFG_CAMO_DOMAIN}" = "www.example.com" ] \
+    && ! dns_overwrite_approved zone123 www.example.com \
+    && grep -q 'DNS 冲突: www.example.com 现有记录指向别处（A -> 198.51.100.9' "${TMP}/v276-conflict-cancel.log" \
+    && grep -q '1) 改名' "${TMP}/v276-conflict-cancel.log" \
+    && grep -q '2) 覆盖' "${TMP}/v276-conflict-cancel.log"; then
+    ok "v2.7.6 DNS冲突提示改名/覆盖/取消且取消不改动"
+else bad "v2.7.6 冲突取消: domain=${CFG_CAMO_DOMAIN} log=$(cat "${TMP}/v276-conflict-cancel.log")"; fi
+# 冲突选覆盖：记批准，upsert 后记录改指向本机
+if cf_check_dns_conflicts zone123 www.example.com >"${TMP}/v276-conflict-overwrite.log" 2>&1 <<'EOF'
+2
+EOF
+then
+    cf_upsert_domain_ips zone123 www.example.com true >/dev/null 2>&1
+    if dns_overwrite_approved zone123 www.example.com \
+        && python3 - "${TMP}/cf-state.json" <<'PYEOF'
+import json, sys
+recs = [r for r in json.load(open(sys.argv[1]))["records"]
+        if r["name"] == "www.example.com" and r["type"] == "A"]
+assert len(recs) == 1 and recs[0]["content"] == "203.0.113.10", recs
+PYEOF
+    then ok "v2.7.6 DNS冲突覆盖确认后改指向本机"
+    else bad "v2.7.6 冲突覆盖 upsert"; fi
+else bad "v2.7.6 冲突覆盖应成功: $(cat "${TMP}/v276-conflict-overwrite.log")"; fi
+# 冲突选改名：换前缀后重新检查通过，CFG 同步，备份复用取消
+python3 - "${TMP}/cf-state.json" <<'PYEOF'
+import json, sys
+state = json.load(open(sys.argv[1]))
+for r in state["records"]:
+    if r["name"] == "www.example.com" and r["type"] == "A":
+        r["content"] = "198.51.100.9"
+json.dump(state, open(sys.argv[1], "w"))
+PYEOF
+CFG_CAMO_DOMAIN="www.example.com"; CFG_CAMO_PREFIX="www"
+BACKUP_CAMO_REUSE_APPROVED=1; BACKUP_CAMO_DOMAIN="www.example.com"
+DNS_OVERWRITE_APPROVED=" "
+if cf_check_dns_conflicts zone123 www.example.com >"${TMP}/v276-conflict-rename.log" 2>&1 <<'EOF'
+1
+portal
+EOF
+then
+    if [ "${CFG_CAMO_DOMAIN}" = "portal.example.com" ] \
+        && [ "${CFG_CAMO_PREFIX}" = "portal" ] \
+        && [ "${BACKUP_CAMO_REUSE_APPROVED}" -eq 0 ] \
+        && grep -q '已改名为 portal.example.com，重新检查 DNS' "${TMP}/v276-conflict-rename.log"; then
+        ok "v2.7.6 DNS冲突改名同步CFG且取消备份复用"
+    else bad "v2.7.6 冲突改名: domain=${CFG_CAMO_DOMAIN} approved=${BACKUP_CAMO_REUSE_APPROVED}"; fi
+else bad "v2.7.6 冲突改名应成功: $(cat "${TMP}/v276-conflict-rename.log")"; fi
+BACKUP_CAMO_REUSE_APPROVED=0; BACKUP_CAMO_DOMAIN=""
+# CDN 冲突改名同逻辑
+python3 - "${TMP}/cf-state.json" <<'PYEOF'
+import json, sys
+state = json.load(open(sys.argv[1]))
+state["records"].append({"id": "conflict-cdn", "type": "A", "zone_id": "zone123",
+                         "name": "cdn.example.com", "content": "198.51.100.20",
+                         "proxied": True, "ttl": 300})
+json.dump(state, open(sys.argv[1], "w"))
+PYEOF
+CFG_CDN_DOMAIN="cdn.example.com"; CFG_CDN_PREFIX="cdn"
+if cf_check_dns_conflicts zone123 cdn.example.com >"${TMP}/v276-conflict-cdn.log" 2>&1 <<'EOF'
+1
+cdnnew
+EOF
+then
+    [ "${CFG_CDN_DOMAIN}" = "cdnnew.example.com" ] \
+        && ok "v2.7.6 CDN域名冲突改名同逻辑" \
+        || bad "v2.7.6 CDN改名: ${CFG_CDN_DOMAIN}"
+else bad "v2.7.6 CDN冲突改名应成功: $(cat "${TMP}/v276-conflict-cdn.log")"; fi
+# --yes 视为已确认覆盖并警告
+CFG_CAMO_DOMAIN="www.example.com"; CFG_CAMO_PREFIX="www"
+DNS_OVERWRITE_APPROVED=" "
+V276_OUT="$(ASSUME_YES=1 cf_check_dns_conflicts zone123 www.example.com </dev/null 2>&1)"
+V276_RC=$?
+if [ "${V276_RC}" -eq 0 ] \
+    && printf '%s' "${V276_OUT}" | grep -q -- '--yes 已确认覆盖'; then
+    ok "v2.7.6 DNS冲突--yes确认覆盖"
+else bad "v2.7.6 --yes覆盖 rc=${V276_RC}: ${V276_OUT}"; fi
+ASSUME_YES=0
+# CNAME 覆盖：批准后 upsert 删 CNAME 建 A/AAAA
+python3 - "${TMP}/cf-state.json" <<'PYEOF'
+import json, sys
+state = json.load(open(sys.argv[1]))
+state["records"] = [r for r in state["records"] if r["name"] != "portal.example.com"]
+state["records"].append({"id": "conflict-cname", "type": "CNAME",
+                         "zone_id": "zone123", "name": "portal.example.com",
+                         "content": "elsewhere.example.net",
+                         "proxied": False, "ttl": 300})
+json.dump(state, open(sys.argv[1], "w"))
+PYEOF
+CFG_CAMO_DOMAIN="portal.example.com"; CFG_CAMO_PREFIX="portal"
+DNS_OVERWRITE_APPROVED=" "
+if cf_check_dns_conflicts zone123 portal.example.com >"${TMP}/v276-conflict-cname.log" 2>&1 <<'EOF'
+2
+EOF
+then
+    cf_upsert_domain_ips zone123 portal.example.com true >/dev/null 2>&1
+    if python3 - "${TMP}/cf-state.json" <<'PYEOF'
+import json, sys
+recs = [r for r in json.load(open(sys.argv[1]))["records"]
+        if r["name"] == "portal.example.com"]
+assert {r["type"] for r in recs} == {"A", "AAAA"}, recs
+PYEOF
+    then ok "v2.7.6 CNAME冲突覆盖删CNAME建A/AAAA"
+    else bad "v2.7.6 CNAME覆盖 upsert"; fi
+else bad "v2.7.6 CNAME冲突覆盖应成功: $(cat "${TMP}/v276-conflict-cname.log")"; fi
+DNS_OVERWRITE_APPROVED=" "
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]

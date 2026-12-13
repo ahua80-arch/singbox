@@ -36,7 +36,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.7.5"
+SCRIPT_VERSION="2.7.6"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -145,6 +145,10 @@ INSTALL_INTERACTIVE=0
 TRAP_RUNNING=0
 MENU_MODE=0
 CF_JOURNAL_FILE=""
+# DNS 冲突覆盖已确认清单（" zone_id:域名 "）：用户在冲突选项里
+# 选了覆盖（或 --yes）才记，upsert 时才据此删 CNAME/多条记录；
+# 只在本次进程内有效，不落状态文件。
+DNS_OVERWRITE_APPROVED=" "
 CHANGE_OLD_FIREWALL_RULES=""
 SYSTEM_NGINX_WAS_ACTIVE=""
 SYSTEM_NGINX_WAS_ENABLED=""
@@ -193,6 +197,7 @@ reset_cfg() {
     CFG_CAMO_OFFICES="" CFG_CAMO_EXT=""
     CFG_STATE_VERSION="" CFG_STATE_SCRIPT_VERSION=""
     BACKUP_CAMO_REUSE_APPROVED=0
+    DNS_OVERWRITE_APPROVED=" "
 }
 reset_cfg
 
@@ -253,11 +258,17 @@ lock_owner_alive() {
 }
 
 lock_contended() {
-    # $1 return|空, $2 锁路径。取不到锁：return 模式返回 1，
-    # 默认 die。
+    # $1 return|skip|空, $2 锁路径。取不到锁：return 模式返回 1
+    # （菜单用），skip 模式返回 2（DDNS/续期定时任务用：撞上
+    # 安装/修改等持锁操作属正常，本轮跳过、下个周期自动重试，
+    # 正常退出不记 systemd failed 假警报），默认 die。
     if [ "$1" = "return" ]; then
         warn "另一个 singbox-lite 实例正在运行（运行锁 $2），请等它结束后再试。"
         return 1
+    fi
+    if [ "$1" = "skip" ]; then
+        log "另一个 singbox-lite 实例正在运行（运行锁 $2），本轮定时任务跳过，下个周期自动重试。"
+        return 2
     fi
     die "另一个 singbox-lite 实例正在运行（运行锁 $2），请等它结束后再试。"
 }
@@ -265,16 +276,24 @@ lock_contended() {
 acquire_lock() {
     # 运行锁：菜单空闲不持有（DDNS/续期定时器可正常跑），
     # 动作执行时才取。$1=return 时取不到只返回 1（菜单用），
-    # 默认 die（CLI 用）。无 flock 时 lockdir fallback，清理
+    # $1=skip 时取不到返回 2（定时任务跳过本轮），默认 die
+    # （CLI 用）。无 flock 时 lockdir fallback，清理
     # 走统一 on_exit_trap，不再单独设 EXIT trap 被覆盖残留。
     [ "${LOCK_HELD}" -eq 1 ] && return 0
-    local lock_arg="${1:-}"
+    local lock_arg="${1:-}" lock_wait=30
+    if [ "${lock_arg}" = "skip" ]; then
+        # 定时任务只短等（默认 5 秒）：持锁方是安装/修改这类
+        # 长操作时不等满 30 秒再跳过；短操作几秒内放锁则照常跑。
+        lock_wait="${SINGBOX_LITE_LOCK_WAIT:-5}"
+        case "${lock_wait}" in ''|*[!0-9]*) lock_wait=5 ;; esac
+        lock_wait="$(normalize_number "${lock_wait}")"
+    fi
     mkdir -p "$(dirname "${LOCK_PATH}")"
     if command -v flock >/dev/null 2>&1; then
         exec 9>>"${LOCK_PATH}"
-        if ! flock -w 30 9; then
+        if ! flock -w "${lock_wait}" 9; then
             exec 9>&-
-            lock_contended "${lock_arg}" "${LOCK_PATH}" || return 1
+            lock_contended "${lock_arg}" "${LOCK_PATH}" || return $?
         fi
         LOCK_MODE="flock"
     else
@@ -310,7 +329,7 @@ acquire_lock() {
             set -- ${owner_line}
             owner_pid="${1:-}"; owner_start="${2:-}"; owner_token="${3:-}"
             if lock_owner_alive "${owner_pid}" "${owner_start}"; then
-                lock_contended "${lock_arg}" "${LOCK_DIR_PATH}" || return 1
+                lock_contended "${lock_arg}" "${LOCK_DIR_PATH}" || return $?
             fi
             case "${owner_pid}" in
                 ''|*[!0-9]*)
@@ -340,13 +359,13 @@ acquire_lock() {
                 else
                     rm -rf "${trash}"
                 fi
-                lock_contended "${lock_arg}" "${LOCK_DIR_PATH}" || return 1
+                lock_contended "${lock_arg}" "${LOCK_DIR_PATH}" || return $?
             fi
             rm -rf "${trash}"
             empty_waits=0
         done
         [ "${LOCK_MODE}" = "lockdir" ] \
-            || { lock_contended "${lock_arg}" "${LOCK_DIR_PATH}" || return 1; }
+            || { lock_contended "${lock_arg}" "${LOCK_DIR_PATH}" || return $?; }
     fi
     LOCK_HELD=1
     LOCK_OWNER_PID="${BASHPID}"
@@ -4428,24 +4447,212 @@ cf_find_records() {
     printf '%s' "${resp}" | jq -c '.result'
 }
 
+dns_overwrite_approved() {
+    # $1 zone_id, $2 域名：冲突覆盖是否已确认。
+    case "${DNS_OVERWRITE_APPROVED}" in
+        *" $1:$2 "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+dns_overwrite_approve() {
+    dns_overwrite_approved "$1" "$2" \
+        || DNS_OVERWRITE_APPROVED="${DNS_OVERWRITE_APPROVED}$1:$2 "
+}
+
+ensure_public_ips_for_dns_check() {
+    # DNS 冲突判断要拿现有记录与本机 IP 比：未探测先探测并存入
+    # CFG（来源 auto，与安装主流程同口径，后续直接复用不重探）。
+    if [ -z "${CFG_PUBLIC_IPV4:-}" ]; then
+        CFG_PUBLIC_IPV4="$(detect_public_ipv4 2>/dev/null || true)"
+        [ -n "${CFG_PUBLIC_IPV4}" ] \
+            && [ -z "${CFG_PUBLIC_IPV4_SOURCE:-}" ] \
+            && CFG_PUBLIC_IPV4_SOURCE="auto"
+    fi
+    if [ -z "${CFG_PUBLIC_IPV6:-}" ]; then
+        CFG_PUBLIC_IPV6="$(detect_public_ipv6 2>/dev/null || true)"
+        [ -n "${CFG_PUBLIC_IPV6}" ] \
+            && [ -z "${CFG_PUBLIC_IPV6_SOURCE:-}" ] \
+            && CFG_PUBLIC_IPV6_SOURCE="auto"
+    fi
+    return 0
+}
+
+dns_conflict_rename() {
+    # $1 camo|cdn, $2 冲突域名。问新前缀并更新 CFG 域名；
+    # 取消/EOF 返回 1。改名后调用方重新检查新域名 DNS。
+    local kind="$1" old_name="$2" zone="" default="" answer="" new_name=""
+    if [ "${kind}" = "camo" ]; then
+        zone="${CFG_CAMO_ZONE:-${CFG_ZONE}}"
+        default="$(camo_company_prefix)"
+        [ "${default}" = "$(domain_prefix_in_zone "${old_name}" "${zone}")" ] \
+            && default=""
+    else
+        zone="${CFG_ZONE}"
+        default="$(random_cdn_prefix "${zone}")"
+    fi
+    while :; do
+        if [ -n "${default}" ]; then
+            printf '新%s前缀（只输前缀，回车=%s，完整域名为 %s.%s；@ 表示主域名本身，0 取消）: ' \
+                "$([ "${kind}" = "camo" ] && printf '伪装' || printf 'CDN')" \
+                "${default}" "${default}" "${zone}"
+        else
+            printf '新%s前缀（只输前缀，完整域名为 <前缀>.%s；@ 表示主域名本身，0 取消）: ' \
+                "$([ "${kind}" = "camo" ] && printf '伪装' || printf 'CDN')" \
+                "${zone}"
+        fi
+        prompt_read answer || return 1
+        [ "${answer}" = "0" ] && return 1
+        [ -n "${answer}" ] || answer="${default}"
+        answer="$(normalize_domain "${answer}")"
+        if ! validate_prefix "${answer}"; then
+            printf '前缀不合法（字母/数字/连字符/点），请重输。\n\n'
+            continue
+        fi
+        new_name="$(join_domain "${answer}" "${zone}")"
+        if [ "${new_name}" = "${old_name}" ]; then
+            printf '与冲突域名相同，请换一个前缀。\n\n'
+            continue
+        fi
+        if { [ "${kind}" = "camo" ] && [ "${new_name}" = "${CFG_CDN_DOMAIN:-}" ]; } \
+            || { [ "${kind}" = "cdn" ] && [ "${new_name}" = "${CFG_CAMO_DOMAIN:-}" ]; } \
+            || [ "${new_name}" = "$(normalize_domain "${CFG_REALITY_TARGET:-}")" ]; then
+            printf '新域名 %s 与另一自有域名/Reality 域名冲突，请换一个前缀。\n\n' \
+                "${new_name}"
+            continue
+        fi
+        if [ "${kind}" = "camo" ]; then
+            CFG_CAMO_PREFIX="${answer}"; CFG_CAMO_DOMAIN="${new_name}"
+            if [ "${BACKUP_CAMO_REUSE_APPROVED:-0}" -eq 1 ] \
+                && [ "${new_name}" != "${BACKUP_CAMO_DOMAIN:-}" ]; then
+                BACKUP_CAMO_REUSE_APPROVED=0
+                log "已改名，备份证书域名 ${BACKUP_CAMO_DOMAIN} 不再复用（备份保留不动），新域名证书将重新签发。"
+            fi
+        else
+            CFG_CDN_PREFIX="${answer}"; CFG_CDN_DOMAIN="${new_name}"
+        fi
+        log "已改名为 ${new_name}，重新检查 DNS。"
+        return 0
+    done
+}
+
+cf_check_one_dns_conflict() {
+    # $1 zone_id, $2 域名。现有 DNS 指向本机直接用；指向别的
+    # IP/CNAME/多条记录提示冲突，选项改名/覆盖确认/取消
+    # （--yes 视为已确认覆盖）。取消/EOF 返回 1，不 die，
+    # 调用方按上下文取消安装/修改。覆盖只记批准清单，真正删
+    # CNAME/多条记录在 upsert 时（确认后、事务内）才执行。
+    local zone_id="$1" name="$2" kind=""
+    [ "${name}" = "${CFG_CAMO_DOMAIN:-}" ] && kind="camo"
+    [ "${name}" = "${CFG_CDN_DOMAIN:-}" ] && kind="cdn"
+    while :; do
+        local cname_recs a_recs aaaa_recs
+        cname_recs="$(cf_find_records "${zone_id}" CNAME "${name}")" || return 1
+        a_recs="$(cf_find_records "${zone_id}" A "${name}")" || return 1
+        aaaa_recs="$(cf_find_records "${zone_id}" AAAA "${name}")" || return 1
+        local cname_count a_count aaaa_count
+        cname_count="$(printf '%s' "${cname_recs}" | jq 'length')"
+        a_count="$(printf '%s' "${a_recs}" | jq 'length')"
+        aaaa_count="$(printf '%s' "${aaaa_recs}" | jq 'length')"
+        if [ "${cname_count}" = "0" ] && [ "${a_count}" = "0" ] \
+            && [ "${aaaa_count}" = "0" ]; then
+            return 0
+        fi
+        ensure_public_ips_for_dns_check
+        local conflicts="" mine=""
+        if [ "${cname_count}" != "0" ]; then
+            conflicts="${conflicts}CNAME -> $(printf '%s' "${cname_recs}" | jq -r '[.[].content] | join(", ")')；"
+        fi
+        if [ "${a_count}" -gt 1 ]; then
+            conflicts="${conflicts}A 多条 -> $(printf '%s' "${a_recs}" | jq -r '[.[].content] | join(", ")')；"
+        elif [ "${a_count}" = "1" ]; then
+            local a_content
+            a_content="$(printf '%s' "${a_recs}" | jq -r '.[0].content')"
+            if [ -n "${CFG_PUBLIC_IPV4:-}" ] \
+                && [ "${a_content}" = "${CFG_PUBLIC_IPV4}" ]; then
+                mine="${mine}A -> ${a_content}；"
+            else
+                conflicts="${conflicts}A -> ${a_content}（本机 IPv4 ${CFG_PUBLIC_IPV4:-未探测到}）；"
+            fi
+        fi
+        if [ "${aaaa_count}" -gt 1 ]; then
+            conflicts="${conflicts}AAAA 多条 -> $(printf '%s' "${aaaa_recs}" | jq -r '[.[].content] | join(", ")')；"
+        elif [ "${aaaa_count}" = "1" ]; then
+            local aaaa_content
+            aaaa_content="$(printf '%s' "${aaaa_recs}" | jq -r '.[0].content')"
+            if [ -n "${CFG_PUBLIC_IPV6:-}" ] \
+                && [ "${aaaa_content}" = "${CFG_PUBLIC_IPV6}" ]; then
+                mine="${mine}AAAA -> ${aaaa_content}；"
+            else
+                conflicts="${conflicts}AAAA -> ${aaaa_content}（本机 IPv6 ${CFG_PUBLIC_IPV6:-未探测到}）；"
+            fi
+        fi
+        if [ -z "${conflicts}" ]; then
+            log "Cloudflare: ${name} 已有 DNS 记录且指向本机（${mine}），直接使用。"
+            return 0
+        fi
+        if [ "${ASSUME_YES}" -eq 1 ]; then
+            warn "DNS 冲突: ${name} 现有记录指向别处（${conflicts}），--yes 已确认覆盖为本机 IP。"
+            dns_overwrite_approve "${zone_id}" "${name}"
+            return 0
+        fi
+        warn "DNS 冲突: ${name} 现有记录指向别处（${conflicts}），直接使用会把该域名流量切到本机。"
+        local choice=""
+        while :; do
+            [ -n "${kind}" ] \
+                && printf '  1) 改名（换一个%s前缀）\n\n' \
+                    "$([ "${kind}" = "camo" ] && printf '伪装' || printf 'CDN')"
+            printf '  2) 覆盖（把现有记录改指向本机，原指向失效）\n\n'
+            printf '  0) 取消\n\n'
+            printf '选择: '
+            if ! prompt_read choice; then
+                log "已取消（输入结束），未做改动。"
+                return 1
+            fi
+            choice="$(normalize_number "${choice}")"
+            case "${choice}" in
+                1)
+                    [ -n "${kind}" ] || { printf '输入不合法，请选 2/0。\n\n'; continue; }
+                    dns_conflict_rename "${kind}" "${name}" || return 1
+                    if [ "${kind}" = "camo" ]; then
+                        name="${CFG_CAMO_DOMAIN}"
+                    else
+                        name="${CFG_CDN_DOMAIN}"
+                    fi
+                    break
+                    ;;
+                2)
+                    dns_overwrite_approve "${zone_id}" "${name}"
+                    log "已确认覆盖 ${name} 的现有 DNS 记录，执行时改指向本机。"
+                    return 0
+                    ;;
+                0)
+                    log "已取消，未做改动。"
+                    return 1
+                    ;;
+                *)
+                    if [ -n "${kind}" ]; then
+                        printf '输入不合法，请选 1/2/0。\n\n'
+                    else
+                        printf '输入不合法，请选 2/0。\n\n'
+                    fi
+                    ;;
+            esac
+        done
+    done
+}
+
 cf_check_dns_conflicts() {
-    # $1 zone_id, 其余为域名。CNAME 冲突报错；已有 A/AAAA 提示将更新。
+    # $1 zone_id, 其余为域名（伪装/CDN）。逐个冲突检测，
+    # 任一取消返回 1。安装（含备份证书自动设置域名）、增协议、
+    # 修改改域名共用同一逻辑。
     local zone_id="$1"; shift
-    local name cname_count a_count aaaa_count
+    local name
     for name in "$@"; do
         [ -n "${name}" ] || continue
-        cname_count="$(cf_find_records "${zone_id}" CNAME "${name}" | jq 'length')"
-        [ "${cname_count}" = "0" ] \
-            || die "${name} 已有 CNAME 记录，与 A/AAAA 记录冲突。请先在 Cloudflare 删除该 CNAME 再重试。"
-        a_count="$(cf_find_records "${zone_id}" A "${name}" | jq 'length')"
-        aaaa_count="$(cf_find_records "${zone_id}" AAAA "${name}" | jq 'length')"
-        if [ "${a_count}" -gt 1 ] || [ "${aaaa_count}" -gt 1 ]; then
-            die "${name} 有多条 A/AAAA 记录（A=${a_count} AAAA=${aaaa_count}），无法确定更新哪条。请在 Cloudflare 清理到每种至多一条再重试。"
-        fi
-        if [ "${a_count}" = "1" ] || [ "${aaaa_count}" = "1" ]; then
-            log "Cloudflare: ${name} 已有 DNS 记录，安装时将更新为本机 IP。"
-        fi
+        cf_check_one_dns_conflict "${zone_id}" "${name}" || return 1
     done
+    return 0
 }
 
 cf_upsert_record() {
@@ -4454,6 +4661,12 @@ cf_upsert_record() {
     local records count record_id current proxied body
     records="$(cf_find_records "${zone_id}" "${rtype}" "${name}")"
     count="$(printf '%s' "${records}" | jq 'length')"
+    if [ "${count}" -gt 1 ] && dns_overwrite_approved "${zone_id}" "${name}"; then
+        # 冲突时用户已确认覆盖：多条同类型记录全删后重建本机一条
+        # （逐条记补偿日志，失败回滚恢复）。
+        cf_delete_record_type "${zone_id}" "${rtype}" "${name}"
+        records="[]"; count="0"
+    fi
     body="$(jq -cn --arg type "${rtype}" --arg name "${name}" --arg ip "${ip}" \
         --argjson proxied "${proxied_want}" \
         '{type:$type,name:$name,content:$ip,ttl:300,proxied:$proxied}')"
@@ -4489,7 +4702,12 @@ cf_upsert_a() { cf_upsert_record "$1" A "$2" "$3" "${4:-false}"; }
 
 cf_upsert_domain_ips() {
     # $1 zone_id, $2 域名, $3 proxied。按本机 v4/v6 建 A/AAAA。
+    # 冲突覆盖已确认时先删同名 CNAME（记补偿日志），否则
+    # A/AAAA 与 CNAME 不能共存、API 会拒绝创建。
     local zone_id="$1" name="$2" proxied="${3:-false}"
+    if dns_overwrite_approved "${zone_id}" "${name}"; then
+        cf_delete_record_type "${zone_id}" CNAME "${name}"
+    fi
     [ -n "${CFG_PUBLIC_IPV4}" ] \
         && cf_upsert_record "${zone_id}" A "${name}" "${CFG_PUBLIC_IPV4}" "${proxied}"
     [ -n "${CFG_PUBLIC_IPV6}" ] \
@@ -7056,9 +7274,17 @@ EOF
 
 normalize_node_name_prefix() {
     # 去首尾空格与连字符/下划线，避免生成 TEST--Reality 双连字符；
-    # 内部非法字符原样保留，由调用方校验报错。空输入（清空）返回空。
+    # 国旗 emoji 后统一一个空格（🇺🇸 US-XTOM，存量无空格前缀
+    # 显示时也自动补）；内部其它非法字符原样保留，由调用方校验
+    # 报错。空输入（清空）返回空。
+    local LC_ALL=C
     local prefix="$1"
     prefix="$(printf '%s' "${prefix}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    local pre=$'\360\237\207' lo=$'\246' hi=$'\277'
+    local re="^(${pre}[${lo}-${hi}]${pre}[${lo}-${hi}])[[:space:]]*(.*)$"
+    if [[ "${prefix}" =~ ${re} ]] && [ -n "${BASH_REMATCH[2]}" ]; then
+        prefix="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+    fi
     while :; do
         case "${prefix}" in
             [-_]*) prefix="${prefix#?}" ;;
@@ -7084,7 +7310,8 @@ country_flag() {
 
 valid_node_name_prefix() {
     # 合法前缀：空（清空）/ 字母数字连字符下划线 / 国旗 emoji
-    # （两区域指示符）+ 同上 ASCII 部分，如 🇺🇸US-XTOM。
+    # （两区域指示符）+ 空格 + 同上 ASCII 部分，如 🇺🇸 US-XTOM
+    # （存量无空格写法也接受，规范化时补空格）。
     # 纯国旗无 ASCII 部分不合法。按字节匹配（LC_ALL=C），
     # 区域指示符 UTF-8 为 F0 9F 87 A6-BF 两组。
     local LC_ALL=C
@@ -7093,7 +7320,7 @@ valid_node_name_prefix() {
     local pre=$'\360\237\207' lo=$'\246' hi=$'\277'
     local re="^${pre}[${lo}-${hi}]${pre}[${lo}-${hi}](.*)$"
     if [[ "${prefix}" =~ ${re} ]]; then
-        rest="${BASH_REMATCH[1]}"
+        rest="${BASH_REMATCH[1]# }"
     fi
     case "${rest}" in
         ''|*[!A-Za-z0-9_-]*) return 1 ;;
@@ -7136,8 +7363,8 @@ org_first_word() {
 }
 
 auto_node_name_prefix() {
-    # 自动生成节点名前缀「国旗+国家代码-公司名首词」（如
-    # 🇸🇬SG-ZENIX），多台
+    # 自动生成节点名前缀「国旗 国家代码-公司名首词」（如
+    # 🇸🇬 SG-ZENIX），多台
     # VPS 导入同一客户端时可区分。公司首词查不到/不合法时回退
     # 「国家-ASN」（如 SG-AS209604）。用本机公网 IP 查常规 IP 信息
     # 服务（ipapi.co / ipinfo.io），短超时、失败不阻断：都查不到
@@ -7183,9 +7410,9 @@ auto_node_name_prefix() {
         | tr 'a-z' 'A-Z' || true)"
     local prefix="" tag="${company:-${asn}}"
     if printf '%s' "${country}" | grep -Eq '^[A-Z]{2}$' && [ -n "${tag}" ]; then
-        prefix="$(country_flag "${country}")${country}-${tag}"
+        prefix="$(country_flag "${country}") ${country}-${tag}"
     elif printf '%s' "${country}" | grep -Eq '^[A-Z]{2}$'; then
-        prefix="$(country_flag "${country}")${country}"
+        prefix="$(country_flag "${country}") ${country}"
     elif [ -n "${tag}" ]; then
         # 查不到国家不加国旗
         prefix="${tag}"
@@ -9882,14 +10109,14 @@ install_probe_and_dns_check() {
     derive_domains
     ( validate_cfg_domains ) || return 1
     if feature_enabled cdn; then
-        ( cf_check_dns_conflicts "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}" ) \
+        cf_check_dns_conflicts "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}" \
             || return 1
     fi
     if separate_camo_zone; then
-        ( cf_check_dns_conflicts "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}" ) \
+        cf_check_dns_conflicts "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}" \
             || return 1
     elif feature_enabled camo; then
-        ( cf_check_dns_conflicts "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}" ) \
+        cf_check_dns_conflicts "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}" \
             || return 1
     fi
     return 0
@@ -10301,12 +10528,16 @@ cmd_install() {
                     die "伪装主域名 ${CFG_CAMO_ZONE} 权限不足，缺: ${CF_MISSING_PERMISSIONS}。"
                 fi
             fi
-            feature_enabled cdn && cf_check_dns_conflicts "${CFG_ZONE_ID}" \
-                "${CFG_CDN_DOMAIN}"
+            if feature_enabled cdn; then
+                cf_check_dns_conflicts "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}" \
+                    || die "DNS 冲突未处理，已取消安装（改名/覆盖确认后重试，非交互覆盖请加 --yes）。"
+            fi
             if separate_camo_zone; then
-                cf_check_dns_conflicts "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}"
+                cf_check_dns_conflicts "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}" \
+                    || die "DNS 冲突未处理，已取消安装（改名/覆盖确认后重试，非交互覆盖请加 --yes）。"
             elif feature_enabled camo; then
-                cf_check_dns_conflicts "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}"
+                cf_check_dns_conflicts "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}" \
+                    || die "DNS 冲突未处理，已取消安装（改名/覆盖确认后重试，非交互覆盖请加 --yes）。"
             fi
         fi
     fi
@@ -10638,15 +10869,65 @@ doctor_cert() {
     fi
 }
 
+doctor_min_cert_days() {
+    # 在用证书组里最小剩余天数；无证书组/文件缺失/解析失败返回 1。
+    local group domains cert key days min=""
+    while IFS='|' read -r group domains cert key; do
+        [ -n "${group}" ] || continue
+        [ -f "${cert}" ] || return 1
+        days="$(cert_days_left "${cert}")" || return 1
+        case "${days}" in ''|*[!0-9-]*) return 1 ;; esac
+        if [ -z "${min}" ] || [ "${days}" -lt "${min}" ]; then
+            min="${days}"
+        fi
+    done <<EOF_DMC
+$(cert_groups)
+EOF_DMC
+    [ -n "${min}" ] || return 1
+    printf '%s' "${min}"
+}
+
 doctor_status_file() {
-    # $1 状态文件, $2 显示名, $3 是否必需
-    local content mtime age
+    # $1 状态文件, $2 显示名, $3 是否必需, $4 定时器 unit（可空）,
+    # $5=1 时暂无记录还须证书剩余 >30 天（续期用；DDNS 与证书
+    # 无关不传）。新装定时器尚未首跑属正常，不报 ⚠ 假警报：
+    # 定时器正常（续期再加证书 >30 天）显示 ✓ 并注明尚未首跑，
+    # 只有定时器异常或证书临期/无法核实才 ⚠。
+    local content mtime age timer_state min_days
     if [ "$3" != "1" ]; then
         doctor_report pass "$2" "未启用（当前功能不需要）"
         return 0
     fi
     if [ ! -f "$1" ]; then
-        doctor_report warn "$2" "暂无记录（定时器尚未运行）"
+        if [ -n "${4:-}" ]; then
+            timer_state="$(service_state "$4")"
+            if [ "${timer_state}" != "active" ]; then
+                doctor_report warn "$2" \
+                    "暂无记录，且定时器 $4 状态 ${timer_state}，无法自动运行（journalctl -u $4 查看）"
+                return 0
+            fi
+        fi
+        if [ "${5:-}" = "1" ]; then
+            if ! min_days="$(doctor_min_cert_days)"; then
+                doctor_report warn "$2" \
+                    "暂无记录，且证书到期无法核实，无法确认续期是否来得及"
+                return 0
+            fi
+            if [ "${min_days}" -le 30 ]; then
+                doctor_report warn "$2" \
+                    "暂无记录，且证书剩余 ${min_days} 天（≤30 天），请确认续期定时器能跑通"
+                return 0
+            fi
+            doctor_report pass "$2" \
+                "暂无记录（定时器尚未首跑，定时器正常，证书剩余 ${min_days} 天，下个周期自动运行）"
+            return 0
+        fi
+        if [ -n "${4:-}" ]; then
+            doctor_report pass "$2" \
+                "暂无记录（定时器尚未首跑，定时器正常，下个周期自动运行）"
+        else
+            doctor_report warn "$2" "暂无记录（定时器尚未运行）"
+        fi
         return 0
     fi
     content="$(cat "$1" 2>/dev/null || true)"
@@ -10989,8 +11270,10 @@ EOF_DC
         doctor_report pass "证书" "无域名功能，不需要"
     fi
     if needs_cf_cert; then
-        doctor_status_file "${DDNS_STATUS_PATH}" "DDNS 最近结果" 1
-        doctor_status_file "${RENEW_STATUS_PATH}" "续期最近结果" 1
+        doctor_status_file "${DDNS_STATUS_PATH}" "DDNS 最近结果" 1 \
+            singbox-lite-ddns.timer
+        doctor_status_file "${RENEW_STATUS_PATH}" "续期最近结果" 1 \
+            singbox-lite-renew.timer 1
     else
         doctor_status_file "${DDNS_STATUS_PATH}" "DDNS 最近结果" 0
     fi
@@ -11931,14 +12214,17 @@ cmd_enable() {
     enable_new_listener_checks "${old_features}" "${feature}"
     if needs_cf_cert; then
         case "${feature}" in
-            cdn) cf_check_dns_conflicts "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}" ;;
+            cdn) cf_check_dns_conflicts "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}" \
+                    || return 1 ;;
             anytls|hy2|camo)
                 if separate_camo_zone; then
                     [ -n "${CFG_CAMO_ZONE_ID}" ] \
                         || CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
-                    cf_check_dns_conflicts "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}"
+                    cf_check_dns_conflicts "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}" \
+                        || return 1
                 else
-                    cf_check_dns_conflicts "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}"
+                    cf_check_dns_conflicts "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}" \
+                        || return 1
                 fi
                 ;;
         esac
@@ -12503,14 +12789,33 @@ cmd_set_domain() {
     derive_domains
     validate_cfg_domains
     ensure_cf_for_feature "${kind}"
+    local dns_check_rc=0
     if [ "${kind}" = "cdn" ]; then
-        cf_check_dns_conflicts "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}"
+        cf_check_dns_conflicts "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}" \
+            || dns_check_rc=$?
     elif separate_camo_zone; then
         [ -n "${CFG_CAMO_ZONE_ID}" ] \
             || CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
-        cf_check_dns_conflicts "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}"
+        cf_check_dns_conflicts "${CFG_CAMO_ZONE_ID}" "${CFG_CAMO_DOMAIN}" \
+            || dns_check_rc=$?
     else
-        cf_check_dns_conflicts "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}"
+        cf_check_dns_conflicts "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}" \
+            || dns_check_rc=$?
+    fi
+    if [ "${dns_check_rc}" -ne 0 ]; then
+        CFG_CAMO_ZONE="${old_camo_zone}"; CFG_ZONE="${old_main_zone}"
+        CFG_SEPARATE_CAMO_ZONE="${old_sep}"
+        CFG_CAMO_PREFIX="${old_camo_prefix}"; CFG_CDN_PREFIX="${old_cdn_prefix}"
+        CFG_CAMO_DOMAIN="${old_camo_domain}"; CFG_CDN_DOMAIN="${old_cdn_domain}"
+        CFG_ZONE_ID=""; CFG_CAMO_ZONE_ID=""
+        return 1
+    fi
+    # 冲突选项里改了名：同步新前缀/新域名，后续确认与删旧数据
+    # 都以改名后的域名为准。
+    if [ "${kind}" = "camo" ]; then
+        prefix="${CFG_CAMO_PREFIX}"; new_domain="${CFG_CAMO_DOMAIN}"
+    else
+        prefix="${CFG_CDN_PREFIX}"; new_domain="${CFG_CDN_DOMAIN}"
     fi
     local ssl_note=""
     if [ "${kind}" = "cdn" ] || [ "$(domain_proxied)" = "true" ]; then
@@ -14424,7 +14729,7 @@ main() {
         migrate_state
         return 0
     fi
-    local cmd="" cmd_arg="" cmd_arg2="" cmd_arg3=""
+    local cmd="" cmd_arg="" cmd_arg2="" cmd_arg3="" lock_rc=0
     CLI_SEEN_OPTS=" "
     CLI_CMD_SEEN=""
     while [ $# -gt 0 ]; do
@@ -14652,6 +14957,14 @@ main() {
             if [ "${cmd_arg}" != "status" ]; then
                 require_root; acquire_lock
             fi ;;
+        ddns|renew-cert)
+            # 定时器入口：撞上安装/修改持锁时跳过本轮、正常
+            # 退出（下个周期自动重试），不记 systemd failed。
+            require_root
+            acquire_lock skip || lock_rc=$?
+            [ "${lock_rc}" -eq 2 ] && return 0
+            [ "${lock_rc}" -eq 0 ] || return "${lock_rc}"
+            ;;
         *) require_root; acquire_lock ;;
     esac
     case "${cmd}" in
