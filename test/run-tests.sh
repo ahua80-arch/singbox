@@ -1984,7 +1984,7 @@ else bad "v2.6.3 残留绑定: direct=$(bindings_display direct) stale=$(cred_fi
 rm -f "${CREDENTIALS_DIR}/relay-stale.json" "${CREDENTIALS_DIR}/relay-stale2.json"
 # v2.7.0 安装顺序：先输API→统一伪装→选协议→选CDN才建CDN域名
 if grep -q '本脚本必须有域名（Cloudflare 托管）：先输入 Cloudflare API' "${SCRIPT_DIR}/install.sh" \
-    && grep -q 'collect_camo_domain || return 1' "${SCRIPT_DIR}/install.sh" \
+    && grep -q 'collect_camo_domain auto || return 1' "${SCRIPT_DIR}/install.sh" \
     && grep -q '选了 CDN 才建 CDN 域名+证书' "${SCRIPT_DIR}/install.sh" \
     && grep -q '伪装域名同时用作 AnyTLS/Hy2 的 TLS' "${SCRIPT_DIR}/install.sh" \
     && ! grep -q '只选 reality/ss2022 不问 API' "${SCRIPT_DIR}/install.sh"; then
@@ -4071,9 +4071,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.7.4"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.7.4' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.7.4" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.7.5"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.7.5' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.7.5" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -6590,6 +6590,140 @@ cf_cleanup_best_effort 1 0 0 >/dev/null 2>&1
 [ "${CF_CLEANUP_PENDING}" = "DNS记录www.example.com" ] \
     && ok "v2.7.4 无Token未删DNS具体记清单" || bad "v2.7.4 pending清单: ${CF_CLEANUP_PENDING}"
 
+
+# ---- v2.7.5 重装备份证书配合域名选择 ----
+# 有效备份：选域名时明确提醒并一步到位自动设置伪装域名/
+# 主域名/公司名（不消费输入），汇总改域名时可改选新域名。
+rm -rf "${CERT_BACKUP_DIR}"
+mkdir -p "${CERT_BACKUP_DIR}"
+make_test_cert "${CERT_BACKUP_DIR}/cert.pem" "${CERT_BACKUP_DIR}/key.pem" \
+    90 longbridge.sunshh.com
+CF_ZONES_JSON='[{"name":"sunshh.com"},{"name":"example.com"}]'
+reset_cfg; CFG_FEATURES=""
+collect_camo_domain auto </dev/null >"${TMP}/v275-auto.log" 2>&1
+if [ "${CFG_CAMO_DOMAIN}" = "longbridge.sunshh.com" ] \
+    && [ "${CFG_CAMO_ZONE}" = "sunshh.com" ] \
+    && [ "${CFG_ZONE}" = "sunshh.com" ] \
+    && [ "${CFG_CAMO_PREFIX}" = "longbridge" ] \
+    && [ "${CFG_CAMO_COMPANY}" = "Longbridge Systems" ] \
+    && [ "${BACKUP_CAMO_REUSE_APPROVED}" -eq 1 ] \
+    && grep -q '检测到备份证书，域名 longbridge.sunshh.com' "${TMP}/v275-auto.log" \
+    && grep -q '已自动设置伪装域名 longbridge.sunshh.com、主域名 sunshh.com、伪装站公司 Longbridge Systems' "${TMP}/v275-auto.log" \
+    && grep -q '同步添加/更新 DNS，复用备份证书不重新签发' "${TMP}/v275-auto.log" \
+    && grep -q 'collect_camo_domain auto' "${SCRIPT_DIR}/install.sh"; then
+    ok "v2.7.5 有效备份自动设置伪装域名/主域名/公司名并提醒"
+else bad "v2.7.5 备份自动设置: domain=${CFG_CAMO_DOMAIN} zone=${CFG_ZONE} prefix=${CFG_CAMO_PREFIX} company=${CFG_CAMO_COMPANY} approved=${BACKUP_CAMO_REUSE_APPROVED} log=$(cat "${TMP}/v275-auto.log")"; fi
+# 汇总返回改域名：问是否继续用备份，选 n 改选新域名
+collect_camo_domain ask >"${TMP}/v275-decline.log" 2>&1 <<'EOF'
+n
+portal
+2
+EOF
+if [ "${CFG_CAMO_DOMAIN}" = "portal.example.com" ] \
+    && [ "${CFG_CAMO_ZONE}" = "example.com" ] \
+    && [ "${BACKUP_CAMO_REUSE_APPROVED}" -eq 0 ] \
+    && grep -q '检测到备份证书，域名 longbridge.sunshh.com' "${TMP}/v275-decline.log" \
+    && grep -q '不使用备份证书域名 longbridge.sunshh.com，改选新伪装域名' "${TMP}/v275-decline.log"; then
+    ok "v2.7.5 汇总改域名可改选新域名"
+else bad "v2.7.5 改选新域名: domain=${CFG_CAMO_DOMAIN} approved=${BACKUP_CAMO_REUSE_APPROVED} log=$(cat "${TMP}/v275-decline.log")"; fi
+# 备份主域名不在当前 Token：明确提醒检测到但无法加 DNS，走新域名
+CF_ZONES_JSON='[{"name":"example.com"}]'
+reset_cfg; CFG_FEATURES=""
+collect_camo_domain auto >"${TMP}/v275-unavail.log" 2>&1 <<'EOF'
+
+EOF
+if [ "${CFG_CAMO_DOMAIN}" != "longbridge.sunshh.com" ] \
+    && [ "${CFG_CAMO_ZONE}" = "example.com" ] \
+    && [ "${BACKUP_CAMO_REUSE_APPROVED}" -eq 0 ] \
+    && grep -q '检测到备份证书，域名 longbridge.sunshh.com' "${TMP}/v275-unavail.log" \
+    && grep -q '当前 Token 下没有它的主域名，无法为它添加 DNS' "${TMP}/v275-unavail.log"; then
+    ok "v2.7.5 备份主域名不在Token明确提醒走新域名"
+else bad "v2.7.5 备份不可用提醒: domain=${CFG_CAMO_DOMAIN} log=$(cat "${TMP}/v275-unavail.log")"; fi
+# 双 SAN 备份：第二域名预置 CDN，选 CDN 回车保留整张复用
+make_test_cert "${CERT_BACKUP_DIR}/cert.pem" "${CERT_BACKUP_DIR}/key.pem" \
+    90 longbridge.sunshh.com "longbridge.sunshh.com,cdnabc.sunshh.com"
+CF_ZONES_JSON='[{"name":"sunshh.com"}]'
+reset_cfg; CFG_FEATURES=""; CFG_TOKEN="test-token"
+CFG_PUBLIC_IPV4="203.0.113.10"; CFG_PUBLIC_IPV4_SOURCE="manual"
+collect_camo_domain auto </dev/null >"${TMP}/v275-double.log" 2>&1
+CFG_FEATURES="reality,anytls,cdn,camo"
+collect_selected_domains >"${TMP}/v275-double2.log" 2>&1 <<'EOF'
+
+www.microsoft.com
+EOF
+if [ "${CFG_CAMO_DOMAIN}" = "longbridge.sunshh.com" ] \
+    && [ "${CFG_CDN_DOMAIN}" = "cdnabc.sunshh.com" ] \
+    && [ "${CFG_CDN_PREFIX}" = "cdnabc" ] \
+    && backup_reuse_will_apply \
+    && grep -q '备份证书还含 cdnabc.sunshh.com' "${TMP}/v275-double.log"; then
+    ok "v2.7.5 双SAN备份第二域名预置CDN整张复用"
+else bad "v2.7.5 双SAN预置: camo=${CFG_CAMO_DOMAIN} cdn=${CFG_CDN_DOMAIN} log=$(cat "${TMP}/v275-double.log" "${TMP}/v275-double2.log")"; fi
+# 签发阶段认选域名时批准，不再二次询问（mock acme --issue 失败兜底）
+make_test_cert "${CERT_BACKUP_DIR}/cert.pem" "${CERT_BACKUP_DIR}/key.pem" \
+    90 longbridge.sunshh.com
+mkdir -p "${TMP}/v275-acme"
+cat > "${TMP}/v275-acme/acme.sh" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "${TMP}/v275-acme.log"
+case " \$* " in *" --issue "*) exit 1 ;; esac
+exit 0
+EOF
+chmod +x "${TMP}/v275-acme/acme.sh"
+: > "${TMP}/v275-acme.log"
+ACME_HOME="${TMP}/v275-acme"
+reset_cfg
+CFG_FEATURES="anytls,camo"; CFG_CAMO_DOMAIN="longbridge.sunshh.com"
+CFG_CAMO_PREFIX="longbridge"; CFG_CAMO_ZONE="sunshh.com"
+CFG_ZONE="sunshh.com"; CFG_SEPARATE_CAMO_ZONE=0
+BACKUP_CAMO_REUSE_APPROVED=1; ASSUME_YES=0
+rm -f "${CERT_PATH}" "${KEY_PATH}"
+issue_certs >"${TMP}/v275-issue.log" 2>&1
+if cmp -s "${CERT_PATH}" "${CERT_BACKUP_DIR}/cert.pem" \
+    && grep -q '已在选域名时确认复用，不重新申请' "${TMP}/v275-issue.log" \
+    && ! grep -q -- '--issue' "${TMP}/v275-acme.log"; then
+    ok "v2.7.5 签发阶段复用备份不二次询问不重签"
+else bad "v2.7.5 签发复用: log=$(cat "${TMP}/v275-issue.log") acme=$(cat "${TMP}/v275-acme.log")"; fi
+# 非交互未给伪装前缀：自动采用给定主域名下的备份域名
+cat > "${TMP}/v275.env" <<'EOF'
+CLOUDFLARE_TOKEN=test-token
+ZONE_NAME=sunshh.com
+FEATURES=anytls
+EOF
+( SINGBOX_ENV_FILE="${TMP}/v275.env" load_input >"${TMP}/v275-load.log" 2>&1 \
+    && [ "${CFG_CAMO_DOMAIN}" = "longbridge.sunshh.com" ] \
+    && [ "${CFG_CAMO_PREFIX}" = "longbridge" ] \
+    && [ "${CFG_CAMO_COMPANY}" = "Longbridge Systems" ] \
+    && [ "${BACKUP_CAMO_REUSE_APPROVED}" -eq 1 ] ) \
+    && grep -q '检测到备份证书，域名 longbridge.sunshh.com' "${TMP}/v275-load.log" \
+    && ok "v2.7.5 非交互未给前缀自动采用备份域名" \
+    || bad "v2.7.5 非交互自动采用: $(cat "${TMP}/v275-load.log")"
+# 非交互给了 CAMO_PREFIX：尊重给定，不擅自换备份域名
+cat > "${TMP}/v275-given.env" <<'EOF'
+CLOUDFLARE_TOKEN=test-token
+ZONE_NAME=sunshh.com
+CAMO_PREFIX=portal
+FEATURES=anytls
+EOF
+( SINGBOX_ENV_FILE="${TMP}/v275-given.env" load_input >/dev/null 2>&1 \
+    && [ "${CFG_CAMO_DOMAIN}" = "portal.sunshh.com" ] \
+    && [ "${BACKUP_CAMO_REUSE_APPROVED}" -eq 0 ] ) \
+    && ok "v2.7.5 非交互给定前缀尊重给定" || bad "v2.7.5 非交互给定前缀"
+# 30 天内到期备份：明确提醒检测到但不自动采用
+make_test_cert "${CERT_BACKUP_DIR}/cert.pem" "${CERT_BACKUP_DIR}/key.pem" \
+    10 longbridge.sunshh.com
+CF_ZONES_JSON='[{"name":"sunshh.com"}]'
+reset_cfg; CFG_FEATURES=""
+collect_camo_domain auto >"${TMP}/v275-short.log" 2>&1 <<'EOF'
+
+EOF
+if [ "${CFG_CAMO_DOMAIN}" != "longbridge.sunshh.com" ] \
+    && [ "${BACKUP_CAMO_REUSE_APPROVED}" -eq 0 ] \
+    && grep -q '检测到备份证书，域名 longbridge.sunshh.com' "${TMP}/v275-short.log" \
+    && grep -q '证书不可复用' "${TMP}/v275-short.log"; then
+    ok "v2.7.5 临期备份提醒但不自动采用"
+else bad "v2.7.5 临期备份: domain=${CFG_CAMO_DOMAIN} log=$(cat "${TMP}/v275-short.log")"; fi
+rm -rf "${CERT_BACKUP_DIR}"
+BACKUP_CAMO_REUSE_APPROVED=0
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]

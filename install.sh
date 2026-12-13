@@ -36,7 +36,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.7.4"
+SCRIPT_VERSION="2.7.5"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -155,6 +155,14 @@ LOCK_OWNER_PID=""
 LOCK_DIR_PATH=""
 LOCK_TOKEN=""
 DANGER_CONFIRMED_HASHES=" "
+# 安装选域名时用户已明确接受备份证书域名：签发阶段复用同一
+# 备份不再重复询问。只在本次安装进程内有效，不落状态文件。
+BACKUP_CAMO_REUSE_APPROVED=0
+BACKUP_CAMO_DOMAIN="" BACKUP_CAMO_ZONE="" BACKUP_CAMO_PREFIX=""
+BACKUP_CAMO_SANS="" BACKUP_CAMO_ENDDATE=""
+BACKUP_CAMO_CERT="" BACKUP_CAMO_KEY=""
+BACKUP_DETECTED_DOMAIN="" BACKUP_DETECTED_SANS=""
+BACKUP_DETECTED_ENDDATE="" BACKUP_DETECTED_REASON=""
 
 reset_cfg() {
     CFG_TOKEN="" CFG_ZONE="" CFG_CAMO_ZONE="" CFG_ZONE_ID="" CFG_CAMO_ZONE_ID=""
@@ -184,6 +192,7 @@ reset_cfg() {
     CFG_CAMO_NEWS_DAYS="" CFG_CAMO_UPTIME="" CFG_CAMO_EMPLOYEES=""
     CFG_CAMO_OFFICES="" CFG_CAMO_EXT=""
     CFG_STATE_VERSION="" CFG_STATE_SCRIPT_VERSION=""
+    BACKUP_CAMO_REUSE_APPROVED=0
 }
 reset_cfg
 
@@ -2964,12 +2973,22 @@ load_input() {
         local origin_spec="${CLI_CDN_ORIGIN_PORT:-$(input_value CDN_ORIGIN_PORT)}"
         CFG_CDN_ORIGIN_PORT="$(resolve_cdn_origin_port "${origin_spec}")" || return 1
     fi
+    # 非交互未给伪装前缀/完整域名时先查证书备份：给定主域名下
+    # 有可复用备份就自动采用其域名作伪装域名（添加/更新 DNS+
+    # 复用证书不重签），不随机生成新名字；给了 CAMO_PREFIX/
+    # CAMO_DOMAIN 则尊重给定，不擅自换域名。
+    if feature_enabled camo && [ -z "${CFG_CAMO_PREFIX}" ] \
+        && [ -z "${CFG_CAMO_DOMAIN}" ] \
+        && find_backup_camo_candidate "${CFG_CAMO_ZONE:-${CFG_ZONE}}"; then
+        adopt_backup_camo_candidate "${CFG_ZONE}" 0
+        log "检测到备份证书，域名 ${BACKUP_CAMO_DOMAIN}（SAN: ${BACKUP_CAMO_SANS}，到期: ${BACKUP_CAMO_ENDDATE}）；未给 CAMO_PREFIX/CAMO_DOMAIN，非交互自动采用它作伪装域名，安装时添加/更新 DNS 并复用证书不重新签发。"
+    fi
     if feature_enabled cdn && [ -z "${CFG_CDN_PREFIX}" ] \
         && [ -z "${CFG_CDN_DOMAIN}" ]; then
         CFG_CDN_PREFIX="$(random_cdn_prefix "${CFG_ZONE}")"
         log "CDN 前缀随机生成: ${CFG_CDN_PREFIX}（未给 CDN_PREFIX/CDN_DOMAIN）。"
     fi
-    # 非交互未给伪装前缀/完整域名时：先抽伪装公司，前缀默认公司名
+    # 非交互未给伪装前缀/完整域名且无可用备份时：先抽伪装公司，前缀默认公司名
     # 首词小写（如 Harborlight Technologies -> harborlight），与伪装站
     # 公司名同步；给了 CAMO_PREFIX/CAMO_DOMAIN 则用给定的。
     if feature_enabled camo && [ -z "${CFG_CAMO_PREFIX}" ] \
@@ -8162,6 +8181,257 @@ EOF
     return 1
 }
 
+backup_zone_for_domain() {
+    # $1 域名，$2 可选固定主域名。输出能承载该域名的最长主域名：
+    # 交互安装从 Token 已列出的 CF_ZONES_JSON 里匹配（保证之后能
+    # 添加 DNS），非交互则只认用户已给定的主域名。
+    local domain="$1" fixed="${2:-}" zone best=""
+    if [ -n "${fixed}" ]; then
+        domain_in_zone "${domain}" "${fixed}" && printf '%s' "${fixed}"
+        return 0
+    fi
+    while IFS= read -r zone; do
+        [ -n "${zone}" ] || continue
+        zone="$(normalize_domain "${zone}")"
+        if domain_in_zone "${domain}" "${zone}" \
+            && [ "${#zone}" -gt "${#best}" ]; then
+            best="${zone}"
+        fi
+    done <<EOF
+$(printf '%s' "${CF_ZONES_JSON:-[]}" | jq -r '.[].name // empty' 2>/dev/null)
+EOF
+    [ -n "${best}" ] && printf '%s' "${best}"
+    return 0
+}
+
+domain_prefix_in_zone() {
+    # $1 完整域名 $2 主域名：输出前缀，裸域输出 @。
+    if [ "$1" = "$2" ]; then
+        printf '@'
+    else
+        printf '%s' "${1%.$2}"
+    fi
+}
+
+find_backup_camo_candidate() {
+    # 扫描证书备份池，找可直接作伪装域名的备份证书：SAN 1-2 个
+    # （单域名，或伪装+CDN 双域名）、证书可复用（非自签、已生效、
+    # 30 天内不过期、私钥配对），且首个 SAN 在当前 Token 的某个
+    # 主域名之下（$1 给定时只认该主域名）。命中置 BACKUP_CAMO_*
+    # 并返回 0。无论命中与否，只要池里有可解析 SAN 的备份就置
+    # BACKUP_DETECTED_*，供选域名时明确提醒用户检测到了什么。
+    local fixed_zone="${1:-}"
+    BACKUP_CAMO_DOMAIN="" BACKUP_CAMO_ZONE="" BACKUP_CAMO_PREFIX=""
+    BACKUP_CAMO_SANS="" BACKUP_CAMO_ENDDATE=""
+    BACKUP_CAMO_CERT="" BACKUP_CAMO_KEY=""
+    BACKUP_DETECTED_DOMAIN="" BACKUP_DETECTED_SANS=""
+    BACKUP_DETECTED_ENDDATE="" BACKUP_DETECTED_REASON=""
+    local cert key sans sans_csv domain zone prefix enddate count
+    local base score end_epoch best_score=-1 best_end_epoch=-1
+    while IFS='|' read -r cert key; do
+        [ -n "${cert}" ] || continue
+        sans="$(cert_sans "${cert}")"
+        [ -n "${sans}" ] || continue
+        sans_csv="$(printf '%s' "${sans}" | tr '\n' ',' | sed 's/,$//')"
+        domain="$(printf '%s' "${sans}" | head -n 1)"
+        validate_hostname "${domain}" || continue
+        enddate="$(cert_enddate "${cert}")"
+        if [ -z "${BACKUP_DETECTED_DOMAIN}" ]; then
+            BACKUP_DETECTED_DOMAIN="${domain}"
+            BACKUP_DETECTED_SANS="${sans_csv}"
+            BACKUP_DETECTED_ENDDATE="${enddate}"
+            BACKUP_DETECTED_REASON="证书不可复用（自签、未生效、30 天内到期或私钥不配）"
+        fi
+        count="$(printf '%s\n' "${sans}" | grep -c .)"
+        if [ "${count}" -gt 2 ]; then
+            [ "${BACKUP_DETECTED_DOMAIN}" = "${domain}" ] \
+                && BACKUP_DETECTED_REASON="证书含 ${count} 个域名，与当前伪装/CDN 证书组不一致"
+            continue
+        fi
+        cert_reusable "${cert}" "${key}" "${sans_csv}" || continue
+        zone="$(backup_zone_for_domain "${domain}" "${fixed_zone}")"
+        if [ -z "${zone}" ]; then
+            if [ "${BACKUP_DETECTED_DOMAIN}" = "${domain}" ]; then
+                if [ -n "${fixed_zone}" ]; then
+                    BACKUP_DETECTED_REASON="它不在给定主域名 ${fixed_zone} 之下"
+                else
+                    BACKUP_DETECTED_REASON="当前 Token 下没有它的主域名，无法为它添加 DNS"
+                fi
+            fi
+            continue
+        fi
+        prefix="$(domain_prefix_in_zone "${domain}" "${zone}")"
+        if ! validate_prefix "${prefix}"; then
+            [ "${BACKUP_DETECTED_DOMAIN}" = "${domain}" ] \
+                && BACKUP_DETECTED_REASON="由它生成的前缀 ${prefix} 不合法"
+            continue
+        fi
+        # 备份池优先级：分主域名的 camo-cert 本就是伪装证书；
+        # 其次 cert.pem（无 CDN 时单域名伪装、有 CDN 时双域名）；
+        # 其它 *-cert.pem 最后。同级取到期更晚的。
+        base="$(basename "${cert}")"
+        case "${base}" in
+            camo-cert.pem) score=30 ;;
+            cert.pem) score=20 ;;
+            *) score=10 ;;
+        esac
+        [ "${count}" -eq 1 ] && score=$((score + 2)) || score=$((score + 1))
+        end_epoch="$(cert_epoch "${cert}" -enddate 2>/dev/null || printf '0')"
+        if [ "${score}" -gt "${best_score}" ] \
+            || { [ "${score}" -eq "${best_score}" ] \
+                 && [ "${end_epoch}" -gt "${best_end_epoch}" ]; }; then
+            best_score="${score}"; best_end_epoch="${end_epoch}"
+            BACKUP_CAMO_DOMAIN="${domain}"
+            BACKUP_CAMO_ZONE="${zone}"
+            BACKUP_CAMO_PREFIX="${prefix}"
+            BACKUP_CAMO_SANS="${sans_csv}"
+            BACKUP_CAMO_ENDDATE="${enddate}"
+            BACKUP_CAMO_CERT="${cert}"
+            BACKUP_CAMO_KEY="${key}"
+        fi
+    done <<EOF
+$(backup_cert_pairs)
+EOF
+    [ -n "${BACKUP_CAMO_DOMAIN}" ]
+}
+
+adopt_backup_camo_identity() {
+    # 用备份域名生成伪装站公司名，保持公司/域名一致（如
+    # longbridge.example.com -> Longbridge Systems）；前缀太泛
+    # （www）或带数字时不硬凑，沿用随机公司名。
+    local label="${BACKUP_CAMO_PREFIX%%.*}"
+    [ "${label}" = "@" ] && label="${BACKUP_CAMO_ZONE%%.*}"
+    label="$(printf '%s' "${label}" | tr -cd 'a-z0-9-' | tr -d '-')"
+    case "${label}" in
+        ''|www|[0-9]*|*[0-9]*)
+            ensure_camo_identity
+            return 0 ;;
+    esac
+    [ "${#label}" -ge 3 ] || { ensure_camo_identity; return 0; }
+    local first_word
+    first_word="$(printf '%s' "${CFG_CAMO_COMPANY%% *}" \
+        | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9-')"
+    if [ "${first_word}" != "${label}" ]; then
+        local cap
+        cap="$(printf '%s' "${label:0:1}" | tr 'a-z' 'A-Z')${label:1}"
+        CFG_CAMO_COMPANY="${cap} Systems"
+    fi
+    ensure_camo_identity
+}
+
+adopt_backup_camo_candidate() {
+    # 把命中的备份域名定为伪装域名：前缀/主域名/完整域名一并
+    # 生成，安装主流程随后照常为它添加/更新 DNS，签发阶段复用
+    # 备份证书不重签。双 SAN 备份的第二个域名默认预置为 CDN
+    # 域名（选 CDN 时回车即用，整张证书才能精确复用）。
+    # $1 非交互给定主域名（第二域名匹配用），$2=1 强制预置 CDN
+    # （交互改选时覆盖旧 CDN 选择；非交互尊重用户已给的 CDN）。
+    local fixed_main_zone="${1:-}" force_cdn="${2:-0}"
+    CFG_CAMO_PREFIX="${BACKUP_CAMO_PREFIX}"
+    CFG_CAMO_ZONE="${BACKUP_CAMO_ZONE}"
+    CFG_CAMO_ZONE_ID=""
+    CFG_CAMO_DOMAIN="${BACKUP_CAMO_DOMAIN}"
+    BACKUP_CAMO_REUSE_APPROVED=1
+    local second second_zone second_prefix
+    second="$(printf '%s' "${BACKUP_CAMO_SANS}" | cut -d, -f2)"
+    if [ -n "${second}" ] && [ "${second}" != "${BACKUP_CAMO_DOMAIN}" ] \
+        && { [ "${force_cdn}" = "1" ] \
+             || { [ -z "${CFG_CDN_PREFIX}" ] && [ -z "${CFG_CDN_DOMAIN}" ]; }; }; then
+        second_zone="$(backup_zone_for_domain "${second}" "${fixed_main_zone}")"
+        if [ -n "${second_zone}" ]; then
+            second_prefix="$(domain_prefix_in_zone "${second}" "${second_zone}")"
+            if validate_prefix "${second_prefix}"; then
+                CFG_ZONE="${second_zone}"; CFG_ZONE_ID=""
+                CFG_CDN_PREFIX="${second_prefix}"
+                CFG_CDN_DOMAIN="${second}"
+            fi
+        fi
+    fi
+    if [ -z "${second}" ] \
+        && { ! feature_enabled cdn || [ -z "${CFG_ZONE}" ]; }; then
+        CFG_ZONE="${CFG_CAMO_ZONE}"; CFG_ZONE_ID=""
+    fi
+    adopt_backup_camo_identity
+    derive_domains
+}
+
+backup_reuse_will_apply() {
+    # 当前证书组每组都有精确可复用的备份（或现有）证书时返回 0，
+    # 汇总页才敢明说不重新签发。
+    [ "${BACKUP_CAMO_REUSE_APPROVED:-0}" -eq 1 ] || return 1
+    local group domains cert key bcert bkey ok
+    while IFS='|' read -r group domains cert key; do
+        [ -n "${group}" ] || continue
+        ok=0
+        if cert_reusable "${cert}" "${key}" "${domains}"; then
+            ok=1
+        else
+            while IFS='|' read -r bcert bkey; do
+                [ -n "${bcert}" ] || continue
+                if cert_reusable "${bcert}" "${bkey}" "${domains}"; then
+                    ok=1; break
+                fi
+            done <<EOF_B
+$(backup_cert_pairs)
+EOF_B
+        fi
+        [ "${ok}" -eq 1 ] || return 1
+    done <<EOF_G
+$(cert_groups)
+EOF_G
+    return 0
+}
+
+prompt_backup_camo_domain() {
+    # 选伪装域名前先查证书备份并明确提醒。$1=auto（首次安装
+    # 选域名）：一步到位自动设置伪装域名/主域名/公司名并提示，
+    # 用户可在确认汇总返回修改域名时改选；$1=ask（汇总返回
+    # 修改域名）：问是否继续用备份域名（回车采用，n 改选新）。
+    # 返回 0 已采用，1 无可用备份/用户改选，2 EOF 取消。
+    local mode="${1:-ask}"
+    BACKUP_CAMO_REUSE_APPROVED=0
+    if ! find_backup_camo_candidate; then
+        if [ -n "${BACKUP_DETECTED_DOMAIN}" ]; then
+            warn "检测到备份证书，域名 ${BACKUP_DETECTED_DOMAIN}（SAN: ${BACKUP_DETECTED_SANS}，到期: ${BACKUP_DETECTED_ENDDATE:-未知}），但${BACKUP_DETECTED_REASON}，本次不复用，请选择新伪装域名。"
+        fi
+        return 1
+    fi
+    log "检测到备份证书，域名 ${BACKUP_CAMO_DOMAIN}（主域名 ${BACKUP_CAMO_ZONE}，SAN: ${BACKUP_CAMO_SANS}，到期: ${BACKUP_CAMO_ENDDATE}）。"
+    local second
+    second="$(printf '%s' "${BACKUP_CAMO_SANS}" | cut -d, -f2)"
+    if [ -n "${second}" ] && [ "${second}" != "${BACKUP_CAMO_DOMAIN}" ]; then
+        log "备份证书还含 ${second}：若选 CDN 将默认用它作 CDN 域名，整张证书可复用；不选 CDN 或改 CDN 域名则按新域名集合重新签发。"
+    else
+        log "若之后选 CDN 且与伪装同主域名，合并证书需含 CDN 域名，可能需重新签发；不选 CDN 或 CDN 分主域名则复用此证书。"
+    fi
+    if [ "${mode}" = "auto" ]; then
+        adopt_backup_camo_candidate "" 1
+        log "已自动设置伪装域名 ${CFG_CAMO_DOMAIN}、主域名 ${CFG_CAMO_ZONE}、伪装站公司 ${CFG_CAMO_COMPANY}（前缀 ${CFG_CAMO_PREFIX}）；安装时同步添加/更新 DNS，复用备份证书不重新签发。如需改选新域名，在确认汇总选返回修改→域名前缀。"
+        return 0
+    fi
+    log "采用后将用它作伪装域名（前缀 ${BACKUP_CAMO_PREFIX}），安装时为它添加/更新 DNS，并复用备份证书不重新签发；选 n 可改选新域名。"
+    local yn=0
+    ask_yes_no "使用备份证书域名 ${BACKUP_CAMO_DOMAIN} 作为伪装域名？" y || yn=$?
+    if [ "${yn}" -eq 2 ]; then
+        return 2
+    fi
+    if [ "${yn}" -ne 0 ]; then
+        # 改选新域名：清掉备份生成的前缀/公司默认值，避免随后
+        # 回车又默认绕回备份域名；主域名仍可回车保留同 zone。
+        local derived_label="${BACKUP_CAMO_PREFIX%%.*}"
+        [ "${derived_label}" = "@" ] && derived_label="${BACKUP_CAMO_ZONE%%.*}"
+        derived_label="$(printf '%s' "${derived_label}" | tr -cd 'a-z0-9-' | tr -d '-')"
+        [ "$(camo_company_prefix)" = "${derived_label}" ] \
+            && CFG_CAMO_COMPANY=""
+        CFG_CAMO_PREFIX=""; CFG_CAMO_DOMAIN=""
+        log "不使用备份证书域名 ${BACKUP_CAMO_DOMAIN}，改选新伪装域名（备份证书保留不动）。"
+        return 1
+    fi
+    adopt_backup_camo_candidate "" 1
+    log "已采用备份证书域名 ${CFG_CAMO_DOMAIN}（伪装站公司 ${CFG_CAMO_COMPANY}，前缀 ${CFG_CAMO_PREFIX}）；安装时将添加/更新 DNS，证书复用不重新签发。"
+    return 0
+}
+
 restore_backup_cert() {
     # $1 备份证书 $2 备份私钥 $3 目标证书 $4 目标私钥 $5 域名 $6 到期
     install -m 644 "$1" "$3"
@@ -8501,9 +8771,16 @@ issue_certs() {
             backup_key="$(printf '%s' "${backup_hit}" | cut -d'|' -f2)"
             backup_end="${backup_hit##*|}"
             # 本循环 stdin 被 heredoc 占用，交互询问须读 /dev/tty。
+            # 选域名时已明确接受备份证书域名则不再重复询问。
             if [ "${ASSUME_YES}" -eq 1 ] \
+                || [ "${BACKUP_CAMO_REUSE_APPROVED:-0}" -eq 1 ] \
                 || { [ ! -t 0 ] && [ ! -t 1 ]; } || [ ! -r /dev/tty ]; then
-                log "检测到 ${domains} 的有效证书备份（到期: ${backup_end}），非交互模式自动复用，不重新申请。"
+                if [ "${BACKUP_CAMO_REUSE_APPROVED:-0}" -eq 1 ] \
+                    && [ "${ASSUME_YES}" -ne 1 ]; then
+                    log "检测到 ${domains} 的有效证书备份（到期: ${backup_end}），已在选域名时确认复用，不重新申请。"
+                else
+                    log "检测到 ${domains} 的有效证书备份（到期: ${backup_end}），非交互模式自动复用，不重新申请。"
+                fi
                 restore_backup_cert "${backup_cert}" "${backup_key}" \
                     "${cert}" "${key}" "${domains}" "${backup_end}"
                 register_acme_cert "${domains}" "${cert}" "${key}" reuse
@@ -9483,10 +9760,20 @@ collect_install_ports() {
 }
 
 collect_camo_domain() {
-    # 统一先定伪装 TLS（伪装站+nginx 恒建）：问伪装域名名字
-    # （默认公司名前缀）→选伪装主域名。伪装域名同时用作
-    # AnyTLS/Hy2 的 TLS（SNI 与证书）。
+    # 统一先定伪装 TLS（伪装站+nginx 恒建）：先查证书备份，
+    # $1=auto 时有可用备份明确提醒并一步到位自动设置伪装
+    # 域名/主域名/公司名（DNS 同步+复用证书，汇总可改）；
+    # $1=ask 时问是否继续用备份域名。改选新域名才问伪装
+    # 域名名字（默认公司名前缀）→选伪装主域名。
+    # 伪装域名同时用作 AnyTLS/Hy2 的 TLS。
     log "伪装站与 nginx 统一建；伪装域名同时用作 AnyTLS/Hy2 的 TLS（SNI 与证书），先定伪装 TLS。"
+    local brc=0
+    prompt_backup_camo_domain "${1:-ask}" || brc=$?
+    if [ "${brc}" -eq 0 ]; then
+        derive_domains
+        return 0
+    fi
+    [ "${brc}" -eq 2 ] && return 1
     prompt_camo_prefix "${CFG_CAMO_ZONE}" || return 1
     CFG_CAMO_DOMAIN=""
     CFG_CAMO_ZONE="$(choose_zone "伪装站 " "${CFG_CAMO_ZONE}")" || return 1
@@ -9582,8 +9869,9 @@ collect_selected_domains() {
 }
 
 collect_install_domains() {
-    # 汇总页返回修改域名时全量重问：伪装→CDN（选了才问）→Reality。
-    collect_camo_domain || return 1
+    # 汇总页返回修改域名时全量重问：伪装（备份域名可改选）→
+    # CDN（选了才问）→Reality。
+    collect_camo_domain ask || return 1
     collect_selected_domains || return 1
     return 0
 }
@@ -9621,7 +9909,7 @@ interactive_install_input() {
     local trc=0
     prompt_token_and_zones || trc=$?
     [ "${trc}" -eq 0 ] || return 1
-    collect_camo_domain || return 1
+    collect_camo_domain auto || return 1
     # 2) 再选节点协议（默认全不选；--with 预选则跳过）
     if [ "${INSTALL_FEATURES_PRESET}" -ne 1 ]; then
         prompt_features_interactive || return 1
@@ -9658,6 +9946,13 @@ print_install_summary() {
     feature_enabled ss2022 && log "  SS2022: TCP+UDP ${CFG_SS_PORT:-随机}（也可作中转入站）"
     feature_enabled camo && log "  伪装站: https://${CFG_CAMO_DOMAIN}/（${CFG_CAMO_COMPANY:-公司}内部门户页，前缀 ${CFG_CAMO_PREFIX}）"
     needs_cf_cert && log "  主域名: ${CFG_ZONE}；伪装主域名: ${CFG_CAMO_ZONE}$(separate_camo_cert && printf '（证书分开签）')"
+    if [ "${BACKUP_CAMO_REUSE_APPROVED:-0}" -eq 1 ]; then
+        if backup_reuse_will_apply; then
+            log "  证书: 复用备份证书（SAN: ${BACKUP_CAMO_SANS}，到期: ${BACKUP_CAMO_ENDDATE}），不重新签发；伪装域名 DNS 将添加/更新。"
+        else
+            warn "已采用备份证书域名 ${BACKUP_CAMO_DOMAIN}，但当前证书域名集合与备份 SAN（${BACKUP_CAMO_SANS}）不完全一致，安装时可能需重新签发。"
+        fi
+    fi
     if feature_enabled camo; then
         if [ "$(domain_proxied)" = "true" ]; then
             log "  伪装域名: 橙云（proxied），zone SSL 将设为 Full (Strict)"
