@@ -1,6 +1,7 @@
 # singbox-lite
 
-轻量二进制部署脚本：sing-box + nginx，配合 Cloudflare API 做 DNS、DDNS、
+轻量二进制部署脚本：sing-box + nginx（Tunnel 选了另装 cloudflared），
+配合 Cloudflare API 做 DNS、DDNS、
 Origin Rule 与 ACME DNS-01 证书。一台入口机可同时跑多个协议；
 `direct` 始终绑全部协议，中转出站绑定了入站才生成对应节点
 （不绑只存储，不做协议 × 出站全展开），用哪个节点就是哪个出站。
@@ -9,11 +10,11 @@ Origin Rule 与 ACME DNS-01 证书。一台入口机可同时跑多个协议；
 提供内容完整的伪装站，域名、证书与站内公司身份彼此一致，
 主动探测看到的只是一个正常的企业内部门户；AnyTLS 独立端口
 也用伪装域名证书，像公司网站的其他服务；即使 IP 被封，
-启用 CDN 节点还能兜底。
+启用 CDN 或 Tunnel 节点还能兜底。
 
 本项目主要由 Muse AI 协助设计、编写与测试，需求与取舍由作者决定。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.7.8（稳定版）
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.8.0（稳定版）
 - 支持：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
 - **必须有域名**（Cloudflare 托管）：无域名无法使用本脚本，
   没有无域名中转入口；中转机同样全功能安装、任选协议作中转
@@ -47,7 +48,12 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
    +前缀回车随机生成且不与本机已有域名重复，也可自输），
    不选不建、不留垃圾数据；增删协议添加 CDN 时同理。
    不再问是否用不同域名；分开主域名则分开签证书，互不
-   出现在对方 SAN 里。只有伪装、CDN 两个子域名，没有节点域名。
+   出现在对方 SAN 里。只有伪装、CDN、Tunnel 三个子域名，
+   没有节点域名。选了 Tunnel 才建隧道：选 Tunnel 主域名
+   （默认同伪装主域名）+域名前缀（回车随机生成，也可自输）
+   +隧道名称（回车默认「国家+VPS 公司名」如 `US-XTOM`，
+   也可自定），并装 cloudflared；不选不装、不建隧道、
+   不留垃圾数据。增删协议添加/删除 Tunnel 同理。
 5. Reality 域名完整输入；端口即时查占用/冲突。
 6. 节点名前缀选项式：`1` 自动「国旗+国家-公司首词」
    （如 `🇸🇬 SG-ZENIX`，国旗后带空格，查不到国家不加国旗；
@@ -57,6 +63,10 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
    outbound JSON，选绑定入站（可不绑只存储），可循环添加。
 8. 问是否启用 WARP 分流（默认不启用，见下）。
 9. 确认汇总（可返回修改）→ 执行安装，失败自动回滚。
+   非交互安装用 env 文件传参，如 `CLOUDFLARE_TOKEN=<token>`、
+   `ZONE_NAME=example.com`、`FEATURES=reality,tunnel`、
+   `TUNNEL_PREFIX=tun`、`TUNNEL_NAME=US-XTOM`（Tunnel 名称/前缀
+   不给则默认国家+公司名/随机前缀）。
    WARP 注册在二进制就位后，失败不阻断，`singbox warp rebuild` 重试。
    安装过程只显示关键步骤与结果（acme 签发详情、下载进度收起，
    失败时才显示错误详情）；交互安装完成后直接进入查看节点
@@ -91,8 +101,11 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
   首跑，不报假警报；定时器异常或证书临期才 ⚠）；
   `singbox test-nodes` 逐个实连节点池
   报出口 IP；`singbox logs` 看日志；`singbox status` 状态摘要。
-- 更新合并检查脚本 / sing-box / nginx / acme.sh，编号多选，顺序
-  sing-box → nginx → acme.sh → 脚本；拒绝降级，失败保留旧版。
+- 更新合并检查脚本 / sing-box / nginx / acme.sh（启用 Tunnel
+  时另含 cloudflared，不选不查不更），编号多选，顺序
+  sing-box → nginx → acme.sh → cloudflared → 脚本；拒绝降级，
+  失败保留旧版。cloudflared 从官方 GitHub release 下载并做
+  SHA256 digest 校验，也可单独 `singbox update-cloudflared`。
   acme.sh 从官方 GitHub tag 下载：与脚本内置版本相同时强制
   内置 SHA256 校验，更新的官方版计算并记录 SHA256（上游未
   发布校验和，可用 `SINGBOX_LITE_ACME_SHA256` 强制校验）并核对
@@ -109,6 +122,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
 | AnyTLS | 伪装域名正规证书，sing-box 直连 | AnyTLS 端口 TCP（默认 8443） |
 | Hysteria2 | UDP，Salamander 混淆默认开，masquerade 伪装站 | 主端口同号 UDP（默认 443） |
 | CDN | VLESS + WS + TLS，经 Cloudflare 橙云回源 | 客户端 443，回源端口任意 |
+| Tunnel | VLESS + WS，经 Cloudflare Tunnel（可选） | 客户端 443，本机无对外端口 |
 | SS2022 | 入口机可启用；也可作中转入站 | 随机 20000–59999，可自定义 |
 | 伪装站 | 英文公司内部门户多页网站 | 主端口 TCP（SNI 分流） |
 
@@ -119,6 +133,15 @@ AnyTLS 独立端口不经 nginx，SNI/证书为伪装域名。
 端口默认/自定义都查占用，被占显示进程并拒绝，不强占系统 nginx。
 80 跳转伪装站。Reality 域名不能与伪装/CDN 重复、不能解析到本机 IP，
 能不能用由用户导入节点实测。
+
+Tunnel 为可选节点：cloudflared 主动连 Cloudflare，客户端连
+优选域名 `cf.877774.xyz:443`、SNI/Host 为 Tunnel 域名，边缘经
+隧道转发到本机内部 WS 入站，不暴露源站回源端口、不用放行新
+端口，VPS IP 变化也不受影响。普通 CDN 的优选 IP 可能被
+Cloudflare 按 zone 限制（403/1034）时，Tunnel 走隧道连接、
+不受同一限制，可作兜底。代价：多一个 cloudflared 进程与
+二进制、多一跳延迟，Token 需另加 Tunnel 权限（见下）。
+删除 Tunnel 同步删隧道、DNS、cloudflared 与 token，不保留。
 
 CDN 回源端口任意未占用即可，靠 Origin Rule 改写（只增删自己的
 规则、他人规则保留）；客户端统一优选域名 `cf.877774.xyz:443`，
@@ -141,8 +164,10 @@ Full (Strict) 并记录原值、卸载可恢复；这是 Zone 级设置）；
 - outbound 含危险字段（detour、tls.insecure、本机路径、私网
   server、未知字段等）须确认：交互逐项问，非交互 `--yes` 视为确认。
 - 按入站用户 `auth_user` 路由到同名出站；内网/保留地址拦截。
+- 非交互添加示例：`singbox add-outbound relay-hk /root/relay-hk.json --yes`。
 - 节点地址用本机 IPv4/IPv6（名称带 `-v4`/`-v6`），SNI/Host 为域名，
-  链式代理无 DNS 问题；CDN 例外用优选域名。IP 变化后重新导入。
+  链式代理无 DNS 问题；CDN/Tunnel 例外用优选域名。IP 变化后
+  重新导入（CDN/Tunnel 不受影响）。
 
 ## WARP 域名分流（可选，默认关）
 
@@ -181,6 +206,12 @@ singbox warp status
 | Zone → Zone → Read | 区域 → 区域 → 读取 | 列域名 |
 | Zone → DNS → Edit | 区域 → DNS → 编辑 | 建/删记录、DDNS、证书 DNS-01 |
 
+装 Tunnel 另需（Account Resources 选包含该账户）：
+
+| 英文选择 | 中文对照 | 用途 |
+|---|---|---|
+| Account → Cloudflare Tunnel → Edit | 账户 → Cloudflare Tunnel → 编辑 | 建/删隧道、ingress、取运行 token |
+
 装 CDN 另需：
 
 | 英文选择 | 中文对照 | 用途 |
@@ -198,7 +229,7 @@ singbox warp status
 权限用分层探针判断，必需权限缺哪个明确指出，可改好重查或
 换 Token；可选权限无法无副作用验证时不提示（避免误以为权限
 有问题），只有验证确认缺失或真设置失败时才提示。
-伪装/CDN 域名已有 DNS 冲突在安装（含备份证书自动设置域名）、
+伪装/CDN/Tunnel 域名已有 DNS 冲突在安装（含备份证书自动设置域名）、
 增协议、修改改域名时统一检查：现有记录指向本机直接使用；
 指向别的 IP（或 CNAME/多条记录）提示冲突，选项改名（换前缀
 重新检查）/覆盖确认（执行时改指向本机）/取消，不会直接改掉
@@ -213,7 +244,9 @@ singbox warp status
   删 CDN 节点同步删 CDN 域名 DNS 与 Origin/Cache 规则，
   但证书与证书域名保留复用；下次添加 CDN 时提示直接
   使用该证书域名（也可改用新域名）。
-- 改伪装/CDN 域名：确认前明示老站脚本内数据及 Cloudflare
+- 改 Tunnel 域名：`set-domain tunnel <前缀> [主域名]`，隧道与
+  名称不变；新 DNS+ingress 生效、服务正常后才删旧 CNAME，
+  失败回滚旧域名。改伪装/CDN 域名：确认前明示老站脚本内数据及 Cloudflare
   上旧数据（旧 DNS 记录、旧证书登记，CDN 换 zone 另含旧规则）
   一并删除、无反悔；先建新 DNS、签新证书并确认生效、
   服务正常后才删旧数据，不保留、不提示手动删，旧站页面
@@ -245,14 +278,16 @@ singbox warp status
   但直连节点链接里写的是本机 IP（为链式代理不走 DNS），
   IP 变化后旧链接里的地址已失效：节点不通时先等一个 DDNS
   周期，再运行 `singbox` 查看现有节点、重新导入新链接；
-  CDN 节点用优选域名 + SNI，不受本机 IP 变化影响。
+  CDN/Tunnel 节点用优选域名 + SNI，不受本机 IP 变化影响
+  （Tunnel 域名是 CNAME 指向隧道，DDNS 不动它）。
 
 ## 安全说明
 
 - ufw/firewalld 运行时询问自动放行（只删脚本自己的规则）；
   云安全组手动放行主端口 TCP、AnyTLS TCP、Hy2 UDP、CDN 回源
-  TCP、SS2022 TCP+UDP。
-- Token/凭据只存本机 0600，不回显、不进日志/argv；
+  TCP、SS2022 TCP+UDP；Tunnel 无对外端口、不用放行。
+- Token/凭据只存本机 0600，不回显、不进日志/argv
+  （cloudflared 运行 token 存 0600 文件，unit 用 `--token-file`）；
   节点链接含客户端凭据注意保管。
 - sing-box 低权限用户运行，unit 带 systemd 沙箱；日志限大小，
   CDN 秘密路径不落访问日志。nginx 不发 PROXY protocol
@@ -263,6 +298,12 @@ singbox warp status
 
 ## 验证状态
 
+v2.8.0 新增可选 Tunnel 节点（VLESS+WS 经 Cloudflare Tunnel，
+安装/增删协议列表可选，不选不装 cloudflared/不建隧道；域名
+随机前缀+主域名可自定，隧道名默认国家+VPS 公司名可自定；
+合并更新含 cloudflared）。本地 mock/单元测试覆盖建隧道、
+ingress、DNS、节点池、删除/卸载清理与更新；真实 Cloudflare
+Tunnel 与 cloudflared 实机连通尚待验证。
 已实机测试，v2.7.8 稳定版：双机节点（入口全节点 + 中转 SS2022，
 AnyTLS 经中转出口正确）、客户端导入五协议可用、misub 导入可用、
 免费 WARP 分流出口正确（direct 走 WARP、中转不走）、

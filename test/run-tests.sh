@@ -1961,7 +1961,7 @@ if grep -q '新前缀（只输前缀，回车=%s，0 返回）' "${SCRIPT_DIR}/i
     && grep -q '名称前缀（只输前缀，回车=%s' "${SCRIPT_DIR}/install.sh" \
     && grep -q "printf '%s（回车=%s，0 返回）" "${SCRIPT_DIR}/install.sh" \
     && grep -q '选择（回车=1）' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '选择（回车=7）' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '选择（回车=9）' "${SCRIPT_DIR}/install.sh" \
     && grep -q '出站名（回车=%s' "${SCRIPT_DIR}/install.sh"; then
     ok "v2.6.3 默认值输入提示体现回车采用"
 else bad "v2.6.3 默认值提示"; fi
@@ -2611,7 +2611,7 @@ PARSER_OPTS="$(sed -n '/^cli_validate_opts()/,/^}/p' "${SCRIPT_DIR}/install.sh" 
     | grep -oE -- '--[a-z][a-z0-9-]*' | sort -u)"
 README_BAD_OPTS=""
 for opt in ${README_OPTS}; do
-    case "${opt}" in --only-upgrade|--help|--version) continue ;; esac
+    case "${opt}" in --only-upgrade|--help|--version|--token-file) continue ;; esac
     printf '%s\n' "${PARSER_OPTS}" | grep -qx -- "${opt}" \
         || README_BAD_OPTS="${README_BAD_OPTS} ${opt}"
 done
@@ -4081,9 +4081,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.7.8"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.7.8' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.7.8" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.8.0"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.8.0' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.8.0" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -7108,6 +7108,236 @@ if [ "$(node_name Reality direct v4)" = "🇺🇸 US-XTOM-Reality-v4" ] \
     && [ "$(node_name CDN relay-vps2 "")" = "🇺🇸 US-XTOM-CDN-relay-vps2" ]; then
     ok "v2.7.8 节点名direct不显示中转保留"
 else bad "v2.7.8 节点名: $(node_name Reality direct v4) / $(node_name AnyTLS relay-vps2 v4)"; fi
+CFG_NODE_NAME_PREFIX=""
+
+# ---- v2.8.0 Tunnel 可选节点 ----
+CFG_FEATURES="reality,tunnel,camo"
+[ "$(normalize_features 'ss2022,tunnel,reality')" = "reality,tunnel,ss2022" ] \
+    && [ "$(normalize_bindings 'tunnel,reality')" = "reality,tunnel" ] \
+    && ok "v2.8.0 tunnel协议顺序与绑定规范化" || bad "v2.8.0 tunnel规范化"
+check "v2.8.0 tunnel名称合法" validate_tunnel_name "US-XTOM"
+if validate_tunnel_name "bad name!"; then bad "v2.8.0 tunnel名称应拒绝空格"; else ok "v2.8.0 tunnel名称拒绝非法"; fi
+CFG_NODE_NAME_PREFIX="🇺🇸 US-XTOM"
+[ "$(default_tunnel_name)" = "US-XTOM" ] \
+    && ok "v2.8.0 隧道名默认国家+公司名" || bad "v2.8.0 默认隧道名: $(default_tunnel_name)"
+CFG_NODE_NAME_PREFIX=""
+CFG_CAMO_DOMAIN="www.example.com" CFG_CDN_DOMAIN="" CFG_TUNNEL_DOMAIN="" CFG_REALITY_TARGET=""
+V280_RP="$(random_tunnel_prefix example.com)"
+case "${V280_RP}" in tunnel[0-9a-f]*) ok "v2.8.0 Tunnel随机前缀" ;; *) bad "v2.8.0 随机前缀: ${V280_RP}" ;; esac
+cat > "${TMP}/tunnel.env" <<'EOF'
+CLOUDFLARE_TOKEN=test-token-dummy
+ZONE_NAME=example.com
+CAMO_PREFIX=www
+FEATURES=tunnel
+TUNNEL_PREFIX=tun
+TUNNEL_NAME=US-XTOM
+PUBLIC_IPV4=203.0.113.10
+NODE_NAME_PREFIX=US-XTOM
+EOF
+SINGBOX_ENV_FILE="${TMP}/tunnel.env" load_input
+if [ "${CFG_FEATURES}" = "tunnel,camo" ] && [ "${CFG_TUNNEL_DOMAIN}" = "tun.example.com" ] \
+    && [ "${CFG_TUNNEL_ZONE}" = "example.com" ] && [ "${CFG_TUNNEL_NAME}" = "US-XTOM" ]; then
+    ok "v2.8.0 load_input Tunnel域名/名称"
+else bad "v2.8.0 load_input: ${CFG_FEATURES} ${CFG_TUNNEL_DOMAIN} ${CFG_TUNNEL_NAME}"; fi
+CFG_TUNNEL_ID="tunnelX" CFG_CF_ACCOUNT_ID="acct123" CFG_TUNNEL_PATH="/secretpath"
+write_env_file; read_env_file
+if [ "${CFG_TUNNEL_NAME}" = "US-XTOM" ] && [ "${CFG_TUNNEL_ID}" = "tunnelX" ] \
+    && [ "${CFG_CF_ACCOUNT_ID}" = "acct123" ] && [ "${CFG_TUNNEL_PATH}" = "/secretpath" ]; then
+    ok "v2.8.0 Tunnel状态往返"
+else bad "v2.8.0 状态往返: ${CFG_TUNNEL_NAME}/${CFG_TUNNEL_ID}/${CFG_CF_ACCOUNT_ID}"; fi
+cat > "${TMP}/tunnel-clash.env" <<'EOF'
+CLOUDFLARE_TOKEN=test-token-dummy
+ZONE_NAME=example.com
+CAMO_PREFIX=www
+FEATURES=tunnel
+TUNNEL_PREFIX=www
+TUNNEL_NAME=bad name
+EOF
+if (SINGBOX_ENV_FILE="${TMP}/tunnel-clash.env" install_prevalidate_noninteractive) \
+        >"${TMP}/v280-pre.log" 2>&1; then
+    bad "v2.8.0 预校验应拒绝Tunnel冲突/非法名"
+elif grep -q 'Tunnel 域名不能与伪装/CDN 域名相同' "${TMP}/v280-pre.log" \
+    && grep -q 'TUNNEL_NAME 不合法' "${TMP}/v280-pre.log"; then
+    ok "v2.8.0 非交互预校验Tunnel冲突与名称"
+else bad "v2.8.0 预校验: $(cat "${TMP}/v280-pre.log")"; fi
+CFG_FEATURES="tunnel,camo" CFG_CAMO_DOMAIN="www.example.com" CFG_ZONE="example.com"
+CFG_CAMO_ZONE="example.com" CFG_TUNNEL_DOMAIN="tun.example.com" CFG_TUNNEL_ZONE="example.com"
+CFG_TUNNEL_NAME="US-XTOM" CFG_TUNNEL_PATH="/tunnelsecret" CFG_PUBLIC_IPV4="203.0.113.10"
+CFG_NODE_NAME_PREFIX="US-XTOM" CFG_CDN_PREFERRED_DOMAIN="cf.877774.xyz"
+gen_credentials direct all
+mkdir -p "${OUTBOUNDS_DIR}"
+cat > "${OUTBOUNDS_DIR}/relay-tun.json" <<'EOF'
+{"type":"shadowsocks","tag":"relay-tun","server":"203.0.113.50","server_port":8388,
+ "method":"2022-blake3-aes-128-gcm","password":"dGVzdA=="}
+EOF
+gen_credentials relay-tun "tunnel"
+write_singbox_config "${TMP}/config-tunnel.json"
+python3 - "${TMP}/config-tunnel.json" <<'PYEOF' && ok "v2.8.0 Tunnel入站配置与绑定用户" || bad "v2.8.0 Tunnel入站配置"
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+inb = {i["tag"]: i for i in cfg["inbounds"]}
+t = inb["vless-tunnel-in"]
+assert t["listen"] == "127.0.0.1" and t["listen_port"] == 10447, t
+assert [u["name"] for u in t["users"]] == ["direct", "relay-tun"], t
+assert t["transport"] == {"type": "ws", "path": "/tunnelsecret"}, t
+PYEOF
+V280_INFO="$(print_client_info all)"
+if printf '%s' "${V280_INFO}" | grep -q 'vless://.*@cf.877774.xyz:443?.*sni=tun.example.com.*host=tun.example.com.*path=%2Ftunnelsecret#US-XTOM-Tunnel' \
+    && printf '%s' "${V280_INFO}" | grep -q 'US-XTOM-Tunnel-relay-tun' \
+    && printf '%s' "${V280_INFO}" | grep -q 'servername: tun.example.com'; then
+    ok "v2.8.0 Tunnel节点链接/YAML/节点名"
+else bad "v2.8.0 Tunnel节点池: ${V280_INFO}"; fi
+V280_CLIENT_JSON="$(node_client_outbound_json tunnel direct cf.877774.xyz)"
+printf '%s' "${V280_CLIENT_JSON}" | jq -e '.server == "cf.877774.xyz" and .tls.server_name == "tun.example.com" and .transport.path == "/tunnelsecret"' >/dev/null \
+    && ok "v2.8.0 test-nodes Tunnel客户端配置" || bad "v2.8.0 Tunnel客户端JSON"
+V280_OLD_UUID="$(cred_field relay-tun tunnel_uuid)"
+reset_credential_fields relay-tun tunnel
+[ -n "$(cred_field relay-tun tunnel_uuid)" ] \
+    && [ "$(cred_field relay-tun tunnel_uuid)" != "${V280_OLD_UUID}" ] \
+    && ok "v2.8.0 重置Tunnel凭据字段" || bad "v2.8.0 reset tunnel_uuid"
+gen_credentials relay-tun "tunnel"
+CFG_TOKEN="test-token-dummy" CFG_TUNNEL_ID="" CFG_CF_ACCOUNT_ID="" CFG_TUNNEL_ZONE_ID=""
+CF_ZONES_JSON="[]"; cf_list_zones >/dev/null
+mkdir -p "${ETC_DIR}" "$(dirname "${CLOUDFLARED_BIN}")"
+printf '#!/bin/sh\necho "cloudflared version 2026.1.0 (built test)"\n' > "${CLOUDFLARED_BIN}"
+chmod +x "${CLOUDFLARED_BIN}"
+CF_JOURNAL_FILE="${TMP}/v280-journal.jsonl"; : > "${CF_JOURNAL_FILE}"
+cf_ensure_tunnel >"${TMP}/v280-ensure.log" 2>&1
+V280_TID="${CFG_TUNNEL_ID}"
+V280_STATE_OK=0
+python3 - "${TMP}/cf-state.json" "${V280_TID}" <<'PYEOF' && V280_STATE_OK=1
+import json, sys
+st = json.load(open(sys.argv[1])); tid = sys.argv[2]
+tun = [t for t in st["tunnels"] if t["id"] == tid and not t.get("deleted_at")]
+assert len(tun) == 1 and tun[0]["name"] == "US-XTOM", tun
+ing = tun[0]["config"]["ingress"]
+assert ing[0] == {"hostname": "tun.example.com", "service": "http://127.0.0.1:10447"}, ing
+assert ing[1] == {"service": "http_status:404"}, ing
+rec = [r for r in st["records"] if r["name"] == "tun.example.com" and r["type"] == "CNAME"]
+assert len(rec) == 1 and rec[0]["content"] == f"{tid}.cfargotunnel.com" and rec[0]["proxied"] is True, rec
+PYEOF
+if [ -n "${V280_TID}" ] && [ "${CFG_CF_ACCOUNT_ID}" = "acct123" ] \
+    && [ "$(stat -c '%a' "${TUNNEL_TOKEN_PATH}")" = "600" ] \
+    && grep -q "mock-tunnel-token-${V280_TID}" "${TUNNEL_TOKEN_PATH}" \
+    && [ "${V280_STATE_OK}" = "1" ]; then
+    ok "v2.8.0 API建隧道/ingress/DNS/token0600"
+else bad "v2.8.0 cf_ensure_tunnel: $(cat "${TMP}/v280-ensure.log")"; fi
+cf_ensure_tunnel >"${TMP}/v280-ensure2.log" 2>&1
+[ "${CFG_TUNNEL_ID}" = "${V280_TID}" ] \
+    && ok "v2.8.0 Tunnel复用幂等" || bad "v2.8.0 Tunnel幂等: ${CFG_TUNNEL_ID} vs ${V280_TID}"
+DOCTOR_PASS=0 DOCTOR_WARN=0 DOCTOR_FAIL=0
+V280_DOCTOR="$(doctor_tunnel)"
+printf '%s' "${V280_DOCTOR}" | grep -q '✓ Tunnel：US-XTOM healthy' \
+    && ok "v2.8.0 doctor Tunnel healthy+DNS" || bad "v2.8.0 doctor: ${V280_DOCTOR}"
+write_units
+if grep -q 'Description=singbox-lite cloudflared' "${UNIT_DIR}/singbox-lite-cloudflared.service" \
+    && grep -q -- '--token-file' "${UNIT_DIR}/singbox-lite-cloudflared.service" \
+    && ! grep -q 'mock-tunnel-token' "${UNIT_DIR}/singbox-lite-cloudflared.service"; then
+    ok "v2.8.0 cloudflared unit token-file不进argv"
+else bad "v2.8.0 cloudflared unit"; fi
+( CFG_FEATURES="reality,camo"; write_units )
+[ ! -e "${UNIT_DIR}/singbox-lite-cloudflared.service" ] \
+    && ok "v2.8.0 不选Tunnel不写cloudflared unit" || bad "v2.8.0 unit残留"
+write_units
+if (CFG_TOKEN="token-no-tunnel"; cf_probe_tunnel acct123) >/dev/null 2>&1; then
+    bad "v2.8.0 无Tunnel权限应探针失败"
+else
+    (CFG_TOKEN="token-no-tunnel"; cf_probe_tunnel acct123 >/dev/null 2>&1; \
+     printf '%s' "${CF_MISSING_PERMISSIONS}") | grep -q 'Cloudflare Tunnel Edit' \
+        && ok "v2.8.0 Tunnel权限探针指出缺项" || bad "v2.8.0 Tunnel探针文案"
+fi
+CFG_TOKEN="test-token-dummy"
+CFG_TUNNEL_NAME="ROLLBACK-TEST" CFG_TUNNEL_DOMAIN="tunrb.example.com" CFG_TUNNEL_ID=""
+CF_JOURNAL_FILE="${TMP}/v280-journal2.jsonl"; : > "${CF_JOURNAL_FILE}"
+cf_ensure_tunnel >"${TMP}/v280-rb.log" 2>&1
+V280_RB_ID="${CFG_TUNNEL_ID}"
+cf_journal_rollback >"${TMP}/v280-rb2.log" 2>&1
+python3 - "${TMP}/cf-state.json" "${V280_RB_ID}" <<'PYEOF' && ok "v2.8.0 Tunnel journal回滚删隧道" || bad "v2.8.0 journal回滚"
+import json, sys
+st = json.load(open(sys.argv[1]))
+tun = [t for t in st["tunnels"] if t["id"] == sys.argv[2]]
+assert tun and tun[0].get("deleted_at"), tun
+PYEOF
+CFG_TUNNEL_NAME="US-XTOM" CFG_TUNNEL_DOMAIN="tun.example.com" CFG_TUNNEL_PREFIX="tun"
+CFG_TUNNEL_ZONE="example.com" CFG_TUNNEL_ID="${V280_TID}" CFG_FEATURES="tunnel,camo"
+V280_SETDOM_OUT="$(
+    systemctl() { return 0; }
+    offer_test_nodes() { :; }
+    ASSUME_YES=1 cmd_set_tunnel_domain tunnew example.com 2>&1
+)"
+V280_SETDOM_OK=0
+python3 - "${TMP}/cf-state.json" "${V280_TID}" <<'PYEOF' && V280_SETDOM_OK=1
+import json, sys
+st = json.load(open(sys.argv[1])); tid = sys.argv[2]
+tun = [t for t in st["tunnels"] if t["id"] == tid][0]
+assert tun["config"]["ingress"][0]["hostname"] == "tunnew.example.com", tun
+names = [r["name"] for r in st["records"] if r["type"] == "CNAME"]
+assert "tunnew.example.com" in names and "tun.example.com" not in names, names
+PYEOF
+if printf '%s' "${V280_SETDOM_OUT}" | grep -q 'tunnel 域名已更新为 tunnew.example.com' \
+    && [ "${V280_SETDOM_OK}" = "1" ]; then
+    ok "v2.8.0 set-domain tunnel换域名删旧CNAME"
+else bad "v2.8.0 set-domain tunnel: ${V280_SETDOM_OUT}"; fi
+CFG_TUNNEL_DOMAIN="tunnew.example.com" CFG_TUNNEL_PREFIX="tunnew"
+delete_feature_cf_cleanup tunnel "${CFG_TUNNEL_DOMAIN}" example.com 0 0 \
+    >"${TMP}/v280-del.log" 2>&1
+purge_feature_credentials tunnel
+purge_feature_state tunnel
+V280_DEL_OK=0
+python3 - "${TMP}/cf-state.json" "${V280_TID}" <<'PYEOF' && V280_DEL_OK=1
+import json, sys
+st = json.load(open(sys.argv[1])); tid = sys.argv[2]
+tun = [t for t in st["tunnels"] if t["id"] == tid]
+assert tun and tun[0].get("deleted_at"), tun
+assert not [r for r in st["records"] if r["name"] == "tunnew.example.com"], st["records"]
+PYEOF
+if [ "${V280_DEL_OK}" = "1" ] && [ -z "${CFG_TUNNEL_DOMAIN}" ] && [ -z "${CFG_TUNNEL_ID}" ] \
+    && [ ! -e "${TUNNEL_TOKEN_PATH}" ] && [ ! -e "${CLOUDFLARED_BIN}" ] \
+    && [ -z "$(cred_field direct tunnel_uuid)" ]; then
+    ok "v2.8.0 删除Tunnel清隧道/DNS/凭据/状态/token/二进制"
+else bad "v2.8.0 删除清理: $(cat "${TMP}/v280-del.log")"; fi
+printf '#!/bin/sh\necho "cloudflared version 2026.1.0 (built test)"\n' > "${CLOUDFLARED_BIN}"
+chmod +x "${CLOUDFLARED_BIN}"
+printf '{"tag_name":"2026.2.0"}' > "${TMP}/cloudflared-release.json"
+export SINGBOX_LITE_CLOUDFLARED_GITHUB_API="file://${TMP}/cloudflared-release.json"
+[ "$(check_cloudflared_latest)" = "2026.2.0" ] && [ "$(cloudflared_current_version)" = "2026.1.0" ] \
+    && ok "v2.8.0 cloudflared版本解析" || bad "v2.8.0 cloudflared版本"
+CFG_FEATURES="tunnel,camo" CFG_VERSION="1.14.9"
+check_updates >"${TMP}/v280-check.log" 2>&1
+V280_TABLE="$(print_update_table)"
+if [ "${UPD_CLOUDFLARED_STATE}" = "update" ] \
+    && printf '%s' "${UPD_SELECTABLE[*]}" | grep -qw cloudflared \
+    && printf '%s' "${V280_TABLE}" | grep -q 'cloudflared.*2026.1.0 -> 2026.2.0.*可更新'; then
+    ok "v2.8.0 合并更新含cloudflared可选"
+else bad "v2.8.0 合并更新: ${UPD_CLOUDFLARED_STATE} ${UPD_SELECTABLE[*]} ${V280_TABLE}"; fi
+CFG_FEATURES="reality,camo"
+check_updates >"${TMP}/v280-check2.log" 2>&1
+V280_TABLE2="$(print_update_table)"
+if [ "${UPD_CLOUDFLARED_STATE}" = "not-needed" ] \
+    && ! printf '%s' "${UPD_SELECTABLE[*]}" | grep -qw cloudflared \
+    && ! printf '%s' "${V280_TABLE2}" | grep -q cloudflared; then
+    ok "v2.8.0 不选Tunnel合并更新不查cloudflared"
+else bad "v2.8.0 不选Tunnel更新: ${UPD_CLOUDFLARED_STATE} ${UPD_SELECTABLE[*]}"; fi
+if (require_installed() { :; }; CFG_FEATURES="reality,camo" ASSUME_YES=1 cmd_update_cloudflared) \
+        >"${TMP}/v280-upd.log" 2>&1; then
+    bad "v2.8.0 未启用Tunnel不应更新cloudflared"
+elif grep -q '未启用 Tunnel，不更新 cloudflared' "${TMP}/v280-upd.log"; then
+    ok "v2.8.0 update-cloudflared未启用拒绝"
+else bad "v2.8.0 update-cloudflared: $(cat "${TMP}/v280-upd.log")"; fi
+if (require_installed() { :; }; CFG_FEATURES="tunnel,camo" ASSUME_YES=1 \
+        UPD_CLOUDFLARED_LATEST="2026.1.0" cmd_update_cloudflared) \
+        >"${TMP}/v280-upd2.log" 2>&1 \
+    && grep -q '已是最新版 2026.1.0' "${TMP}/v280-upd2.log"; then
+    ok "v2.8.0 cloudflared已最新不下载"
+else bad "v2.8.0 cloudflared已最新: $(cat "${TMP}/v280-upd2.log")"; fi
+if grep -q '5) tunnel' "${SCRIPT_DIR}/install.sh" \
+    && grep -q 'all_feats=(reality anytls hy2 cdn tunnel ss2022)' "${SCRIPT_DIR}/install.sh" \
+    && grep -q 'update-cloudflared) cmd_update_cloudflared' "${SCRIPT_DIR}/install.sh" \
+    && grep -q 'cloudflared) ( cmd_update_cloudflared )' "${SCRIPT_DIR}/install.sh" \
+    && grep -q 'logs \[singbox|nginx|cloudflared|timers\]' "${SCRIPT_DIR}/install.sh" \
+    && grep -q 'set-domain <camo|cdn|tunnel>' "${SCRIPT_DIR}/install.sh"; then
+    ok "v2.8.0 安装/增删列表与CLI接入Tunnel"
+else bad "v2.8.0 静态接入断言"; fi
 CFG_NODE_NAME_PREFIX=""
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"

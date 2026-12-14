@@ -10,6 +10,7 @@ Token 权限模拟:
   token-no-dns      验证/列 zone/读 DNS 可，写 DNS 失败
   token-no-origin   rulesets 接口失败
   token-no-settings settings/ssl 接口失败
+  token-no-tunnel   cfd_tunnel 接口失败
   其他              9109 Invalid access token
 Zones: example.com (zone123), example.org (zone456)
 """
@@ -22,12 +23,14 @@ PORT = int(sys.argv[1])
 STATE_FILE = sys.argv[2]
 LOG_FILE = sys.argv[3]
 ZONES = [
-    {"id": "zone123", "name": "example.com", "status": "active"},
-    {"id": "zone456", "name": "example.org", "status": "active"},
+    {"id": "zone123", "name": "example.com", "status": "active",
+     "account": {"id": "acct123", "name": "Test Account"}},
+    {"id": "zone456", "name": "example.org", "status": "active",
+     "account": {"id": "acct123", "name": "Test Account"}},
 ]
 ZONE_IDS = {z["id"] for z in ZONES}
 TOKENS = {"test-token-dummy", "token-no-dns", "token-no-origin",
-          "token-no-settings"}
+          "token-no-settings", "token-no-tunnel"}
 
 
 def load_state():
@@ -35,7 +38,8 @@ def load_state():
         with open(STATE_FILE) as f:
             return json.load(f)
     except Exception:
-        return {"records": [], "next_id": 1, "rulesets": {}, "ssl": {}}
+        return {"records": [], "next_id": 1, "rulesets": {}, "ssl": {},
+                "tunnels": []}
 
 
 def save_state(state):
@@ -84,6 +88,7 @@ class Handler(BaseHTTPRequestHandler):
         records = state.setdefault("records", [])
         rulesets = state.setdefault("rulesets", {})
         ssl = state.setdefault("ssl", {})
+        tunnels = state.setdefault("tunnels", [])
 
         if method == "GET" and path == "/user/tokens/verify":
             self.ok({"id": "tok1", "status": "active"})
@@ -95,7 +100,77 @@ class Handler(BaseHTTPRequestHandler):
             self.ok(result)
             return
 
+        if method == "GET" and path == "/accounts":
+            self.ok([{"id": "acct123", "name": "Test Account"}])
+            return
+
         parts = [p for p in path.split("/") if p]
+        # Cloudflare Tunnel (account scoped)
+        if len(parts) >= 3 and parts[0] == "accounts" \
+                and parts[2] == "cfd_tunnel":
+            if token == "token-no-tunnel":
+                self.err(403, 10000, "Authentication error: tunnel denied")
+                return
+            if parts[1] != "acct123":
+                self.err(404, 10000, "Account not found")
+                return
+            rest = parts[3:]
+            if not rest:
+                if method == "GET":
+                    name = qs.get("name", [""])[0]
+                    self.ok([t for t in tunnels
+                             if not t.get("deleted_at")
+                             and (not name or t["name"] == name)])
+                    return
+                if method == "POST":
+                    data = self.body_json()
+                    tid = f"tunnel{state.get('next_id', 1)}"
+                    state["next_id"] = state.get("next_id", 1) + 1
+                    tun = {"id": tid, "name": data.get("name", ""),
+                           "config_src": data.get("config_src", ""),
+                           "status": "healthy", "deleted_at": None,
+                           "token": f"mock-tunnel-token-{tid}",
+                           "config": {"ingress": []}}
+                    tunnels.append(tun)
+                    save_state(state)
+                    self.ok(tun)
+                    return
+            if rest:
+                tid = rest[0]
+                tun = next((t for t in tunnels if t["id"] == tid
+                            and not t.get("deleted_at")), None)
+                if tun is None:
+                    self.err(404, 10000, "Tunnel not found")
+                    return
+                if len(rest) == 1 and method == "GET":
+                    self.ok(tun)
+                    return
+                if len(rest) == 1 and method == "DELETE":
+                    tun["deleted_at"] = "2026-12-14T00:00:00Z"
+                    tun["status"] = "inactive"
+                    save_state(state)
+                    self.ok({"id": tid})
+                    return
+                if rest[1:] == ["configurations"] and method == "PUT":
+                    data = self.body_json()
+                    tun["config"] = data.get("config", {})
+                    save_state(state)
+                    self.ok({"tunnel_id": tid, "version": 1,
+                             "config": tun["config"]})
+                    return
+                if rest[1:] == ["configurations"] and method == "GET":
+                    self.ok({"tunnel_id": tid, "version": 1,
+                             "config": tun.get("config", {})})
+                    return
+                if rest[1:] == ["token"] and method == "GET":
+                    self.ok(tun["token"])
+                    return
+                if rest[1:] == ["connections"] and method == "DELETE":
+                    self.ok([])
+                    return
+            self.err(404, 7003, "No route")
+            return
+
         if len(parts) < 2 or parts[0] != "zones" or parts[1] not in ZONE_IDS:
             self.err(404, 7003, "No route")
             return

@@ -11,6 +11,7 @@
 #            masquerade 指向伪装站
 #   cdn      VLESS+WS 经 Cloudflare 橙云回源，任意回源端口 + Origin Rule，
 #            客户端统一显示优选域名 cf.877774.xyz:443
+#   tunnel   VLESS+WS 经 Cloudflare Tunnel（可选，选了才装 cloudflared/建隧道）
 #   ss2022   SS2022 多用户入站（也可作中转入站；随机端口 20000-59999）
 #   camo     公司内部门户伪装站（登录框不收集、不传输任何输入）
 #
@@ -36,7 +37,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.7.8"
+SCRIPT_VERSION="2.8.0"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -44,6 +45,7 @@ DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/i
 PREFIX="${SINGBOX_LITE_PREFIX:-}"
 OPT_DIR="${PREFIX}/opt/singbox-lite"
 BIN_PATH="${OPT_DIR}/bin/sing-box"
+CLOUDFLARED_BIN="${OPT_DIR}/bin/cloudflared"
 ACME_HOME="${OPT_DIR}/acme"
 ETC_DIR="${PREFIX}/etc/singbox-lite"
 ENV_PATH="${ETC_DIR}/env"
@@ -58,6 +60,7 @@ CREDENTIALS_DIR="${ETC_DIR}/credentials"
 NODES_PATH="${ETC_DIR}/nodes.txt"
 DDNS_STATUS_PATH="${ETC_DIR}/ddns-status"
 WARP_CRED_PATH="${ETC_DIR}/warp.json"
+TUNNEL_TOKEN_PATH="${ETC_DIR}/cloudflared-token"
 RENEW_STATUS_PATH="${ETC_DIR}/renew-status"
 WEB_ROOT="${PREFIX}/var/www/singbox-lite"
 LOG_DIR="${PREFIX}/var/log/singbox-lite"
@@ -70,6 +73,7 @@ LOCK_PATH="${PREFIX}/run/singbox-lite.lock"
 SERVICE_USER="singboxlite"
 OS_RELEASE_FILE="${SINGBOX_LITE_OS_RELEASE:-/etc/os-release}"
 GITHUB_API_LATEST="https://api.github.com/repos/SagerNet/sing-box/releases/latest"
+CLOUDFLARED_GITHUB_API_LATEST="https://api.github.com/repos/cloudflare/cloudflared/releases/latest"
 CF_API_BASE="${SINGBOX_CF_API_BASE:-https://api.cloudflare.com/client/v4}"
 WARP_API_HOST="${SINGBOX_WARP_API_HOST:-https://api.cloudflareclient.com}"
 # WARP 注册无公开的客户端版本查询接口：内置已知版本候选（新→旧），
@@ -95,8 +99,9 @@ INTERNAL_REALITY_PORT=10444
 INTERNAL_HTTPS_PORT=11443
 INTERNAL_HTTP_PORT=18080
 INTERNAL_CDN_WS_PORT=10446
+INTERNAL_TUNNEL_WS_PORT=10447
 HTTP_PORT=80
-PROTOCOL_FEATURES="reality anytls hy2 cdn ss2022"
+PROTOCOL_FEATURES="reality anytls hy2 cdn tunnel ss2022"
 
 ASSUME_YES=0
 APT_UPDATED=0
@@ -171,13 +176,13 @@ BACKUP_DETECTED_ENDDATE="" BACKUP_DETECTED_REASON=""
 
 reset_cfg() {
     CFG_TOKEN="" CFG_ZONE="" CFG_CAMO_ZONE="" CFG_ZONE_ID="" CFG_CAMO_ZONE_ID=""
-    CFG_CAMO_PREFIX="" CFG_CDN_PREFIX=""
-    CFG_CAMO_DOMAIN="" CFG_CDN_DOMAIN=""
+    CFG_CAMO_PREFIX="" CFG_CDN_PREFIX="" CFG_TUNNEL_PREFIX=""
+    CFG_CAMO_DOMAIN="" CFG_CDN_DOMAIN="" CFG_TUNNEL_DOMAIN="" CFG_TUNNEL_ZONE="" CFG_TUNNEL_ZONE_ID=""
     CFG_LEGACY_NODE_DOMAIN=""
     CFG_FEATURES="" CFG_PORT="${DEFAULT_PORT}"
     CFG_ANYTLS_PORT="${DEFAULT_ANYTLS_PORT}"
     CFG_CDN_ORIGIN_PORT="" CFG_CDN_PREFERRED_DOMAIN="${DEFAULT_CDN_PREFERRED_DOMAIN}"
-    CFG_CDN_PATH="" CFG_CDN_RETAINED=0 CFG_REALITY_TARGET=""
+    CFG_CDN_PATH="" CFG_CDN_RETAINED=0 CFG_TUNNEL_PATH="" CFG_TUNNEL_ID="" CFG_CF_ACCOUNT_ID="" CFG_TUNNEL_NAME="" CFG_REALITY_TARGET=""
     CFG_REALITY_UUID="" CFG_REALITY_PRIVATE_KEY="" CFG_REALITY_PUBLIC_KEY=""
     CFG_REALITY_SHORT_ID=""
     CFG_HY2_OBFS=1 CFG_HY2_OBFS_PASSWORD=""
@@ -666,8 +671,8 @@ normalize_features() {
     for f in ${cleaned}; do
         [ -n "${f}" ] || continue
         case "${f}" in
-            reality|anytls|hy2|cdn|ss2022|camo) ;;
-            *) die "未知功能: ${f}（可选 reality/anytls/hy2/cdn/ss2022/camo）。" ;;
+            reality|anytls|hy2|cdn|tunnel|ss2022|camo) ;;
+            *) die "未知功能: ${f}（可选 reality/anytls/hy2/cdn/tunnel/ss2022/camo）。" ;;
         esac
     done
     # anytls/hy2 的 TLS 用伪装域名+证书，自动带上 camo（伪装站网页随之开启）。
@@ -676,12 +681,12 @@ normalize_features() {
             case ",${cleaned}," in *",camo,"*) ;; *) cleaned="${cleaned},camo" ;; esac
             ;;
     esac
-    for f in reality anytls hy2 cdn ss2022 camo; do
+    for f in reality anytls hy2 cdn tunnel ss2022 camo; do
         case ",${cleaned}," in
             *",${f},"*) out="${out:+${out},}${f}" ;;
         esac
     done
-    [ -n "${out}" ] || die "至少要选一个协议（reality/anytls/hy2/cdn/ss2022；只选伪装站 camo 不算）。"
+    [ -n "${out}" ] || die "至少要选一个协议（reality/anytls/hy2/cdn/tunnel/ss2022；只选伪装站 camo 不算）。"
     printf '%s' "${out}"
 }
 
@@ -702,7 +707,7 @@ validate_feature_selection() {
     for f in ${PROTOCOL_FEATURES}; do
         case ",$1," in *",${f},"*) return 0 ;; esac
     done
-    die "至少要选一个协议（reality/anytls/hy2/cdn/ss2022；只选伪装站 camo 不算），请重新选择。"
+    die "至少要选一个协议（reality/anytls/hy2/cdn/tunnel/ss2022；只选伪装站 camo 不算），请重新选择。"
 }
 
 enabled_protocols() {
@@ -738,6 +743,12 @@ needs_cf_cert() {
     feature_enabled anytls || feature_enabled hy2 \
         || feature_enabled cdn || feature_enabled camo \
         || cdn_domain_retained
+}
+
+needs_cf() {
+    # 需要 Cloudflare API（证书类或 Tunnel）；Tunnel 本身不签证书、
+    # 不需要 DDNS/acme，只需要建隧道+DNS。
+    needs_cf_cert || feature_enabled tunnel
 }
 
 needs_nginx() {
@@ -783,7 +794,7 @@ separate_camo_cert() {
 reality_conflict_reason() {
     local target d
     target="$(normalize_domain "$1")"
-    for d in "${CFG_CAMO_DOMAIN:-}" "${CFG_CDN_DOMAIN:-}"; do
+    for d in "${CFG_CAMO_DOMAIN:-}" "${CFG_CDN_DOMAIN:-}" "${CFG_TUNNEL_DOMAIN:-}"; do
         [ -n "${d}" ] || continue
         if [ "${target}" = "$(normalize_domain "${d}")" ]; then
             printf '与自有域名 %s 相同' "${d}"
@@ -993,7 +1004,8 @@ check_port_free() {
 is_internal_port() {
     case "$(normalize_port "$1")" in
         "${INTERNAL_REALITY_PORT}"|"${INTERNAL_HTTPS_PORT}"|\
-        "${INTERNAL_HTTP_PORT}"|"${INTERNAL_CDN_WS_PORT}") return 0 ;;
+        "${INTERNAL_HTTP_PORT}"|"${INTERNAL_CDN_WS_PORT}"|\
+        "${INTERNAL_TUNNEL_WS_PORT}") return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -1031,10 +1043,10 @@ port_model_error() {
             return 1
         fi
         if is_internal_port "${port}"; then
-            printf '%s %s 与脚本内部端口（%s/%s/%s/%s）冲突，请换一个端口。' \
+            printf '%s %s 与脚本内部端口（%s/%s/%s/%s/%s）冲突，请换一个端口。' \
                 "${what}" "${port}" "${INTERNAL_REALITY_PORT}" \
                 "${INTERNAL_HTTPS_PORT}" "${INTERNAL_HTTP_PORT}" \
-                "${INTERNAL_CDN_WS_PORT}"
+                "${INTERNAL_CDN_WS_PORT}" "${INTERNAL_TUNNEL_WS_PORT}"
             return 1
         fi
         # CDN 回源与主端口共用 nginx 监听，不算冲突。
@@ -1074,7 +1086,8 @@ pick_free_port() {
         candidate=$((lo + RANDOM % span))
         case "${candidate}" in
             "${INTERNAL_REALITY_PORT}"|"${INTERNAL_HTTPS_PORT}"|\
-            "${INTERNAL_HTTP_PORT}"|"${INTERNAL_CDN_WS_PORT}"|"${HTTP_PORT}"|\
+            "${INTERNAL_HTTP_PORT}"|"${INTERNAL_CDN_WS_PORT}"|\
+        "${INTERNAL_TUNNEL_WS_PORT}"|"${HTTP_PORT}"|\
             "${CFG_PORT:-}"|"${CFG_ANYTLS_PORT:-}"|"${CFG_CDN_ORIGIN_PORT:-}"|"${CFG_SS_PORT:-}")
                 tries=$((tries + 1)); continue ;;
         esac
@@ -1230,7 +1243,7 @@ normalize_bindings() {
         [ -n "${f}" ] || continue
         case " ${PROTOCOL_FEATURES} " in
             *" ${f} "*) ;;
-            *) die "绑定协议不合法: ${f}（可选 reality/anytls/hy2/cdn/ss2022）。" ;;
+            *) die "绑定协议不合法: ${f}（可选 reality/anytls/hy2/cdn/tunnel/ss2022）。" ;;
         esac
         feature_enabled "${f}" \
             || die "协议 ${f} 当前未启用，不能绑定。已启用: ${CFG_FEATURES}（先在修改菜单增删协议里添加该协议）"
@@ -1241,7 +1254,7 @@ normalize_bindings() {
             *",${f},"*) out="${out:+${out},}${f}" ;;
         esac
     done
-    [ -n "${out}" ] || die "绑定协议不合法: ${input}（可选 reality/anytls/hy2/cdn/ss2022、all，或 none 不绑定）。"
+    [ -n "${out}" ] || die "绑定协议不合法: ${input}（可选 reality/anytls/hy2/cdn/tunnel/ss2022、all，或 none 不绑定）。"
     printf '%s' "${out}"
 }
 
@@ -1388,12 +1401,13 @@ gen_credentials() {
     mkdir -p "${CREDENTIALS_DIR}"
     chmod 700 "${CREDENTIALS_DIR}"
     local file="${CREDENTIALS_DIR}/${name}.json"
-    local uuid="" anytls_pw="" hy2_pw="" cdn_uuid="" ss_psk="" old_bindings=""
+    local uuid="" anytls_pw="" hy2_pw="" cdn_uuid="" tunnel_uuid="" ss_psk="" old_bindings=""
     if [ -f "${file}" ]; then
         uuid="$(cred_field "${name}" uuid)"
         anytls_pw="$(cred_field "${name}" anytls_password)"
         hy2_pw="$(cred_field "${name}" hy2_password)"
         cdn_uuid="$(cred_field "${name}" cdn_uuid)"
+        tunnel_uuid="$(cred_field "${name}" tunnel_uuid)"
         ss_psk="$(cred_field "${name}" ss_user_psk)"
         old_bindings="$(cred_field "${name}" bindings)"
     fi
@@ -1425,13 +1439,14 @@ gen_credentials() {
     case ",${effective}," in *",anytls,"*) [ -n "${anytls_pw}" ] || anytls_pw="$(gen_password)" ;; esac
     case ",${effective}," in *",hy2,"*) [ -n "${hy2_pw}" ] || hy2_pw="$(gen_password)" ;; esac
     case ",${effective}," in *",cdn,"*) [ -n "${cdn_uuid}" ] || cdn_uuid="$(gen_uuid)" ;; esac
+    case ",${effective}," in *",tunnel,"*) [ -n "${tunnel_uuid}" ] || tunnel_uuid="$(gen_uuid)" ;; esac
     case ",${effective}," in *",ss2022,"*) [ -n "${ss_psk}" ] || ss_psk="$(openssl rand -base64 16 | tr -d '\n')" ;; esac
     # 凭据经环境变量 $ENV 传给 jq，不出现在进程命令行（argv）。
     SB_CRED_UUID="${uuid}" SB_CRED_ANYTLS="${anytls_pw}" \
-    SB_CRED_HY2="${hy2_pw}" SB_CRED_CDN="${cdn_uuid}" \
+    SB_CRED_HY2="${hy2_pw}" SB_CRED_CDN="${cdn_uuid}" SB_CRED_TUNNEL="${tunnel_uuid}" \
     SB_CRED_SS="${ss_psk}" SB_CRED_BINDINGS="${bindings}" \
     jq -n '{uuid: $ENV.SB_CRED_UUID, anytls_password: $ENV.SB_CRED_ANYTLS,
-          hy2_password: $ENV.SB_CRED_HY2, cdn_uuid: $ENV.SB_CRED_CDN,
+          hy2_password: $ENV.SB_CRED_HY2, cdn_uuid: $ENV.SB_CRED_CDN, tunnel_uuid: $ENV.SB_CRED_TUNNEL,
           ss_user_psk: $ENV.SB_CRED_SS, bindings: $ENV.SB_CRED_BINDINGS}' \
         > "${file}.tmp"
     chmod 600 "${file}.tmp"
@@ -1453,9 +1468,10 @@ reset_credential_fields() {
         anytls) jq_expr='.anytls_password = ""' ;;
         hy2) jq_expr='.hy2_password = ""' ;;
         cdn) jq_expr='.cdn_uuid = ""' ;;
+        tunnel) jq_expr='.tunnel_uuid = ""' ;;
         ss2022) jq_expr='.ss_user_psk = ""' ;;
         all) jq_expr='.uuid = "" | .anytls_password = "" | .hy2_password = ""
-                        | .cdn_uuid = "" | .ss_user_psk = ""' ;;
+                        | .cdn_uuid = "" | .tunnel_uuid = "" | .ss_user_psk = ""' ;;
         *) die "未知协议: ${proto}" ;;
     esac
     jq "${jq_expr}" "${file}" > "${file}.tmp"
@@ -2809,7 +2825,7 @@ parse_env_file() {
         esac
         case "${key}" in
             CLOUDFLARE_TOKEN|ZONE_NAME|CAMO_ZONE_NAME|CAMO_PREFIX|\
-            CDN_PREFIX|CAMO_DOMAIN|CDN_DOMAIN|FEATURES|SINGBOX_PORT|\
+            CDN_PREFIX|TUNNEL_PREFIX|TUNNEL_NAME|CAMO_DOMAIN|CDN_DOMAIN|TUNNEL_DOMAIN|TUNNEL_ZONE_NAME|FEATURES|SINGBOX_PORT|\
             NODE_PORT|ANYTLS_PORT|CDN_ORIGIN_PORT|CDN_PREFERRED_DOMAIN|REALITY_DOMAIN|\
             REALITY_TARGET|PUBLIC_IPV4|PUBLIC_IPV6|NODE_NAME_PREFIX|SS_PORT|\
             SS_ALLOW_IP|HY2_OBFS|ACME_EMAIL|FIREWALL_AUTO|\
@@ -2832,6 +2848,10 @@ derive_domains() {
     if [ -z "${CFG_CDN_DOMAIN}" ] && [ -n "${CFG_CDN_PREFIX}" ] && [ -n "${CFG_ZONE}" ]; then
         CFG_CDN_DOMAIN="$(join_domain "${CFG_CDN_PREFIX}" "${CFG_ZONE}")"
     fi
+    local tunnel_zone="${CFG_TUNNEL_ZONE:-${CFG_CAMO_ZONE:-${CFG_ZONE}}}"
+    if [ -z "${CFG_TUNNEL_DOMAIN}" ] && [ -n "${CFG_TUNNEL_PREFIX}" ] && [ -n "${tunnel_zone}" ]; then
+        CFG_TUNNEL_DOMAIN="$(join_domain "${CFG_TUNNEL_PREFIX}" "${tunnel_zone}")"
+    fi
     local camo_zone="${CFG_CAMO_ZONE:-${CFG_ZONE}}"
     if [ -z "${CFG_CAMO_DOMAIN}" ] && [ -n "${CFG_CAMO_PREFIX}" ] && [ -n "${camo_zone}" ]; then
         CFG_CAMO_DOMAIN="$(join_domain "${CFG_CAMO_PREFIX}" "${camo_zone}")"
@@ -2849,12 +2869,15 @@ derive_domains() {
 
 validate_cfg_domains() {
     local d
-    for d in "${CFG_CAMO_DOMAIN}" "${CFG_CDN_DOMAIN}"; do
+    for d in "${CFG_CAMO_DOMAIN}" "${CFG_CDN_DOMAIN}" "${CFG_TUNNEL_DOMAIN}"; do
         [ -n "${d}" ] || continue
         validate_hostname "${d}" || die "域名不合法: ${d}"
     done
     if [ -n "${CFG_CAMO_DOMAIN}" ] && [ "${CFG_CAMO_DOMAIN}" = "${CFG_CDN_DOMAIN}" ]; then
         die "伪装域名与 CDN 域名不能相同: ${CFG_CAMO_DOMAIN}"
+    fi
+    if [ -n "${CFG_TUNNEL_DOMAIN}" ] && { [ "${CFG_TUNNEL_DOMAIN}" = "${CFG_CAMO_DOMAIN}" ] || [ "${CFG_TUNNEL_DOMAIN}" = "${CFG_CDN_DOMAIN}" ]; }; then
+        die "Tunnel 域名不能与伪装/CDN 域名相同: ${CFG_TUNNEL_DOMAIN}"
     fi
     if needs_cf_cert; then
         [ -n "${CFG_TOKEN}" ] \
@@ -2873,6 +2896,13 @@ validate_cfg_domains() {
             || die "cdn 需要 CDN 域名：给 CDN_PREFIX（如 cdn）或 CDN_DOMAIN。"
         domain_in_zone "${CFG_CDN_DOMAIN}" "${CFG_ZONE}" \
             || die "CDN 域名 (${CFG_CDN_DOMAIN}) 不在主域名 (${CFG_ZONE}) 之下。"
+    fi
+    if feature_enabled tunnel; then
+        validate_tunnel_name "${CFG_TUNNEL_NAME:-singbox-lite}" \
+            || die "Tunnel 名称不合法: ${CFG_TUNNEL_NAME}（1-64 位字母/数字/连字符/下划线/点，字母或数字开头）"
+        [ -n "${CFG_TUNNEL_DOMAIN}" ] || die "tunnel 需要 Tunnel 域名：给 TUNNEL_PREFIX 或 TUNNEL_DOMAIN。"
+        [ -n "${CFG_TUNNEL_ZONE}" ] || CFG_TUNNEL_ZONE="${CFG_CAMO_ZONE:-${CFG_ZONE}}"
+        domain_in_zone "${CFG_TUNNEL_DOMAIN}" "${CFG_TUNNEL_ZONE}" || die "Tunnel 域名 (${CFG_TUNNEL_DOMAIN}) 不在 Tunnel 主域名 (${CFG_TUNNEL_ZONE}) 之下。"
     fi
     if feature_enabled camo; then
         [ -n "${CFG_CAMO_DOMAIN}" ] \
@@ -2899,6 +2929,10 @@ load_input() {
     CFG_CDN_PREFIX="$(normalize_domain "$(input_value CDN_PREFIX)")"
     CFG_CAMO_DOMAIN="$(normalize_domain "$(input_value CAMO_DOMAIN)")"
     CFG_CDN_DOMAIN="$(normalize_domain "$(input_value CDN_DOMAIN)")"
+    CFG_TUNNEL_PREFIX="$(normalize_domain "$(input_value TUNNEL_PREFIX)")"
+    CFG_TUNNEL_DOMAIN="$(normalize_domain "$(input_value TUNNEL_DOMAIN)")"
+    CFG_TUNNEL_ZONE="$(normalize_domain "$(input_value TUNNEL_ZONE_NAME)")"
+    CFG_TUNNEL_NAME="$(input_value TUNNEL_NAME)"
     CFG_REALITY_TARGET="$(normalize_domain "$(input_value REALITY_DOMAIN)")"
     [ -n "${CFG_REALITY_TARGET}" ] \
         || CFG_REALITY_TARGET="$(normalize_domain "$(input_value REALITY_TARGET)")"
@@ -2986,7 +3020,7 @@ load_input() {
     esac
     local features_input="${WITH_FEATURES:-$(input_value FEATURES)}"
     [ -n "${features_input}" ] \
-        || die "缺少要安装的节点协议：用 --with reality,anytls,hy2,cdn,ss2022 或 FEATURES 指定（默认一个都不选，至少选一个；伪装站+nginx 统一建）。"
+        || die "缺少要安装的节点协议：用 --with reality,anytls,hy2,cdn,tunnel,ss2022 或 FEATURES 指定（默认一个都不选，至少选一个；伪装站+nginx 统一建）。"
     CFG_FEATURES="$(normalize_install_features "${features_input}")"
     validate_feature_selection "${CFG_FEATURES}"
     if feature_enabled cdn; then
@@ -3008,6 +3042,10 @@ load_input() {
         CFG_CDN_PREFIX="$(random_cdn_prefix "${CFG_ZONE}")"
         log "CDN 前缀随机生成: ${CFG_CDN_PREFIX}（未给 CDN_PREFIX/CDN_DOMAIN）。"
     fi
+    if feature_enabled tunnel && [ -z "${CFG_TUNNEL_PREFIX}" ] && [ -z "${CFG_TUNNEL_DOMAIN}" ]; then
+        CFG_TUNNEL_PREFIX="$(random_tunnel_prefix "${CFG_TUNNEL_ZONE:-${CFG_CAMO_ZONE:-${CFG_ZONE}}}")"
+        log "Tunnel 前缀随机生成: ${CFG_TUNNEL_PREFIX}（未给 TUNNEL_PREFIX/TUNNEL_DOMAIN）。"
+    fi
     # 非交互未给伪装前缀/完整域名且无可用备份时：先抽伪装公司，前缀默认公司名
     # 首词小写（如 Harborlight Technologies -> harborlight），与伪装站
     # 公司名同步；给了 CAMO_PREFIX/CAMO_DOMAIN 则用给定的。
@@ -3018,7 +3056,7 @@ load_input() {
         log "伪装站公司 ${CFG_CAMO_COMPANY}，伪装前缀默认 ${CFG_CAMO_PREFIX}（未给 CAMO_PREFIX）。"
     fi
     local p
-    for p in "${CFG_CAMO_PREFIX}" "${CFG_CDN_PREFIX}"; do
+    for p in "${CFG_CAMO_PREFIX}" "${CFG_CDN_PREFIX}" "${CFG_TUNNEL_PREFIX}"; do
         [ -n "${p}" ] || continue
         validate_prefix "${p}" || die "子域名前缀不合法: ${p}（字母/数字/连字符/点，@ 表示主域名本身）"
     done
@@ -3306,7 +3344,7 @@ write_env_file() {
     check_state_writable || return 1
     local _f
     for _f in CFG_TOKEN CFG_ZONE CFG_CAMO_ZONE CFG_CAMO_PREFIX CFG_CDN_PREFIX \
-        CFG_CAMO_DOMAIN CFG_CDN_DOMAIN CFG_FEATURES CFG_CDN_PREFERRED_DOMAIN \
+        CFG_CAMO_DOMAIN CFG_CDN_DOMAIN CFG_TUNNEL_PREFIX CFG_TUNNEL_DOMAIN CFG_TUNNEL_ZONE CFG_TUNNEL_PATH CFG_TUNNEL_ID CFG_CF_ACCOUNT_ID CFG_TUNNEL_NAME CFG_FEATURES CFG_CDN_PREFERRED_DOMAIN \
         CFG_CDN_PATH CFG_REALITY_TARGET CFG_REALITY_PUBLIC_KEY \
         CFG_REALITY_SHORT_ID CFG_SS_ALLOW_IP CFG_PUBLIC_IPV4 CFG_PUBLIC_IPV6 \
         CFG_PUBLIC_IPV4_SOURCE CFG_PUBLIC_IPV6_SOURCE CFG_NODE_NAME_PREFIX \
@@ -3331,6 +3369,13 @@ CAMO_PREFIX=${CFG_CAMO_PREFIX}
 CDN_PREFIX=${CFG_CDN_PREFIX}
 CAMO_DOMAIN=${CFG_CAMO_DOMAIN}
 CDN_DOMAIN=${CFG_CDN_DOMAIN}
+TUNNEL_PREFIX=${CFG_TUNNEL_PREFIX}
+TUNNEL_DOMAIN=${CFG_TUNNEL_DOMAIN}
+TUNNEL_ZONE_NAME=${CFG_TUNNEL_ZONE}
+TUNNEL_PATH=${CFG_TUNNEL_PATH}
+TUNNEL_ID=${CFG_TUNNEL_ID}
+CF_ACCOUNT_ID=${CFG_CF_ACCOUNT_ID}
+TUNNEL_NAME=${CFG_TUNNEL_NAME}
 FEATURES=${CFG_FEATURES}
 SINGBOX_PORT=${CFG_PORT}
 ANYTLS_PORT=${CFG_ANYTLS_PORT}
@@ -3429,6 +3474,13 @@ read_env_file() {
             NODE_DOMAIN) CFG_LEGACY_NODE_DOMAIN="${value}" ;;
             CAMO_DOMAIN) CFG_CAMO_DOMAIN="${value}" ;;
             CDN_DOMAIN) CFG_CDN_DOMAIN="${value}" ;;
+            TUNNEL_PREFIX) CFG_TUNNEL_PREFIX="${value}" ;;
+            TUNNEL_DOMAIN) CFG_TUNNEL_DOMAIN="${value}" ;;
+            TUNNEL_ZONE_NAME) CFG_TUNNEL_ZONE="${value}" ;;
+            TUNNEL_PATH) CFG_TUNNEL_PATH="${value}" ;;
+            TUNNEL_ID) CFG_TUNNEL_ID="${value}" ;;
+            CF_ACCOUNT_ID) CFG_CF_ACCOUNT_ID="${value}" ;;
+            TUNNEL_NAME) CFG_TUNNEL_NAME="${value}" ;;
             FEATURES) CFG_FEATURES="${value}" ;;
             SINGBOX_PORT) CFG_PORT="${value}" ;;
             ANYTLS_PORT) CFG_ANYTLS_PORT="${value}" ;;
@@ -3533,7 +3585,7 @@ read_env_file() {
     # 错误），模式类小写。只规范化格式，不改语义值。
     local _nv
     for _nv in CFG_ZONE CFG_CAMO_ZONE CFG_CAMO_PREFIX CFG_CDN_PREFIX \
-        CFG_CAMO_DOMAIN CFG_CDN_DOMAIN CFG_LEGACY_NODE_DOMAIN \
+        CFG_CAMO_DOMAIN CFG_CDN_DOMAIN CFG_TUNNEL_PREFIX CFG_TUNNEL_DOMAIN CFG_TUNNEL_ZONE CFG_LEGACY_NODE_DOMAIN \
         CFG_CDN_PREFERRED_DOMAIN CFG_REALITY_TARGET; do
         [ -n "${!_nv}" ] \
             && printf -v "${_nv}" '%s' "$(normalize_domain "${!_nv}")"
@@ -4035,6 +4087,10 @@ firewall_reminder() {
     feature_enabled camo && log "  ${HTTP_PORT}/TCP（跳转伪装站）"
     feature_enabled hy2 && log "  ${CFG_PORT}/UDP（Hysteria2）"
     feature_enabled ss2022 && log "  ${CFG_SS_PORT}/TCP+UDP（SS2022 入站）"
+    if feature_enabled tunnel; then
+        log "  Tunnel 无需放行任何入站端口（cloudflared 主动连 Cloudflare）"
+    fi
+    return 0
 }
 
 # ---------- Cloudflare API ----------
@@ -4131,6 +4187,33 @@ EOF_RECS
                     if [ "${seen}" -eq 1 ] && [ "${matched}" -eq 0 ]; then
                         warn "Cloudflare 回滚跳过: ${rtype} ${name} 无内容为本次写入值（${new_content}）的记录，内容可能已被改动，不删除，请手动确认。"
                     fi
+                fi
+                ;;
+            tunnel)
+                local t_account t_id t_name
+                t_account="$(printf '%s' "${line}" | jq -r '.account_id // ""')"
+                t_id="$(printf '%s' "${line}" | jq -r '.tunnel_id // ""')"
+                t_name="$(printf '%s' "${line}" | jq -r '.name // ""')"
+                if [ -n "${t_account}" ] && [ -n "${t_id}" ] \
+                    && cf_tunnel_delete_api "${t_account}" "${t_id}"; then
+                    log "Cloudflare 回滚: 已删除本次新建的 Tunnel ${t_name}。"
+                else
+                    warn "Cloudflare 回滚失败: 本次新建的 Tunnel ${t_name}（${t_id}）未能删除，请到 Cloudflare Zero Trust 手动删除。"
+                fi
+                ;;
+            tunnel-ingress)
+                local ti_account ti_id ti_host ti_body
+                ti_account="$(printf '%s' "${line}" | jq -r '.account_id // ""')"
+                ti_id="$(printf '%s' "${line}" | jq -r '.tunnel_id // ""')"
+                ti_host="$(printf '%s' "${line}" | jq -r '.hostname // ""')"
+                ti_body="$(jq -cn --arg host "${ti_host}" \
+                    --arg svc "http://127.0.0.1:${INTERNAL_TUNNEL_WS_PORT}" \
+                    '{config:{ingress:[{hostname:$host,service:$svc},{service:"http_status:404"}]}}')"
+                if [ -n "${ti_account}" ] && [ -n "${ti_id}" ] \
+                    && cf_api_raw PUT "/accounts/${ti_account}/cfd_tunnel/${ti_id}/configurations" "${ti_body}" >/dev/null; then
+                    log "Cloudflare 回滚: Tunnel ingress 已恢复为 ${ti_host}。"
+                else
+                    warn "Cloudflare 回滚失败: Tunnel ingress 未能恢复为 ${ti_host}，请手动确认。"
                 fi
                 ;;
             ssl)
@@ -4242,7 +4325,7 @@ cf_api() {
     if [ "${CF_HTTP_CODE}" = "000" ]; then
         die "Cloudflare API 请求失败（网络不通或超时）: ${method} ${path}。检查网络后重试。"
     fi
-    die "Cloudflare API 错误 (HTTP ${CF_HTTP_CODE}) ${method} ${path}: $(cf_error_text "${resp}")。检查 Token 权限（Zone Read + Zone DNS Edit，CDN 另需 Origin Rules Edit）。"
+    die "Cloudflare API 错误 (HTTP ${CF_HTTP_CODE}) ${method} ${path}: $(cf_error_text "${resp}")。检查 Token 权限（Zone Read + Zone DNS Edit，CDN 另需 Origin Rules Edit，Tunnel 另需 Account Cloudflare Tunnel Edit）。"
 }
 
 cf_verify_token() {
@@ -4479,14 +4562,22 @@ ensure_public_ips_for_dns_check() {
 }
 
 dns_conflict_rename() {
-    # $1 camo|cdn, $2 冲突域名。问新前缀并更新 CFG 域名；
+    # $1 camo|cdn|tunnel, $2 冲突域名。问新前缀并更新 CFG 域名；
     # 取消/EOF 返回 1。改名后调用方重新检查新域名 DNS。
-    local kind="$1" old_name="$2" zone="" default="" answer="" new_name=""
+    local kind="$1" old_name="$2" zone="" default="" answer="" new_name="" label=""
+    case "${kind}" in
+        camo) label="伪装" ;;
+        cdn) label="CDN" ;;
+        tunnel) label="Tunnel" ;;
+    esac
     if [ "${kind}" = "camo" ]; then
         zone="${CFG_CAMO_ZONE:-${CFG_ZONE}}"
         default="$(camo_company_prefix)"
         [ "${default}" = "$(domain_prefix_in_zone "${old_name}" "${zone}")" ] \
             && default=""
+    elif [ "${kind}" = "tunnel" ]; then
+        zone="${CFG_TUNNEL_ZONE:-${CFG_CAMO_ZONE:-${CFG_ZONE}}}"
+        default="$(random_tunnel_prefix "${zone}")"
     else
         zone="${CFG_ZONE}"
         default="$(random_cdn_prefix "${zone}")"
@@ -4494,12 +4585,10 @@ dns_conflict_rename() {
     while :; do
         if [ -n "${default}" ]; then
             printf '新%s前缀（只输前缀，回车=%s，完整域名为 %s.%s；@ 表示主域名本身，0 取消）: ' \
-                "$([ "${kind}" = "camo" ] && printf '伪装' || printf 'CDN')" \
-                "${default}" "${default}" "${zone}"
+                "${label}" "${default}" "${default}" "${zone}"
         else
             printf '新%s前缀（只输前缀，完整域名为 <前缀>.%s；@ 表示主域名本身，0 取消）: ' \
-                "$([ "${kind}" = "camo" ] && printf '伪装' || printf 'CDN')" \
-                "${zone}"
+                "${label}" "${zone}"
         fi
         prompt_read answer || return 1
         [ "${answer}" = "0" ] && return 1
@@ -4514,8 +4603,9 @@ dns_conflict_rename() {
             printf '与冲突域名相同，请换一个前缀。\n\n'
             continue
         fi
-        if { [ "${kind}" = "camo" ] && [ "${new_name}" = "${CFG_CDN_DOMAIN:-}" ]; } \
-            || { [ "${kind}" = "cdn" ] && [ "${new_name}" = "${CFG_CAMO_DOMAIN:-}" ]; } \
+        if { [ "${kind}" != "camo" ] && [ "${new_name}" = "${CFG_CAMO_DOMAIN:-}" ]; } \
+            || { [ "${kind}" != "cdn" ] && [ "${new_name}" = "${CFG_CDN_DOMAIN:-}" ]; } \
+            || { [ "${kind}" != "tunnel" ] && [ "${new_name}" = "${CFG_TUNNEL_DOMAIN:-}" ]; } \
             || [ "${new_name}" = "$(normalize_domain "${CFG_REALITY_TARGET:-}")" ]; then
             printf '新域名 %s 与另一自有域名/Reality 域名冲突，请换一个前缀。\n\n' \
                 "${new_name}"
@@ -4528,6 +4618,8 @@ dns_conflict_rename() {
                 BACKUP_CAMO_REUSE_APPROVED=0
                 log "已改名，备份证书域名 ${BACKUP_CAMO_DOMAIN} 不再复用（备份保留不动），新域名证书将重新签发。"
             fi
+        elif [ "${kind}" = "tunnel" ]; then
+            CFG_TUNNEL_PREFIX="${answer}"; CFG_TUNNEL_DOMAIN="${new_name}"
         else
             CFG_CDN_PREFIX="${answer}"; CFG_CDN_DOMAIN="${new_name}"
         fi
@@ -4545,6 +4637,7 @@ cf_check_one_dns_conflict() {
     local zone_id="$1" name="$2" kind=""
     [ "${name}" = "${CFG_CAMO_DOMAIN:-}" ] && kind="camo"
     [ "${name}" = "${CFG_CDN_DOMAIN:-}" ] && kind="cdn"
+    [ "${name}" = "${CFG_TUNNEL_DOMAIN:-}" ] && kind="tunnel"
     while :; do
         local cname_recs a_recs aaaa_recs
         cname_recs="$(cf_find_records "${zone_id}" CNAME "${name}")" || return 1
@@ -4561,7 +4654,16 @@ cf_check_one_dns_conflict() {
         ensure_public_ips_for_dns_check
         local conflicts="" mine=""
         if [ "${cname_count}" != "0" ]; then
-            conflicts="${conflicts}CNAME -> $(printf '%s' "${cname_recs}" | jq -r '[.[].content] | join(", ")')；"
+            local cname_content
+            cname_content="$(printf '%s' "${cname_recs}" | jq -r '.[0].content')"
+            if [ "${kind}" = "tunnel" ] && [ "${cname_count}" = "1" ] \
+                && [ -n "${CFG_TUNNEL_ID:-}" ] \
+                && [ "${cname_content}" = "${CFG_TUNNEL_ID}.cfargotunnel.com" ] \
+                && [ "${a_count}" = "0" ] && [ "${aaaa_count}" = "0" ]; then
+                mine="${mine}CNAME -> ${cname_content}（本机隧道）；"
+            else
+                conflicts="${conflicts}CNAME -> $(printf '%s' "${cname_recs}" | jq -r '[.[].content] | join(", ")')；"
+            fi
         fi
         if [ "${a_count}" -gt 1 ]; then
             conflicts="${conflicts}A 多条 -> $(printf '%s' "${a_recs}" | jq -r '[.[].content] | join(", ")')；"
@@ -4601,7 +4703,7 @@ cf_check_one_dns_conflict() {
         while :; do
             [ -n "${kind}" ] \
                 && printf '  1) 改名（换一个%s前缀）\n\n' \
-                    "$([ "${kind}" = "camo" ] && printf '伪装' || printf 'CDN')"
+                    "$(case "${kind}" in camo) printf '伪装' ;; cdn) printf 'CDN' ;; *) printf 'Tunnel' ;; esac)"
             printf '  2) 覆盖（把现有记录改指向本机，原指向失效）\n\n'
             printf '  0) 取消\n\n'
             printf '选择: '
@@ -4614,11 +4716,11 @@ cf_check_one_dns_conflict() {
                 1)
                     [ -n "${kind}" ] || { printf '输入不合法，请选 2/0。\n\n'; continue; }
                     dns_conflict_rename "${kind}" "${name}" || return 1
-                    if [ "${kind}" = "camo" ]; then
-                        name="${CFG_CAMO_DOMAIN}"
-                    else
-                        name="${CFG_CDN_DOMAIN}"
-                    fi
+                    case "${kind}" in
+                        camo) name="${CFG_CAMO_DOMAIN}" ;;
+                        tunnel) name="${CFG_TUNNEL_DOMAIN}" ;;
+                        *) name="${CFG_CDN_DOMAIN}" ;;
+                    esac
                     break
                     ;;
                 2)
@@ -5111,6 +5213,303 @@ cf_remove_cdn_rules() {
     local zone_id="$1"
     cf_ruleset_remove_rule "${zone_id}" "http_request_origin" "$(cf_rule_ref origin)"
     cf_ruleset_remove_rule "${zone_id}" "http_request_cache_settings" "$(cf_rule_ref cache)"
+}
+
+
+# ---------- Cloudflare Tunnel（可选，选了才建） ----------
+# VLESS+WS 经 cloudflared 主动连 Cloudflare：客户端连优选域名
+# 443、SNI/Host 为 Tunnel 域名，边缘经隧道转发到本机
+# 127.0.0.1:10447 的 sing-box WS 入站。不选 tunnel 不装
+# cloudflared、不建隧道/DNS、不留状态。隧道远程管理
+# （config_src=cloudflare），ingress 由 API 下发；运行 token
+# 只存 0600 文件，unit 用 --token-file，不进 argv/日志。
+
+validate_tunnel_name() {
+    case "$1" in
+        ''|*[!A-Za-z0-9._-]*) return 1 ;;
+    esac
+    case "$1" in [A-Za-z0-9]*) ;; *) return 1 ;; esac
+    [ "${#1}" -le 64 ]
+}
+
+default_tunnel_name() {
+    # 默认隧道名「国家-VPS公司名」（如 US-XTOM）：优先已定节点名
+    # 前缀去掉国旗，其次自动探测，查不到回退主机名。
+    local base=""
+    base="$(normalize_node_name_prefix "${CFG_NODE_NAME_PREFIX:-}")"
+    # 去掉国旗 emoji + 空格（区域指示符 UTF-8 字节）
+    base="$(printf '%s' "${base}" | sed 's/^[^A-Za-z0-9]*//')"
+    if [ -z "${base}" ]; then
+        base="$(auto_node_name_prefix 2>/dev/null || true)"
+        base="$(printf '%s' "${base}" | sed 's/^[^A-Za-z0-9]*//')"
+    fi
+    [ -n "${base}" ] || base="$(hostname_prefix)"
+    base="$(printf '%s' "${base}" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-64)"
+    base="$(printf '%s' "${base}" | sed 's/^[-._]*//; s/[-._]*$//')"
+    [ -n "${base}" ] || base="singbox-lite"
+    printf '%s' "${base}"
+}
+
+ensure_tunnel_name() {
+    [ -n "${CFG_TUNNEL_NAME}" ] || CFG_TUNNEL_NAME="$(default_tunnel_name)"
+    validate_tunnel_name "${CFG_TUNNEL_NAME}" \
+        || die "Tunnel 名称不合法: ${CFG_TUNNEL_NAME}（1-64 位字母/数字/连字符/下划线/点，字母或数字开头）"
+}
+
+prompt_tunnel_name() {
+    # 回车默认国家+公司名，也可自定；0 返回。直接写 CFG。
+    local default answer=""
+    default="${CFG_TUNNEL_NAME:-$(default_tunnel_name)}"
+    while :; do
+        printf 'Tunnel 名称（回车=%s，国家+VPS公司名；也可自定，0 返回）: ' \
+            "${default}" >&2
+        prompt_read answer || return 1
+        [ "${answer}" = "0" ] && return 1
+        [ -n "${answer}" ] || answer="${default}"
+        if validate_tunnel_name "${answer}"; then
+            CFG_TUNNEL_NAME="${answer}"
+            return 0
+        fi
+        printf 'Tunnel 名称不合法（1-64 位字母/数字/连字符/下划线/点，字母或数字开头），请重输。\n\n' >&2
+    done
+}
+
+random_tunnel_prefix() {
+    # $1 主域名。tunnel+8位十六进制，与本机已有域名冲突重生成。
+    local zone="$1" cand domain i
+    for i in $(seq 1 20); do
+        cand="tunnel$(openssl rand -hex 4)"
+        domain="$(join_domain "${cand}" "${zone}")"
+        case "${domain}" in
+            "${CFG_CAMO_DOMAIN:-}"|"${CFG_CDN_DOMAIN:-}"|"${CFG_TUNNEL_DOMAIN:-}"|"${CFG_REALITY_TARGET:-}") continue ;;
+        esac
+        validate_prefix "${cand}" || continue
+        printf '%s' "${cand}"
+        return 0
+    done
+    printf 'tunnel%s' "$(openssl rand -hex 6)"
+}
+
+prompt_tunnel_prefix() {
+    # $1 主域名。回车随机，也可自输；0 返回。
+    local zone="$1" default answer=""
+    default="${CFG_TUNNEL_PREFIX:-$(random_tunnel_prefix "${zone}")}"
+    while :; do
+        printf 'Tunnel 域名前缀（只输前缀，回车=随机 %s，完整域名为 %s.%s；@ 表示主域名本身，0 返回）: ' \
+            "${default}" "${default}" "${zone}" >&2
+        prompt_read answer || return 1
+        [ "${answer}" = "0" ] && return 1
+        [ -n "${answer}" ] || answer="${default}"
+        answer="$(normalize_domain "${answer}")"
+        if validate_prefix "${answer}"; then
+            printf '%s' "${answer}"
+            return 0
+        fi
+        printf '前缀不合法（字母/数字/连字符/点），请重输。\n\n' >&2
+    done
+}
+
+cf_account_id_for_zone() {
+    # $1 zone 名 -> account id（zone 所属账户）。优先已列 zones，
+    # 其次按名查 zone，最后 /accounts 取第一个。
+    local id=""
+    id="$(printf '%s' "${CF_ZONES_JSON}" \
+        | jq -r --arg n "$1" '.[] | select(.name == $n) | .account.id // empty' \
+        | head -n 1)"
+    if [ -z "${id}" ]; then
+        local resp
+        resp="$(cf_api_raw GET "/zones?name=$(url_encode "$1")" 2>/dev/null || true)"
+        id="$(printf '%s' "${resp}" | jq -r '.result[0].account.id // empty' 2>/dev/null || true)"
+    fi
+    if [ -z "${id}" ]; then
+        local resp2
+        resp2="$(cf_api_raw GET "/accounts?per_page=1" 2>/dev/null || true)"
+        id="$(printf '%s' "${resp2}" | jq -r '.result[0].id // empty' 2>/dev/null || true)"
+    fi
+    [ -n "${id}" ] || return 1
+    printf '%s' "${id}"
+}
+
+cf_probe_tunnel() {
+    # $1 account_id。只读列隧道探权限；失败写 CF_MISSING_PERMISSIONS。
+    if cf_api_raw GET "/accounts/$1/cfd_tunnel?is_deleted=false&per_page=1" >/dev/null; then
+        return 0
+    fi
+    CF_MISSING_PERMISSIONS="Account Cloudflare Tunnel Edit（账户 → Cloudflare Tunnel → 编辑，建/删隧道需要）"
+    return 1
+}
+
+cf_tunnel_delete_api() {
+    # $1 account_id $2 tunnel_id。先断连接再删隧道（best-effort）。
+    cf_api_raw DELETE "/accounts/$1/cfd_tunnel/$2/connections" >/dev/null 2>&1 || true
+    cf_api_raw DELETE "/accounts/$1/cfd_tunnel/$2" >/dev/null 2>&1
+}
+
+cf_tunnel_ingress_body() {
+    jq -cn --arg host "${CFG_TUNNEL_DOMAIN}" \
+        --arg svc "http://127.0.0.1:${INTERNAL_TUNNEL_WS_PORT}" \
+        '{config:{ingress:[{hostname:$host,service:$svc},
+                           {service:"http_status:404"}]}}'
+}
+
+cf_upsert_tunnel_dns() {
+    # $1 zone_id。Tunnel 域名 CNAME -> <id>.cfargotunnel.com 橙云。
+    # 冲突覆盖已确认时先删同名 A/AAAA（记补偿日志）。
+    local zone_id="$1" target="${CFG_TUNNEL_ID}.cfargotunnel.com"
+    if dns_overwrite_approved "${zone_id}" "${CFG_TUNNEL_DOMAIN}"; then
+        cf_delete_record_type "${zone_id}" A "${CFG_TUNNEL_DOMAIN}"
+        cf_delete_record_type "${zone_id}" AAAA "${CFG_TUNNEL_DOMAIN}"
+    fi
+    cf_upsert_record "${zone_id}" CNAME "${CFG_TUNNEL_DOMAIN}" "${target}" true
+}
+
+cf_ensure_tunnel() {
+    # 建/复用隧道 + ingress + DNS + token 落盘。调用前须已定
+    # CFG_TUNNEL_ZONE/DOMAIN/NAME，zone 已探针。事务内调用：
+    # 新建隧道记补偿日志，失败回滚删隧道与 DNS。
+    ensure_tunnel_name
+    [ -n "${CFG_TUNNEL_ZONE_ID}" ] \
+        || CFG_TUNNEL_ZONE_ID="$(cf_zone_id_for "${CFG_TUNNEL_ZONE}")"
+    if [ -z "${CFG_CF_ACCOUNT_ID}" ]; then
+        CFG_CF_ACCOUNT_ID="$(cf_account_id_for_zone "${CFG_TUNNEL_ZONE}")" \
+            || die "查不到 Tunnel 主域名 ${CFG_TUNNEL_ZONE} 所属 Cloudflare 账户，无法建隧道。检查 Token 的 Account 权限（Cloudflare Tunnel Edit 须包含该账户）。"
+    fi
+    if ! cf_probe_tunnel "${CFG_CF_ACCOUNT_ID}"; then
+        die "Tunnel 权限不足，缺: ${CF_MISSING_PERMISSIONS}。请给 Token 补上该权限后重试。"
+    fi
+    prepare_secrets "${BIN_PATH}"
+    local resp="" token=""
+    if [ -n "${CFG_TUNNEL_ID}" ]; then
+        resp="$(cf_api_raw GET "/accounts/${CFG_CF_ACCOUNT_ID}/cfd_tunnel/${CFG_TUNNEL_ID}" 2>/dev/null || true)"
+        if ! printf '%s' "${resp}" | jq -e '.success == true and (.result.deleted_at // null) == null' >/dev/null 2>&1; then
+            warn "状态里的 Tunnel ${CFG_TUNNEL_ID} 在 Cloudflare 已不存在，将重新创建。"
+            CFG_TUNNEL_ID=""
+        fi
+    fi
+    if [ -z "${CFG_TUNNEL_ID}" ]; then
+        # 同名未删隧道复用（重装/修复幂等，不重复建）
+        resp="$(cf_api_raw GET "/accounts/${CFG_CF_ACCOUNT_ID}/cfd_tunnel?name=$(url_encode "${CFG_TUNNEL_NAME}")&is_deleted=false" 2>/dev/null || true)"
+        CFG_TUNNEL_ID="$(printf '%s' "${resp}" \
+            | jq -r --arg n "${CFG_TUNNEL_NAME}" \
+                '[.result[]? | select(.name == $n and (.deleted_at // null) == null)][0].id // empty' \
+            2>/dev/null || true)"
+        if [ -n "${CFG_TUNNEL_ID}" ]; then
+            log "Cloudflare: 复用已有 Tunnel ${CFG_TUNNEL_NAME}。"
+        else
+            local body
+            body="$(jq -cn --arg n "${CFG_TUNNEL_NAME}" \
+                '{name:$n,config_src:"cloudflare"}')"
+            if ! resp="$(cf_api_raw POST "/accounts/${CFG_CF_ACCOUNT_ID}/cfd_tunnel" "${body}")"; then
+                die "创建 Cloudflare Tunnel 失败 (HTTP ${CF_HTTP_CODE}): $(cf_error_text "${resp}")。检查 Token 是否有 Account Cloudflare Tunnel Edit 权限。"
+            fi
+            CFG_TUNNEL_ID="$(printf '%s' "${resp}" | jq -r '.result.id // empty')"
+            token="$(printf '%s' "${resp}" | jq -r '.result.token // empty')"
+            [ -n "${CFG_TUNNEL_ID}" ] \
+                || die "创建 Cloudflare Tunnel 响应缺少隧道 ID，已停止。"
+            cf_journal_record "tunnel:${CFG_TUNNEL_ID}" \
+                "$(jq -cn --arg a "${CFG_CF_ACCOUNT_ID}" \
+                    --arg id "${CFG_TUNNEL_ID}" --arg n "${CFG_TUNNEL_NAME}" \
+                    '{kind:"tunnel",account_id:$a,tunnel_id:$id,name:$n}')"
+            log "Cloudflare: 已创建 Tunnel ${CFG_TUNNEL_NAME}。"
+        fi
+    fi
+    # ingress：Tunnel 域名 -> 本机 WS 入站，其余 404
+    if ! resp="$(cf_api_raw PUT "/accounts/${CFG_CF_ACCOUNT_ID}/cfd_tunnel/${CFG_TUNNEL_ID}/configurations" "$(cf_tunnel_ingress_body)")"; then
+        die "设置 Tunnel ingress 失败 (HTTP ${CF_HTTP_CODE}): $(cf_error_text "${resp}")。"
+    fi
+    cf_upsert_tunnel_dns "${CFG_TUNNEL_ZONE_ID}"
+    if [ -z "${token}" ]; then
+        resp="$(cf_api_raw GET "/accounts/${CFG_CF_ACCOUNT_ID}/cfd_tunnel/${CFG_TUNNEL_ID}/token" 2>/dev/null || true)"
+        token="$(printf '%s' "${resp}" | jq -r '.result // empty' 2>/dev/null || true)"
+    fi
+    [ -n "${token}" ] \
+        || die "取不到 Tunnel 运行 token（Token 权限不足？需 Account Cloudflare Tunnel Edit），已停止。"
+    ensure_etc_perms
+    local tmp="${TUNNEL_TOKEN_PATH}.tmp"
+    ( umask 077; printf '%s' "${token}" > "${tmp}" )
+    chmod 600 "${tmp}"
+    chown "${SERVICE_USER}:${SERVICE_USER}" "${tmp}" 2>/dev/null || true
+    mv "${tmp}" "${TUNNEL_TOKEN_PATH}"
+    chmod 600 "${TUNNEL_TOKEN_PATH}"
+    log "Cloudflare: Tunnel ${CFG_TUNNEL_NAME} 已就绪（${CFG_TUNNEL_DOMAIN} -> 本机 WS 入站，token 已存 0600 文件）。"
+}
+
+cloudflared_current_version() {
+    local v=""
+    if [ -x "${CLOUDFLARED_BIN}" ]; then
+        v="$("${CLOUDFLARED_BIN}" --version 2>/dev/null \
+            | sed -n 's/.*version \([0-9][0-9.]*\).*/\1/p' | head -n 1)"
+    fi
+    printf '%s' "${v}"
+}
+
+check_cloudflared_latest() {
+    local api="${SINGBOX_LITE_CLOUDFLARED_GITHUB_API:-${CLOUDFLARED_GITHUB_API_LATEST}}" tag
+    tag="$(curl -fsSL --connect-timeout 10 --max-time 60 \
+        -H 'Accept: application/vnd.github+json' "${api}" 2>/dev/null \
+        | jq -r '.tag_name // empty' 2>/dev/null)"
+    [ -n "${tag}" ] || return 1
+    printf '%s' "${tag#v}"
+}
+
+download_cloudflared() {
+    # $1 arch $2 dest。官方 GitHub release 单文件二进制，
+    # asset digest sha256 校验（与 sing-box 同口径）。
+    local arch="$1" dest="$2"
+    local api_json tag version asset parsed url digest actual
+    DL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/singbox-lite-cfd.XXXXXX")"
+    DL_TMP_OWNER_PID="${BASHPID}"
+    api_json="${DL_TMP}/release.json"
+    log "查询 cloudflared 最新版..."
+    curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 60 \
+        -H 'Accept: application/vnd.github+json' \
+        -o "${api_json}" \
+        "${SINGBOX_LITE_CLOUDFLARED_GITHUB_API:-${CLOUDFLARED_GITHUB_API_LATEST}}" \
+        || die "访问 GitHub API 失败（cloudflared），检查网络后重试。"
+    tag="$(jq -r '.tag_name // empty' "${api_json}")"
+    [ -n "${tag}" ] || die "解析 GitHub API 响应失败：找不到 cloudflared tag_name。"
+    version="${tag#v}"
+    asset="cloudflared-linux-${arch}"
+    parsed="$(parse_release_asset "${asset}" < "${api_json}")" \
+        || die "最新版 ${tag} 里找不到 ${asset} 或其 sha256 digest，已停止（不安装未经校验的二进制）。"
+    url="${parsed%% *}"; digest="${parsed##* }"
+    case "${tag}" in *[!A-Za-z0-9._-]*) die "GitHub API 返回的 cloudflared tag 含非法字符: ${tag}，已停止。" ;; esac
+    local expected_url="https://github.com/cloudflare/cloudflared/releases/download/${tag}/${asset}"
+    [ "${url}" = "${expected_url}" ] \
+        || die "GitHub API 返回的 cloudflared 下载 URL 不是官方 release 路径（${url}），已停止，未下载。"
+    case "${digest}" in *[!0-9a-f]*|'') die "GitHub API 返回的 digest 格式异常，已停止。" ;; esac
+    [ "${#digest}" -eq 64 ] || die "GitHub API 返回的 digest 长度异常，已停止。"
+    log "下载 cloudflared ${tag} (${arch})..."
+    curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 600 \
+        -o "${DL_TMP}/cloudflared" "${url}" \
+        || die "下载 cloudflared 失败: ${url}，检查网络后重试。"
+    actual="$(sha256sum "${DL_TMP}/cloudflared" | awk '{print $1}')"
+    [ "${actual}" = "${digest}" ] \
+        || die "cloudflared sha256 校验不通过（期望 ${digest}，实际 ${actual}），已停止，未安装任何文件。"
+    chmod +x "${DL_TMP}/cloudflared"
+    "${DL_TMP}/cloudflared" --version >/dev/null 2>&1 \
+        || die "下载的 cloudflared 二进制无法运行，已停止。"
+    DOWNLOADED_CLOUDFLARED_VERSION="$("${DL_TMP}/cloudflared" --version 2>/dev/null \
+        | sed -n 's/.*version \([0-9][0-9.]*\).*/\1/p' | head -n 1)"
+    [ -n "${DOWNLOADED_CLOUDFLARED_VERSION}" ] \
+        || DOWNLOADED_CLOUDFLARED_VERSION="${version}"
+    mkdir -p "$(dirname "${dest}")"
+    cp "${DL_TMP}/cloudflared" "${dest}"
+    chmod +x "${dest}"
+    rm -rf "${DL_TMP}"; DL_TMP=""; DL_TMP_OWNER_PID=""
+}
+
+ensure_cloudflared_binary() {
+    # Tunnel 启用时确保二进制就位（缺失/不可运行才下载）。
+    if [ -x "${CLOUDFLARED_BIN}" ] \
+        && "${CLOUDFLARED_BIN}" --version >/dev/null 2>&1; then
+        return 0
+    fi
+    local arch
+    arch="$(detect_arch "$(uname -m)")" \
+        || die "不支持的架构: $(uname -m)（仅 amd64/arm64）。"
+    mkdir -p "$(dirname "${CLOUDFLARED_BIN}")"
+    download_cloudflared "${arch}" "${CLOUDFLARED_BIN}"
 }
 
 # ---------- WARP 可选出站（域名分流） ----------
@@ -6214,7 +6613,7 @@ users_json_for() {
         value="$(cred_field "${name}" "${field}")"
         [ -n "${value}" ] \
             || die "出站 ${name} 绑定了 ${proto} 但缺少凭据，请先修复或重新绑定。"
-        if [ "${field}" = "uuid" ] || [ "${field}" = "cdn_uuid" ]; then
+        if [ "${field}" = "uuid" ] || [ "${field}" = "cdn_uuid" ] || [ "${field}" = "tunnel_uuid" ]; then
             out="${out}${sep}
         { \"name\": \"$(json_escape "${name}")\", \"uuid\": \"$(json_escape "${value}")\"$([ "${with_flow}" = "1" ] && printf ', \"flow\": \"xtls-rprx-vision\"') }"
         else
@@ -6233,13 +6632,14 @@ validate_inbound_users() {
     # 也传不回调用方（finish_change 的 || 上下文更会吞掉）。
     # 这里在主 shell 明确报错并 return 1，旧配置不被覆盖。
     local proto field name count
-    for proto in reality anytls hy2 cdn ss2022; do
+    for proto in reality anytls hy2 cdn tunnel ss2022; do
         feature_enabled "${proto}" || continue
         case "${proto}" in
             reality) field="uuid" ;;
             anytls) field="anytls_password" ;;
             hy2) field="hy2_password" ;;
             cdn) field="cdn_uuid" ;;
+            tunnel) field="tunnel_uuid" ;;
             ss2022) field="ss_user_psk" ;;
         esac
         count=0
@@ -6417,6 +6817,22 @@ write_singbox_config() {
       \"transport\": {
         \"type\": \"ws\",
         \"path\": \"$(json_escape "${CFG_CDN_PATH}")\"
+      }
+    }"
+        isep=","
+    fi
+    if feature_enabled tunnel; then
+        inbounds="${inbounds}${isep}
+    {
+      \"type\": \"vless\",
+      \"tag\": \"vless-tunnel-in\",
+      \"listen\": \"127.0.0.1\",
+      \"listen_port\": ${INTERNAL_TUNNEL_WS_PORT},
+      \"users\": [$(users_json_for tunnel tunnel_uuid)
+      ],
+      \"transport\": {
+        \"type\": \"ws\",
+        \"path\": \"$(json_escape "${CFG_TUNNEL_PATH}")\"
       }
     }"
         isep=","
@@ -7301,6 +7717,40 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 EOF
+    if feature_enabled tunnel; then
+        cat > "${UNIT_DIR}/singbox-lite-cloudflared.service" <<EOF
+[Unit]
+Description=singbox-lite cloudflared (Cloudflare Tunnel)
+After=network-online.target singbox-lite.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
+ExecStart=${CLOUDFLARED_BIN} tunnel --no-autoupdate run --token-file ${TUNNEL_TOKEN_PATH}
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=200
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    else
+        rm -f "${UNIT_DIR}/singbox-lite-cloudflared.service"
+    fi
     mkdir -p "$(dirname "${LOGROTATE_PATH}")"
     cat > "${LOGROTATE_PATH}" <<EOF
 ${LOG_DIR}/*.log {
@@ -7715,6 +8165,23 @@ vless://${cdn_uuid}@${CFG_CDN_PREFERRED_DOMAIN}:443?encryption=none&security=tls
         done
     fi
 
+    # Tunnel：同 CDN 优选域名:443，SNI/Host 为 Tunnel 域名，
+    # 经 cloudflared 隧道回本机（不暴露源站回源端口）。
+    if feature_enabled tunnel; then
+        for name in $(bound_outbounds_for tunnel); do
+            local tunnel_uuid enc_tpath nname
+            tunnel_uuid="$(cred_field "${name}" tunnel_uuid)"
+            enc_tpath="$(url_encode "${CFG_TUNNEL_PATH}")"
+            nname="$(node_name Tunnel "${name}" "")"
+            local nname_link nname_yaml
+            nname_link="$(url_encode "${nname}")"
+            nname_yaml="\"$(yaml_dq_escape "${nname}")\""
+            links="${links}\n\nvless://${tunnel_uuid}@${CFG_CDN_PREFERRED_DOMAIN}:443?encryption=none&security=tls&sni=${CFG_TUNNEL_DOMAIN}&fp=chrome&type=ws&host=${CFG_TUNNEL_DOMAIN}&path=${enc_tpath}#${nname_link}"
+            yaml="${yaml}\n  - name: ${nname_yaml}\n    type: vless\n    server: ${CFG_CDN_PREFERRED_DOMAIN}\n    port: 443\n    uuid: ${tunnel_uuid}\n    network: ws\n    tls: true\n    udp: true\n    servername: ${CFG_TUNNEL_DOMAIN}\n    client-fingerprint: chrome\n    ws-opts:\n      path: \"$(yaml_dq_escape "${CFG_TUNNEL_PATH}")\"\n      headers:\n        Host: ${CFG_TUNNEL_DOMAIN}"
+            group_names="${group_names}\n      - ${nname_yaml}"
+        done
+    fi
+
     if [ "${mode}" = "links" ] || [ "${mode}" = "all" ]; then
         cat <<EOF
 ==================== 节点池 ====================
@@ -7733,6 +8200,10 @@ EOF
         if feature_enabled cdn; then
             printf '\nCDN 节点: %s:443（优选域名，SNI/Host 为 %s；回源端口 %s）\n' \
                 "${CFG_CDN_PREFERRED_DOMAIN}" "${CFG_CDN_DOMAIN}" "${CFG_CDN_ORIGIN_PORT}"
+        fi
+        if feature_enabled tunnel; then
+            printf '\nTunnel 节点: %s:443（优选域名，SNI/Host 为 %s；经 Cloudflare Tunnel 回本机）\n' \
+                "${CFG_CDN_PREFERRED_DOMAIN}" "${CFG_TUNNEL_DOMAIN}"
         fi
     fi
     if [ "${mode}" = "links" ] || [ "${mode}" = "all" ]; then
@@ -7901,9 +8372,17 @@ status_summary_lines() {
         printf 'CDN 域名: %s（回源端口 %s，优选 %s:443）\n' \
             "${CFG_CDN_DOMAIN}" "${CFG_CDN_ORIGIN_PORT}" "${CFG_CDN_PREFERRED_DOMAIN}"
     fi
+    if feature_enabled tunnel && [ -n "${CFG_TUNNEL_DOMAIN}" ]; then
+        printf 'Tunnel: %s（名称 %s，优选 %s:443，cloudflared %s）\n' \
+            "${CFG_TUNNEL_DOMAIN}" "${CFG_TUNNEL_NAME:-未定}" \
+            "${CFG_CDN_PREFERRED_DOMAIN}" \
+            "$(cloudflared_current_version || printf '未安装')"
+    fi
     local svc
-    for svc in singbox-lite.service singbox-lite-nginx.service \
-               singbox-lite-ddns.timer singbox-lite-renew.timer; do
+    local svc_list="singbox-lite.service singbox-lite-nginx.service"
+    feature_enabled tunnel && svc_list="${svc_list} singbox-lite-cloudflared.service"
+    svc_list="${svc_list} singbox-lite-ddns.timer singbox-lite-renew.timer"
+    for svc in ${svc_list}; do
         printf '%s: %s\n' "${svc}" "$(service_state "${svc}")"
     done
     # 只显示当前证书组的证书：分主域名合并回同主域名后残留的
@@ -7925,7 +8404,7 @@ EOF_CERTS
         && printf 'DDNS 上次结果: %s\n' "$(cat "${DDNS_STATUS_PATH}")"
     [ -f "${RENEW_STATUS_PATH}" ] \
         && printf '证书续期上次结果: %s\n' "$(cat "${RENEW_STATUS_PATH}")"
-    printf '日志: journalctl -u singbox-lite -u singbox-lite-nginx\n'
+    printf '日志: journalctl -u singbox-lite -u singbox-lite-nginx%s\n' "$(feature_enabled tunnel && printf ' -u singbox-lite-cloudflared')"
     # IP 变化提示（探测失败不吵）。detect_public_ipv* 在 CFG 已有
     # 值时直接回显存量值，直接调用永远测不出变化（死代码）；
     # 必须在子 shell 里清掉存量值再真探测。手动指定的 IP 不比
@@ -7952,7 +8431,7 @@ status_summary() {
 
 # ---------- 变更事务（备份/回滚） ----------
 
-KNOWN_UNITS="singbox-lite.service singbox-lite-nginx.service singbox-lite-ddns.service singbox-lite-ddns.timer singbox-lite-renew.service singbox-lite-renew.timer"
+KNOWN_UNITS="singbox-lite.service singbox-lite-nginx.service singbox-lite-cloudflared.service singbox-lite-ddns.service singbox-lite-ddns.timer singbox-lite-renew.service singbox-lite-renew.timer"
 
 snapshot_system_nginx() {
     SYSTEM_NGINX_WAS_ACTIVE="$(unit_state is-active nginx.service inactive)"
@@ -8025,6 +8504,7 @@ snapshot_managed_tree() {
     snapshot_path "$1" acme "${ACME_HOME}"
     snapshot_path "$1" logrotate "${LOGROTATE_PATH}"
     snapshot_path "$1" sing-box-bin "${BIN_PATH}"
+    snapshot_path "$1" cloudflared-bin "${CLOUDFLARED_BIN}"
     snapshot_path "$1" opt-install.sh "${OPT_DIR}/install.sh"
     snapshot_path "$1" shortcut "${SHORTCUT_PATH}"
     snapshot_path "$1" opt-marker "${OPT_DIR}/${MANAGED_MARKER}"
@@ -8048,6 +8528,7 @@ restore_managed_tree() {
     done
     restore_path "$1" logrotate "${LOGROTATE_PATH}"
     restore_path "$1" sing-box-bin "${BIN_PATH}"
+    restore_path "$1" cloudflared-bin "${CLOUDFLARED_BIN}"
     restore_path "$1" opt-install.sh "${OPT_DIR}/install.sh"
     restore_path "$1" shortcut "${SHORTCUT_PATH}"
     restore_path "$1" opt-marker "${OPT_DIR}/${MANAGED_MARKER}"
@@ -8195,6 +8676,12 @@ finish_change() {
         else
             systemctl disable --now singbox-lite-nginx.service >/dev/null 2>&1 || true
         fi
+        if feature_enabled tunnel; then
+            systemctl enable singbox-lite-cloudflared.service >/dev/null 2>&1 || true
+            restart_service singbox-lite-cloudflared.service || ok=0
+        else
+            systemctl disable --now singbox-lite-cloudflared.service >/dev/null 2>&1 || true
+        fi
         if needs_cf_cert; then
             systemctl enable --now singbox-lite-ddns.timer \
                 singbox-lite-renew.timer >/dev/null 2>&1 || true
@@ -8213,7 +8700,7 @@ finish_change() {
     fi
     if [ "${ok}" -ne 1 ]; then
         rollback_change
-        die "变更失败，已回滚旧配置。服务状态: singbox-lite=$(service_state singbox-lite.service) singbox-lite-nginx=$(service_state singbox-lite-nginx.service)。用 journalctl -u singbox-lite -u singbox-lite-nginx 查看原因。"
+        die "变更失败，已回滚旧配置。服务状态: singbox-lite=$(service_state singbox-lite.service) singbox-lite-nginx=$(service_state singbox-lite-nginx.service) singbox-lite-cloudflared=$(service_state singbox-lite-cloudflared.service)。用 journalctl -u singbox-lite -u singbox-lite-nginx -u singbox-lite-cloudflared 查看原因。"
     fi
     if [ "${1:-}" = "keep_backup" ]; then
         # 调用方还要做可能失败的收尾（如改域名删旧数据）：
@@ -8241,6 +8728,7 @@ rollback_install() {
     # Cloudflare 侧补偿：本次新建/改动的 DNS、规则、SSL 恢复原值
     cf_journal_rollback || true
     systemctl disable --now singbox-lite.service singbox-lite-nginx.service \
+        singbox-lite-cloudflared.service \
         singbox-lite-ddns.timer singbox-lite-renew.timer >/dev/null 2>&1 || true
     remove_firewall_rules
     # 证书不随回滚删除：备份到 /root 供重装复用，免重签撞限流。
@@ -8260,6 +8748,7 @@ rollback_install() {
     else
         # 无快照兜底（不应发生）：按标记删受管目录，失败不中断收尾
         rm -f "${UNIT_DIR}/singbox-lite.service" "${UNIT_DIR}/singbox-lite-nginx.service" \
+            "${UNIT_DIR}/singbox-lite-cloudflared.service" \
             "${UNIT_DIR}/singbox-lite-ddns.service" "${UNIT_DIR}/singbox-lite-ddns.timer" \
             "${UNIT_DIR}/singbox-lite-renew.service" "${UNIT_DIR}/singbox-lite-renew.timer" \
             "${LOGROTATE_PATH}" "${SHORTCUT_PATH}"
@@ -9232,6 +9721,9 @@ prepare_secrets() {
     if feature_enabled cdn && [ -z "${CFG_CDN_PATH}" ]; then
         CFG_CDN_PATH="/$(openssl rand -hex 16)"
     fi
+    if feature_enabled tunnel && [ -z "${CFG_TUNNEL_PATH}" ]; then
+        CFG_TUNNEL_PATH="/$(openssl rand -hex 16)"
+    fi
     if feature_enabled ss2022; then
         [ -n "${CFG_SS_SERVER_PSK}" ] \
             || CFG_SS_SERVER_PSK="$(openssl rand -base64 16 | tr -d '\n')"
@@ -9454,7 +9946,8 @@ probe_selected_zones_or_retry() {
                     # 换 Token 后旧 zone/派生域名全部作废，重新选并派生
                     CFG_ZONE=""; CFG_CAMO_ZONE=""
                     CFG_CDN_DOMAIN=""; CFG_CAMO_DOMAIN=""
-                    CFG_ZONE_ID=""; CFG_CAMO_ZONE_ID=""
+                    CFG_TUNNEL_DOMAIN=""; CFG_TUNNEL_ZONE=""; CFG_CF_ACCOUNT_ID=""
+                    CFG_ZONE_ID=""; CFG_CAMO_ZONE_ID=""; CFG_TUNNEL_ZONE_ID=""
                     prompt_zones || return 1
                     derive_domains
                     ;;
@@ -9474,6 +9967,29 @@ probe_selected_zones_or_retry() {
                 continue
             fi
         fi
+        if feature_enabled tunnel; then
+            [ -n "${CFG_TUNNEL_ZONE}" ] || CFG_TUNNEL_ZONE="${CFG_CAMO_ZONE:-${CFG_ZONE}}"
+            CFG_TUNNEL_ZONE_ID="$(cf_zone_id_for "${CFG_TUNNEL_ZONE}")"
+            if [ "${CFG_TUNNEL_ZONE}" != "${CFG_ZONE}" ] \
+                && [ "${CFG_TUNNEL_ZONE}" != "${CFG_CAMO_ZONE}" ]; then
+                if ! cf_probe_zone "${CFG_TUNNEL_ZONE_ID}" 0; then
+                    warn "Tunnel 主域名 ${CFG_TUNNEL_ZONE} 权限不足，缺: ${CF_MISSING_PERMISSIONS}"
+                    local yn3=0
+                    ask_yes_no "继续？（改好权限后重新判断）" n || yn3=$?
+                    [ "${yn3}" -eq 0 ] || return 1
+                    continue
+                fi
+            fi
+            CFG_CF_ACCOUNT_ID="$(cf_account_id_for_zone "${CFG_TUNNEL_ZONE}" || true)"
+            if [ -z "${CFG_CF_ACCOUNT_ID}" ] \
+                || ! cf_probe_tunnel "${CFG_CF_ACCOUNT_ID}"; then
+                warn "Tunnel 权限不足，缺: ${CF_MISSING_PERMISSIONS:-Account Cloudflare Tunnel Edit（账户 → Cloudflare Tunnel → 编辑）}"
+                local yn4=0
+                ask_yes_no "继续？（改好权限后重新判断）" n || yn4=$?
+                [ "${yn4}" -eq 0 ] || return 1
+                continue
+            fi
+        fi
         return 0
     done
     warn "权限判断重试超过 3 次。"
@@ -9483,7 +9999,7 @@ probe_selected_zones_or_retry() {
 prompt_features_interactive() {
     while :; do
         cat <<'EOF'
-选择要安装的节点协议（可多选，逗号或空格分隔；默认一个都不选；伪装站+nginx 已统一建，CDN 选了才建其域名+证书）:
+选择要安装的节点协议（可多选，逗号或空格分隔；默认一个都不选；伪装站+nginx 已统一建，CDN/Tunnel 选了才建，不选不动）:
 
   1) reality  VLESS+Reality（SNI 用你输入的域名，不扫描）
 
@@ -9493,7 +10009,9 @@ prompt_features_interactive() {
 
   4) cdn      VLESS+WS 套 Cloudflare CDN 回源
 
-  5) ss2022   SS2022 入站（也可作中转入站）
+  5) tunnel   VLESS+WS 经 Cloudflare Tunnel（可选，选了才装 cloudflared/建隧道）
+
+  6) ss2022   SS2022 入站（也可作中转入站）
 
   0) 返回
 
@@ -9522,7 +10040,8 @@ EOF
                 2|anytls) picked="${picked:+${picked},}anytls" ;;
                 3|hy2) picked="${picked:+${picked},}hy2" ;;
                 4|cdn) picked="${picked:+${picked},}cdn" ;;
-                5|ss2022) picked="${picked:+${picked},}ss2022" ;;
+                5|tunnel) picked="${picked:+${picked},}tunnel" ;;
+                6|ss2022) picked="${picked:+${picked},}ss2022" ;;
                 *) bad_token="${bad_token:+${bad_token} }${token}" ;;
             esac
         done
@@ -9575,7 +10094,7 @@ random_cdn_prefix() {
         cand="cdn$(openssl rand -hex 4)"
         domain="$(join_domain "${cand}" "${zone}")"
         case "${domain}" in
-            "${CFG_CAMO_DOMAIN:-}"|"${CFG_CDN_DOMAIN:-}"|"${CFG_REALITY_TARGET:-}") continue ;;
+            "${CFG_CAMO_DOMAIN:-}"|"${CFG_CDN_DOMAIN:-}"|"${CFG_TUNNEL_DOMAIN:-}"|"${CFG_REALITY_TARGET:-}") continue ;;
         esac
         validate_prefix "${cand}" || continue
         printf '%s' "${cand}"
@@ -10068,14 +10587,21 @@ collect_camo_domain() {
 
 collect_selected_domains() {
     # 选完节点协议后按需收集：选了 CDN 才建 CDN 域名+证书
-    # （选 CDN 主域名默认同伪装主域名+前缀回车随机），不选
-    # 不建、不留垃圾数据；选了 Reality 才问 Reality 域名。
+    # （选 CDN 主域名默认同伪装主域名+前缀回车随机），选了
+    # Tunnel 才建隧道域名（随机前缀+主域名可自定、隧道名默认
+    # 国家+公司名可自定），不选不建、不留垃圾数据；选了
+    # Reality 才问 Reality 域名。
     if ! feature_enabled cdn; then
         # 汇总页返回修改去掉 CDN / 改伪装主域名后，旧 CDN
         # 域名与旧主域名不得残留干扰冲突校验与落盘清理。
         CFG_CDN_PREFIX=""; CFG_CDN_DOMAIN=""; CFG_CDN_ORIGIN_PORT=""
         CFG_CDN_RETAINED=0
         CFG_ZONE="${CFG_CAMO_ZONE}"; CFG_ZONE_ID=""
+    fi
+    if ! feature_enabled tunnel; then
+        CFG_TUNNEL_PREFIX=""; CFG_TUNNEL_DOMAIN=""; CFG_TUNNEL_ZONE=""
+        CFG_TUNNEL_ZONE_ID=""; CFG_TUNNEL_PATH=""; CFG_TUNNEL_ID=""
+        CFG_TUNNEL_NAME=""; CFG_CF_ACCOUNT_ID=""
     fi
     while :; do
         if feature_enabled cdn; then
@@ -10088,6 +10614,13 @@ collect_selected_domains() {
                 CFG_CDN_PREFIX="$(prompt_cdn_prefix "${CFG_ZONE}")" || return 1
             fi
             CFG_CDN_DOMAIN=""
+        fi
+        if feature_enabled tunnel; then
+            CFG_TUNNEL_ZONE="$(choose_zone "Tunnel " "${CFG_TUNNEL_ZONE:-${CFG_CAMO_ZONE:-${CFG_ZONE}}}")" || return 1
+            CFG_TUNNEL_ZONE_ID=""
+            CFG_TUNNEL_PREFIX="$(prompt_tunnel_prefix "${CFG_TUNNEL_ZONE}")" || return 1
+            CFG_TUNNEL_DOMAIN=""
+            prompt_tunnel_name || return 1
         fi
         [ -n "${CFG_ZONE}" ] || CFG_ZONE="${CFG_CAMO_ZONE}"
         [ -n "${CFG_CAMO_ZONE}" ] || CFG_CAMO_ZONE="${CFG_ZONE}"
@@ -10103,6 +10636,14 @@ collect_selected_domains() {
             printf '伪装域名与 CDN 域名相同（%s），请改其中一个前缀。\n' \
                 "${CFG_CAMO_DOMAIN}"
             CFG_CDN_PREFIX=""
+            continue
+        fi
+        if feature_enabled tunnel && [ -n "${CFG_TUNNEL_DOMAIN}" ] \
+            && { [ "${CFG_TUNNEL_DOMAIN}" = "${CFG_CAMO_DOMAIN}" ] \
+                 || [ "${CFG_TUNNEL_DOMAIN}" = "${CFG_CDN_DOMAIN}" ]; }; then
+            printf 'Tunnel 域名与伪装/CDN 域名相同（%s），请改 Tunnel 前缀。\n' \
+                "${CFG_TUNNEL_DOMAIN}"
+            CFG_TUNNEL_PREFIX=""
             continue
         fi
         break
@@ -10154,7 +10695,7 @@ collect_install_domains() {
 }
 
 install_probe_and_dns_check() {
-    needs_cf_cert || return 0
+    needs_cf || return 0
     probe_selected_zones_or_retry || return 1
     derive_domains
     ( validate_cfg_domains ) || return 1
@@ -10167,6 +10708,12 @@ install_probe_and_dns_check() {
             || return 1
     elif feature_enabled camo; then
         cf_check_dns_conflicts "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}" \
+            || return 1
+    fi
+    if feature_enabled tunnel; then
+        [ -n "${CFG_TUNNEL_ZONE_ID}" ] \
+            || CFG_TUNNEL_ZONE_ID="$(cf_zone_id_for "${CFG_TUNNEL_ZONE}")"
+        cf_check_dns_conflicts "${CFG_TUNNEL_ZONE_ID}" "${CFG_TUNNEL_DOMAIN}" \
             || return 1
     fi
     return 0
@@ -10220,6 +10767,7 @@ print_install_summary() {
     feature_enabled anytls && log "  AnyTLS: TCP ${CFG_ANYTLS_PORT} 独立端口，TLS SNI=${CFG_CAMO_DOMAIN}（伪装域名证书）"
     feature_enabled hy2 && log "  Hysteria2: UDP ${CFG_PORT}（正规证书，混淆 $([ "${CFG_HY2_OBFS}" = "1" ] && printf '开' || printf '关')）"
     feature_enabled cdn && log "  CDN: ${CFG_CDN_DOMAIN} 橙云回源端口 ${CFG_CDN_ORIGIN_PORT}，客户端 ${CFG_CDN_PREFERRED_DOMAIN}:443"
+    feature_enabled tunnel && log "  Tunnel: ${CFG_TUNNEL_DOMAIN}（隧道名 ${CFG_TUNNEL_NAME:-国家+公司名}，将装 cloudflared 并建隧道，客户端 ${CFG_CDN_PREFERRED_DOMAIN}:443）"
     feature_enabled ss2022 && log "  SS2022: TCP+UDP ${CFG_SS_PORT:-随机}（也可作中转入站）"
     feature_enabled camo && log "  伪装站: https://${CFG_CAMO_DOMAIN}/（${CFG_CAMO_COMPANY:-公司}内部门户页，前缀 ${CFG_CAMO_PREFIX}）"
     needs_cf_cert && log "  主域名: ${CFG_ZONE}；伪装主域名: ${CFG_CAMO_ZONE}$(separate_camo_cert && printf '（证书分开签）')"
@@ -10342,9 +10890,9 @@ install_prevalidate_noninteractive() {
     local features_input="${WITH_FEATURES:-$(input_value FEATURES)}"
     local features=""
     if [ -z "${features_input}" ]; then
-        problems+=("缺少要安装的节点协议：--with reality,anytls,hy2,cdn,ss2022 或 FEATURES（默认全不选，至少选一个；伪装站+nginx 统一建）")
+        problems+=("缺少要安装的节点协议：--with reality,anytls,hy2,cdn,tunnel,ss2022 或 FEATURES（默认全不选，至少选一个；伪装站+nginx 统一建）")
     elif ! features="$(normalize_install_features "${features_input}" 2>/dev/null)"; then
-        problems+=("协议列表不合法: ${features_input}（可选 reality/anytls/hy2/cdn/ss2022）")
+        problems+=("协议列表不合法: ${features_input}（可选 reality/anytls/hy2/cdn/tunnel/ss2022）")
     elif ! (validate_feature_selection "${features}") 2>/dev/null; then
         problems+=("至少选一个节点协议: ${features_input}")
         features=""
@@ -10366,7 +10914,7 @@ install_prevalidate_noninteractive() {
         problems+=("CAMO_ZONE_NAME 不合法: ${camo_zone_in}")
     fi
     local prefix_in
-    for prefix_in in "$(input_value CAMO_PREFIX)" "$(input_value CDN_PREFIX)"; do
+    for prefix_in in "$(input_value CAMO_PREFIX)" "$(input_value CDN_PREFIX)" "$(input_value TUNNEL_PREFIX)"; do
         [ -n "${prefix_in}" ] || continue
         validate_prefix "$(normalize_domain "${prefix_in}")" \
             || problems+=("子域名前缀不合法: ${prefix_in}（字母/数字/连字符/点，@ 表示主域名本身）")
@@ -10377,6 +10925,10 @@ install_prevalidate_noninteractive() {
     CFG_CDN_PREFIX="$(normalize_domain "$(input_value CDN_PREFIX)")"
     CFG_CAMO_DOMAIN="$(normalize_domain "$(input_value CAMO_DOMAIN)")"
     CFG_CDN_DOMAIN="$(normalize_domain "$(input_value CDN_DOMAIN)")"
+    CFG_TUNNEL_PREFIX="$(normalize_domain "$(input_value TUNNEL_PREFIX)")"
+    CFG_TUNNEL_DOMAIN="$(normalize_domain "$(input_value TUNNEL_DOMAIN)")"
+    CFG_TUNNEL_ZONE="$(normalize_domain "$(input_value TUNNEL_ZONE_NAME)")"
+    CFG_TUNNEL_NAME="$(input_value TUNNEL_NAME)"
     derive_domains
     if [ -n "${features}" ] && needs_cf_cert; then
         [ -n "${token_in}" ] \
@@ -10400,6 +10952,26 @@ install_prevalidate_noninteractive() {
             && [ "${CFG_CAMO_DOMAIN}" = "${CFG_CDN_DOMAIN}" ]; then
             problems+=("伪装域名与 CDN 域名不能相同: ${CFG_CAMO_DOMAIN}")
         fi
+        if feature_enabled tunnel; then
+            local tunnel_zone_in="${CFG_TUNNEL_ZONE:-${camo_zone_in:-${zone_in}}}"
+            if [ -n "${CFG_TUNNEL_DOMAIN}" ] && [ -n "${tunnel_zone_in}" ] \
+                && ! domain_in_zone "${CFG_TUNNEL_DOMAIN}" "${tunnel_zone_in}"; then
+                problems+=("Tunnel 域名 (${CFG_TUNNEL_DOMAIN}) 不在 Tunnel 主域名 (${tunnel_zone_in}) 之下")
+            fi
+            if [ -n "${CFG_TUNNEL_DOMAIN}" ] \
+                && { [ "${CFG_TUNNEL_DOMAIN}" = "${CFG_CAMO_DOMAIN}" ] \
+                     || [ "${CFG_TUNNEL_DOMAIN}" = "${CFG_CDN_DOMAIN}" ]; }; then
+                problems+=("Tunnel 域名不能与伪装/CDN 域名相同: ${CFG_TUNNEL_DOMAIN}")
+            fi
+            if [ -n "${CFG_TUNNEL_NAME}" ] \
+                && ! validate_tunnel_name "${CFG_TUNNEL_NAME}"; then
+                problems+=("TUNNEL_NAME 不合法: ${CFG_TUNNEL_NAME}（1-64 位字母/数字/连字符/下划线/点）")
+            fi
+            if [ -n "${CFG_TUNNEL_ZONE}" ] \
+                && ! validate_hostname "${CFG_TUNNEL_ZONE}"; then
+                problems+=("TUNNEL_ZONE_NAME 不合法: ${CFG_TUNNEL_ZONE}")
+            fi
+        fi
     fi
     local reality_in
     reality_in="$(normalize_domain "$(input_value REALITY_DOMAIN)")"
@@ -10411,7 +10983,8 @@ install_prevalidate_noninteractive() {
         elif ! validate_hostname "${reality_in}"; then
             problems+=("REALITY_DOMAIN 不合法: ${reality_in}")
         elif [ "${reality_in}" = "${CFG_CAMO_DOMAIN}" ] \
-            || [ "${reality_in}" = "${CFG_CDN_DOMAIN}" ]; then
+            || [ "${reality_in}" = "${CFG_CDN_DOMAIN}" ] \
+            || [ "${reality_in}" = "${CFG_TUNNEL_DOMAIN}" ]; then
             problems+=("Reality 域名 ${reality_in} 与自有域名冲突，SNI 分流会撞")
         fi
     fi
@@ -10589,6 +11162,23 @@ cmd_install() {
                 cf_check_dns_conflicts "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}" \
                     || die "DNS 冲突未处理，已取消安装（改名/覆盖确认后重试，非交互覆盖请加 --yes）。"
             fi
+            if feature_enabled tunnel; then
+                [ -n "${CFG_TUNNEL_ZONE}" ] \
+                    || CFG_TUNNEL_ZONE="${CFG_CAMO_ZONE:-${CFG_ZONE}}"
+                CFG_TUNNEL_ZONE_ID="$(cf_zone_id_for "${CFG_TUNNEL_ZONE}")"
+                if [ "${CFG_TUNNEL_ZONE}" != "${CFG_ZONE}" ] \
+                    && [ "${CFG_TUNNEL_ZONE}" != "${CFG_CAMO_ZONE}" ]; then
+                    cf_probe_zone "${CFG_TUNNEL_ZONE_ID}" 0 \
+                        || die "Tunnel 主域名 ${CFG_TUNNEL_ZONE} 权限不足，缺: ${CF_MISSING_PERMISSIONS}。"
+                fi
+                CFG_CF_ACCOUNT_ID="$(cf_account_id_for_zone "${CFG_TUNNEL_ZONE}" || true)"
+                if [ -z "${CFG_CF_ACCOUNT_ID}" ] \
+                    || ! cf_probe_tunnel "${CFG_CF_ACCOUNT_ID}"; then
+                    die "Tunnel 权限不足，缺: ${CF_MISSING_PERMISSIONS:-Account Cloudflare Tunnel Edit}。请给 Token 补上该权限后重试。"
+                fi
+                cf_check_dns_conflicts "${CFG_TUNNEL_ZONE_ID}" "${CFG_TUNNEL_DOMAIN}" \
+                    || die "DNS 冲突未处理，已取消安装（改名/覆盖确认后重试，非交互覆盖请加 --yes）。"
+            fi
         fi
     fi
 
@@ -10639,6 +11229,10 @@ cmd_install() {
         [ -n "${CFG_NODE_NAME_PREFIX}" ] \
             && log "节点名前缀自动生成: ${CFG_NODE_NAME_PREFIX}（修改菜单可改）"
     fi
+    if feature_enabled tunnel; then
+        ensure_tunnel_name
+        log "Tunnel 名称: ${CFG_TUNNEL_NAME}（域名 ${CFG_TUNNEL_DOMAIN}）"
+    fi
     [ -n "${CFG_PUBLIC_IPV4}" ] && log "公网 IPv4: ${CFG_PUBLIC_IPV4}"
     [ -n "${CFG_PUBLIC_IPV6}" ] && log "公网 IPv6: ${CFG_PUBLIC_IPV6}"
     validate_cfg_domains
@@ -10660,6 +11254,9 @@ cmd_install() {
     check_install_ports
     ensure_apt_deps
     download_singbox "${arch}" "${TMP_DIR}/sing-box"
+    if feature_enabled tunnel; then
+        download_cloudflared "${arch}" "${TMP_DIR}/cloudflared"
+    fi
     CFG_VERSION="${DOWNLOADED_VERSION}"
     prepare_secrets "${TMP_DIR}/sing-box"
 
@@ -10682,6 +11279,9 @@ cmd_install() {
         if feature_enabled cdn; then
             cf_set_cdn_rules "${CFG_ZONE_ID}"
         fi
+        if feature_enabled tunnel; then
+            cf_ensure_tunnel
+        fi
     fi
 
     if ! id "${SERVICE_USER}" >/dev/null 2>&1; then
@@ -10693,6 +11293,11 @@ cmd_install() {
     mkdir -p "${UNIT_DIR}" "${PREFIX}/run" "$(dirname "${SHORTCUT_PATH}")"
     ensure_dir_perms
     install -m 0755 "${TMP_DIR}/sing-box" "${BIN_PATH}"
+    if feature_enabled tunnel; then
+        install -m 0755 "${TMP_DIR}/cloudflared" "${CLOUDFLARED_BIN}"
+        [ -f "${TUNNEL_TOKEN_PATH}" ] \
+            && chown "${SERVICE_USER}:${SERVICE_USER}" "${TUNNEL_TOKEN_PATH}" 2>/dev/null || true
+    fi
     install_self_script
 
     if needs_cf_cert; then
@@ -10738,10 +11343,11 @@ cmd_install() {
     systemctl daemon-reload
     local units_to_enable=(singbox-lite.service)
     needs_nginx && units_to_enable+=(singbox-lite-nginx.service)
+    feature_enabled tunnel && units_to_enable+=(singbox-lite-cloudflared.service)
     needs_cf_cert && units_to_enable+=(singbox-lite-ddns.timer singbox-lite-renew.timer)
     systemctl enable "${units_to_enable[@]}" >/dev/null 2>&1 || true
     systemctl reset-failed singbox-lite.service singbox-lite-nginx.service \
-        >/dev/null 2>&1 || true
+        singbox-lite-cloudflared.service >/dev/null 2>&1 || true
     systemctl start "${units_to_enable[@]}" >/dev/null \
         || die "启动服务失败。服务状态: singbox-lite=$(service_state singbox-lite.service)。用 systemctl status singbox-lite 查看原因。"
     wait_service_active singbox-lite.service \
@@ -10749,6 +11355,10 @@ cmd_install() {
     if needs_nginx; then
         wait_service_active singbox-lite-nginx.service \
             || die "singbox-lite-nginx.service 未能保持运行（状态: $(service_state singbox-lite-nginx.service)）。用 journalctl -u singbox-lite-nginx 查看日志。"
+    fi
+    if feature_enabled tunnel; then
+        wait_service_active singbox-lite-cloudflared.service \
+            || die "singbox-lite-cloudflared.service 未能保持运行（状态: $(service_state singbox-lite-cloudflared.service)）。用 journalctl -u singbox-lite-cloudflared 查看日志。"
     fi
     if feature_enabled camo; then
         local camo_cert="${CERT_PATH}"
@@ -11162,14 +11772,14 @@ doctor_cdn_preferred() {
     # CDN 优选域名可用性（只读探测）：解析不到或 HTTPS 连不上
     # 只警告不报错——优选域名是第三方公共域名，失效时 CDN 节点
     # 客户端连不上，可用 set-cdn-preferred-domain 换一个。
-    if ! feature_enabled cdn; then
-        doctor_report pass "CDN 优选域名" "未启用 CDN，不需要"
+    if ! feature_enabled cdn && ! feature_enabled tunnel; then
+        doctor_report pass "CDN 优选域名" "未启用 CDN/Tunnel，不需要"
         return 0
     fi
     local domain="${CFG_CDN_PREFERRED_DOMAIN:-${DEFAULT_CDN_PREFERRED_DOMAIN}}"
     if ! getent ahosts "${domain}" >/dev/null 2>&1; then
         doctor_report warn "CDN 优选域名" \
-            "${domain} 解析失败，CDN 节点可能连不上；可用 singbox set-cdn-preferred-domain 换优选域名"
+            "${domain} 解析失败，CDN/Tunnel 节点可能连不上；可用 singbox set-cdn-preferred-domain 换优选域名"
         return 0
     fi
     local code
@@ -11180,9 +11790,57 @@ doctor_cdn_preferred() {
         doctor_report pass "CDN 优选域名" "${domain} 解析与 HTTPS 连通（HTTP ${code}）"
     else
         doctor_report warn "CDN 优选域名" \
-            "${domain} HTTPS 连不上（本机网络或优选域名失效），CDN 节点可能受影响；可用 singbox set-cdn-preferred-domain 换优选域名"
+            "${domain} HTTPS 连不上（本机网络或优选域名失效），CDN/Tunnel 节点可能受影响；可用 singbox set-cdn-preferred-domain 换优选域名"
     fi
     return 0
+}
+
+doctor_tunnel() {
+    if ! feature_enabled tunnel; then
+        doctor_report pass "Tunnel" "未启用（可选功能，不选不装 cloudflared/不建隧道）"
+        return 0
+    fi
+    if [ ! -x "${CLOUDFLARED_BIN}" ]; then
+        doctor_report fail "Tunnel" "cloudflared 二进制缺失: ${CLOUDFLARED_BIN}（运行 singbox repair 补装）"
+        return 0
+    fi
+    if [ ! -s "${TUNNEL_TOKEN_PATH}" ]; then
+        doctor_report fail "Tunnel" "运行 token 文件缺失/为空: ${TUNNEL_TOKEN_PATH}（运行 singbox repair）"
+        return 0
+    fi
+    local mode
+    mode="$(stat -c '%a' "${TUNNEL_TOKEN_PATH}" 2>/dev/null || printf '?')"
+    if [ "${mode}" != "600" ]; then
+        doctor_report warn "Tunnel" "token 文件权限 ${mode}（应为 600）"
+        return 0
+    fi
+    # CF 侧只读核实：隧道状态 + DNS CNAME 橙云指向本隧道
+    if [ -z "${CFG_TOKEN}" ] || [ -z "${CFG_CF_ACCOUNT_ID}" ] || [ -z "${CFG_TUNNEL_ID}" ]; then
+        doctor_report warn "Tunnel" "本地 cloudflared $(cloudflared_current_version) 就位，但缺 Token/账户/隧道 ID，无法核实 Cloudflare 侧"
+        return 0
+    fi
+    local resp status
+    resp="$(cf_api_raw GET "/accounts/${CFG_CF_ACCOUNT_ID}/cfd_tunnel/${CFG_TUNNEL_ID}" 2>/dev/null || true)"
+    status="$(printf '%s' "${resp}" | jq -r '.result.status // empty' 2>/dev/null || true)"
+    if [ -z "${status}" ]; then
+        doctor_report warn "Tunnel" "Cloudflare 隧道状态查不到（Token 权限/网络），本地服务见上"
+        return 0
+    fi
+    local zone_id dns_resp dns_ok=0
+    zone_id="$(doctor_cf_zone_id "${CFG_TUNNEL_ZONE:-${CFG_ZONE}}")"
+    if [ -n "${zone_id}" ]; then
+        dns_resp="$(cf_api_raw GET "/zones/${zone_id}/dns_records?type=CNAME&name=$(url_encode "${CFG_TUNNEL_DOMAIN}")" 2>/dev/null || true)"
+        printf '%s' "${dns_resp}" | jq -e --arg t "${CFG_TUNNEL_ID}.cfargotunnel.com" \
+            'any(.result[]?; .content == $t and .proxied == true)' >/dev/null 2>&1 \
+            && dns_ok=1
+    fi
+    if [ "${status}" = "healthy" ] && [ "${dns_ok}" -eq 1 ]; then
+        doctor_report pass "Tunnel" "${CFG_TUNNEL_NAME} healthy，${CFG_TUNNEL_DOMAIN} CNAME 橙云指向本隧道，cloudflared $(cloudflared_current_version)"
+    elif [ "${dns_ok}" -ne 1 ]; then
+        doctor_report fail "Tunnel" "隧道状态 ${status}，但 ${CFG_TUNNEL_DOMAIN} CNAME 未橙云指向本隧道（运行 singbox repair 同步）"
+    else
+        doctor_report warn "Tunnel" "隧道状态 ${status}（期望 healthy），DNS 正常；查 journalctl -u singbox-lite-cloudflared"
+    fi
 }
 
 doctor_warp() {
@@ -11281,6 +11939,12 @@ doctor_run() {
     else
         doctor_service singbox-lite-nginx.service "nginx 服务" 0
     fi
+    if feature_enabled tunnel; then
+        doctor_service singbox-lite-cloudflared.service "cloudflared 服务" 1
+        doctor_port tcp "${INTERNAL_TUNNEL_WS_PORT}" "Tunnel WS 内部入站"
+    else
+        doctor_service singbox-lite-cloudflared.service "cloudflared 服务" 0
+    fi
     if needs_cf_cert; then
         doctor_service singbox-lite-ddns.timer "DDNS 定时器" 1
         doctor_service singbox-lite-renew.timer "续期定时器" 1
@@ -11345,6 +12009,7 @@ EOF_DC
         doctor_report pass "伪装站" "未启用"
     fi
     doctor_warp
+    doctor_tunnel
     doctor_cdn_origin_exposure
     doctor_clock
     doctor_resources
@@ -11446,6 +12111,25 @@ EOF
 }
 EOF
             ;;
+        tunnel)
+            cat <<EOF
+{
+  "type": "vless", "tag": "proxy",
+  "server": "$(json_escape "${CFG_CDN_PREFERRED_DOMAIN}")", "server_port": 443,
+  "uuid": "$(json_escape "$(cred_field "${name}" tunnel_uuid)")",
+  "tls": {
+    "enabled": true,
+    "server_name": "$(json_escape "${CFG_TUNNEL_DOMAIN}")",
+    "utls": { "enabled": true, "fingerprint": "chrome" }
+  },
+  "transport": {
+    "type": "ws",
+    "path": "$(json_escape "${CFG_TUNNEL_PATH}")",
+    "headers": { "Host": "$(json_escape "${CFG_TUNNEL_DOMAIN}")" }
+  }
+}
+EOF
+            ;;
         *) return 1 ;;
     esac
 }
@@ -11531,6 +12215,15 @@ test_nodes_run() {
             fi
         done
     fi
+    if feature_enabled tunnel; then
+        for name in $(bound_outbounds_for tunnel); do
+            nname="$(node_name Tunnel "${name}" "")"
+            total=$((total + 1))
+            if test_one_node tunnel "${name}" "${CFG_CDN_PREFERRED_DOMAIN}" "${nname}"; then
+                passed=$((passed + 1))
+            fi
+        done
+    fi
     if [ "${total}" -eq 0 ]; then
         printf '节点池为空，没有可测节点（先绑定出站与入站协议）。\n\n'
         return 1
@@ -11562,12 +12255,12 @@ offer_test_nodes() {
 }
 
 cmd_logs() {
-    # $1 singbox|nginx|timers（默认 singbox）, $2 行数（默认 50）
+    # $1 singbox|nginx|cloudflared|timers（默认 singbox）, $2 行数（默认 50）
     local target lines="${2:-50}"
     target="$(printf '%s' "${1:-singbox}" | tr 'A-Z' 'a-z')"
     case "${target}" in
-        singbox|nginx|timers) ;;
-        *) die "用法: $0 logs [singbox|nginx|timers] [行数]" ;;
+        singbox|nginx|cloudflared|timers) ;;
+        *) die "用法: $0 logs [singbox|nginx|cloudflared|timers] [行数]" ;;
     esac
     case "${lines}" in ''|*[!0-9]*) die "行数不合法: ${lines}（1-1000）" ;; esac
     lines="$(normalize_number "${lines}")"
@@ -11581,6 +12274,7 @@ cmd_logs() {
     case "${target}" in
         singbox) journalctl --no-pager -n "${lines}" -u singbox-lite.service ;;
         nginx)   journalctl --no-pager -n "${lines}" -u singbox-lite-nginx.service ;;
+        cloudflared) journalctl --no-pager -n "${lines}" -u singbox-lite-cloudflared.service ;;
         timers)  journalctl --no-pager -n "${lines}" \
                      -u singbox-lite-ddns.service -u singbox-lite-renew.service ;;
     esac
@@ -11598,6 +12292,8 @@ menu_logs() {
 
   3) DDNS / 证书续期
 
+  4) cloudflared（Tunnel）
+
   0) 返回
 
 EOF
@@ -11605,7 +12301,7 @@ EOF
         prompt_read choice || return 0
         choice="$(normalize_number "${choice}")"
         case "${choice}" in
-            1|2|3)
+            1|2|3|4)
                 printf '显示最近多少行 [50]: '
                 prompt_read lines || return 0
                 [ -n "${lines}" ] || lines=50
@@ -11613,6 +12309,7 @@ EOF
                     1) cmd_logs singbox "${lines}" || true ;;
                     2) cmd_logs nginx "${lines}" || true ;;
                     3) cmd_logs timers "${lines}" || true ;;
+                    4) cmd_logs cloudflared "${lines}" || true ;;
                 esac
                 ;;
             0|'') return 0 ;;
@@ -11874,7 +12571,7 @@ ensure_cf_for_feature() {
         fi
     fi
     [ -n "${CFG_TOKEN}" ] && [ -n "${CFG_ZONE}" ] \
-        || die "启用 ${feature} 需要域名证书，请提供 CLOUDFLARE_TOKEN 与 ZONE_NAME，或在交互终端运行。"
+        || die "启用 ${feature} 需要 Cloudflare 域名，请提供 CLOUDFLARE_TOKEN 与 ZONE_NAME，或在交互终端运行。"
     cf_verify_token || die "Cloudflare Token 验证失败：可能无效/过期，或缺 Zone Read 权限。"
     cf_list_zones >/dev/null || die "列出 Cloudflare 域名失败：Token 可能缺 Zone Read 权限。"
     CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
@@ -11889,6 +12586,20 @@ ensure_cf_for_feature() {
         CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
         if ! cf_probe_zone "${CFG_CAMO_ZONE_ID}" 0; then
             die "伪装主域名 ${CFG_CAMO_ZONE} 权限不足，缺: ${CF_MISSING_PERMISSIONS}。"
+        fi
+    fi
+    if [ "${feature}" = "tunnel" ]; then
+        [ -n "${CFG_TUNNEL_ZONE}" ] || CFG_TUNNEL_ZONE="${CFG_CAMO_ZONE:-${CFG_ZONE}}"
+        CFG_TUNNEL_ZONE_ID="$(cf_zone_id_for "${CFG_TUNNEL_ZONE}")"
+        if [ "${CFG_TUNNEL_ZONE}" != "${CFG_ZONE}" ] \
+            && [ "${CFG_TUNNEL_ZONE}" != "${CFG_CAMO_ZONE}" ]; then
+            cf_probe_zone "${CFG_TUNNEL_ZONE_ID}" 0 \
+                || die "Tunnel 主域名 ${CFG_TUNNEL_ZONE} 权限不足，缺: ${CF_MISSING_PERMISSIONS}。"
+        fi
+        CFG_CF_ACCOUNT_ID="$(cf_account_id_for_zone "${CFG_TUNNEL_ZONE}" || true)"
+        if [ -z "${CFG_CF_ACCOUNT_ID}" ] \
+            || ! cf_probe_tunnel "${CFG_CF_ACCOUNT_ID}"; then
+            die "Tunnel 权限不足，缺: ${CF_MISSING_PERMISSIONS:-Account Cloudflare Tunnel Edit}。请给 Token 补上该权限后重试。"
         fi
     fi
 }
@@ -11989,6 +12700,7 @@ purge_feature_credentials() {
         anytls) field="anytls_password" ;;
         hy2) field="hy2_password" ;;
         cdn) field="cdn_uuid" ;;
+        tunnel) field="tunnel_uuid" ;;
         ss2022) field="ss_user_psk" ;;
         camo) return 0 ;;
         *) return 0 ;;
@@ -12029,6 +12741,13 @@ purge_feature_state() {
             # 域名保留复用（DNS/Origin/Cache 规则已同步删除，
             # 证书保留），下次添加时提示直接使用该证书域名。
             CFG_CDN_PATH=""; CFG_CDN_RETAINED=1 ;;
+        tunnel)
+            # 真删除不保留：隧道/DNS 已在 CF 清理删，本地 token/
+            # 二进制/域名/名称全清（事务快照可回滚恢复）。
+            CFG_TUNNEL_PREFIX=""; CFG_TUNNEL_DOMAIN=""; CFG_TUNNEL_ZONE=""
+            CFG_TUNNEL_ZONE_ID=""; CFG_TUNNEL_PATH=""; CFG_TUNNEL_ID=""
+            CFG_TUNNEL_NAME=""; CFG_CF_ACCOUNT_ID=""
+            rm -f "${TUNNEL_TOKEN_PATH}" "${CLOUDFLARED_BIN}" ;;
         ss2022)
             CFG_SS_PORT=""; CFG_SS_SERVER_PSK=""; CFG_SS_ALLOW_IP="" ;;
         camo)
@@ -12062,7 +12781,7 @@ delete_feature_cf_cleanup() {
         return 0
     fi
     if [ -z "${CFG_TOKEN}" ]; then
-        warn "无 Cloudflare Token，跳过 Cloudflare 清理。请手动清理: ${domain:+DNS 记录 ${domain}；}$([ "${feature}" = "cdn" ] && printf 'Origin/Cache 规则 singbox_lite_cdn_origin_*/singbox_lite_cdn_cache_*；')zone SSL 原值 主=${CFG_SSL_ORIGINAL:-未改} 伪装=${CFG_CAMO_SSL_ORIGINAL:-未改}。"
+        warn "无 Cloudflare Token，跳过 Cloudflare 清理。请手动清理: ${domain:+DNS 记录 ${domain}；}$([ "${feature}" = "cdn" ] && printf 'Origin/Cache 规则 singbox_lite_cdn_origin_*/singbox_lite_cdn_cache_*；')$([ "${feature}" = "tunnel" ] && printf 'Cloudflare Tunnel %s；' "${CFG_TUNNEL_NAME}")zone SSL 原值 主=${CFG_SSL_ORIGINAL:-未改} 伪装=${CFG_CAMO_SSL_ORIGINAL:-未改}。"
         return 0
     fi
     if [ -n "${zone_name}" ]; then
@@ -12073,7 +12792,20 @@ delete_feature_cf_cleanup() {
         ( cf_remove_cdn_rules "${zone_id}" ) \
             || failures="${failures} Origin/Cache规则删除"
     fi
-    if [ -n "${domain}" ] && [ -n "${zone_id}" ]; then
+    if [ "${feature}" = "tunnel" ]; then
+        if [ -n "${domain}" ] && [ -n "${zone_id}" ]; then
+            ( cf_delete_record_type "${zone_id}" CNAME "${domain}" ) \
+                || failures="${failures} DNS记录${domain}"
+        elif [ -n "${domain}" ]; then
+            failures="${failures} DNS记录${domain}"
+        fi
+        if [ -n "${CFG_CF_ACCOUNT_ID}" ] && [ -n "${CFG_TUNNEL_ID}" ]; then
+            cf_tunnel_delete_api "${CFG_CF_ACCOUNT_ID}" "${CFG_TUNNEL_ID}" \
+                || failures="${failures} Tunnel隧道${CFG_TUNNEL_NAME}"
+        elif [ -n "${CFG_TUNNEL_ID}" ]; then
+            failures="${failures} Tunnel隧道${CFG_TUNNEL_NAME}"
+        fi
+    elif [ -n "${domain}" ] && [ -n "${zone_id}" ]; then
         ( cf_delete_domain_records "${zone_id}" "${domain}" ) \
             || failures="${failures} DNS记录${domain}"
     elif [ -n "${domain}" ]; then
@@ -12102,7 +12834,7 @@ delete_feature_cf_cleanup() {
         fi
     fi
     if [ -n "${failures}" ]; then
-        warn "Cloudflare 清理部分失败（Token 可能已失效/权限不足/网络不通），本机删除继续。需手动清理:${failures}。${domain:+DNS 域名: ${domain}；}$([ "${feature}" = "cdn" ] && printf '规则 ref: singbox_lite_cdn_origin_*、singbox_lite_cdn_cache_*。')"
+        warn "Cloudflare 清理部分失败（Token 可能已失效/权限不足/网络不通），本机删除继续。需手动清理:${failures}。${domain:+DNS 域名: ${domain}；}$([ "${feature}" = "cdn" ] && printf '规则 ref: singbox_lite_cdn_origin_*、singbox_lite_cdn_cache_*。')$([ "${feature}" = "tunnel" ] && printf 'Tunnel 名称: %s。' "${CFG_TUNNEL_NAME}")"
     fi
     return 0
 }
@@ -12110,11 +12842,11 @@ delete_feature_cf_cleanup() {
 cmd_enable() {
     require_installed
     local feature="${1:-}"
-    [ -n "${feature}" ] || die "用法: $0 enable <reality|anytls|hy2|cdn|ss2022|camo>"
+    [ -n "${feature}" ] || die "用法: $0 enable <reality|anytls|hy2|cdn|tunnel|ss2022|camo>"
     feature="$(printf '%s' "${feature}" | tr 'A-Z' 'a-z')"
     case "${feature}" in
-        reality|anytls|hy2|cdn|ss2022|camo) ;;
-        *) die "未知功能: ${feature}（可选 reality/anytls/hy2/cdn/ss2022/camo）。" ;;
+        reality|anytls|hy2|cdn|tunnel|ss2022|camo) ;;
+        *) die "未知功能: ${feature}（可选 reality/anytls/hy2/cdn/tunnel/ss2022/camo）。" ;;
     esac
     if feature_enabled "${feature}"; then
         log "功能 ${feature} 已经启用。当前功能: ${CFG_FEATURES}"
@@ -12146,6 +12878,16 @@ cmd_enable() {
         || CFG_CAMO_DOMAIN="$(normalize_domain "$(input_value CAMO_DOMAIN)")"
     [ -n "${CFG_CDN_DOMAIN}" ] \
         || CFG_CDN_DOMAIN="$(normalize_domain "$(input_value CDN_DOMAIN)")"
+    if [ "${feature}" = "tunnel" ]; then
+        [ -n "${CFG_TUNNEL_PREFIX}" ] \
+            || CFG_TUNNEL_PREFIX="$(normalize_domain "$(input_value TUNNEL_PREFIX)")"
+        [ -n "${CFG_TUNNEL_DOMAIN}" ] \
+            || CFG_TUNNEL_DOMAIN="$(normalize_domain "$(input_value TUNNEL_DOMAIN)")"
+        [ -n "${CFG_TUNNEL_ZONE}" ] \
+            || CFG_TUNNEL_ZONE="$(normalize_domain "$(input_value TUNNEL_ZONE_NAME)")"
+        [ -n "${CFG_TUNNEL_NAME}" ] \
+            || CFG_TUNNEL_NAME="$(input_value TUNNEL_NAME)"
+    fi
     if [ "${feature}" = "reality" ] && [ -z "${CFG_REALITY_TARGET}" ]; then
         CFG_REALITY_TARGET="$(normalize_domain "$(input_value REALITY_DOMAIN)")"
         if [ -z "${CFG_REALITY_TARGET}" ] && [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ]; then
@@ -12168,7 +12910,7 @@ cmd_enable() {
     # 增删添加 CDN 才建 CDN 域名+证书（有保留证书域名时
     # 提示直接复用）；其余协议不涉及新域名。
     case "${feature}" in anytls|hy2|cdn|camo) feature_needs_cert=1 ;; *) feature_needs_cert=0 ;; esac
-    if [ "${feature_needs_cert}" -eq 1 ]; then
+    if [ "${feature_needs_cert}" -eq 1 ] || [ "${feature}" = "tunnel" ]; then
         ensure_cf_for_feature "${feature}"
         if [ "${feature}" = "cdn" ] && [ -n "${retained_cdn_domain}" ]; then
             if [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ]; then
@@ -12213,6 +12955,15 @@ cmd_enable() {
                 esac
                 prompt_camo_prefix "${CFG_CAMO_ZONE}" || return 1
             fi
+            if [ "${feature}" = "tunnel" ] && [ -z "${CFG_TUNNEL_DOMAIN}" ] \
+                && [ -z "${CFG_TUNNEL_PREFIX}" ]; then
+                CFG_TUNNEL_ZONE="$(choose_zone "Tunnel " "${CFG_TUNNEL_ZONE:-${CFG_CAMO_ZONE:-${CFG_ZONE}}}")" \
+                    || return 1
+                CFG_TUNNEL_ZONE_ID="$(cf_zone_id_for "${CFG_TUNNEL_ZONE}")"
+                CFG_TUNNEL_PREFIX="$(prompt_tunnel_prefix "${CFG_TUNNEL_ZONE}")" \
+                    || return 1
+                prompt_tunnel_name || return 1
+            fi
         fi
         # 非交互后补启用伪装相关功能且未给前缀：默认公司名首词
         if feature_enabled camo && [ -z "${CFG_CAMO_DOMAIN}" ] \
@@ -12228,6 +12979,12 @@ cmd_enable() {
             CFG_CDN_PREFIX="$(random_cdn_prefix "${CFG_ZONE}")"
             log "CDN 前缀随机生成: ${CFG_CDN_PREFIX}（未给 CDN_PREFIX/CDN_DOMAIN）。"
         fi
+        if [ "${feature}" = "tunnel" ] && [ -z "${CFG_TUNNEL_DOMAIN}" ] \
+            && [ -z "${CFG_TUNNEL_PREFIX}" ]; then
+            CFG_TUNNEL_PREFIX="$(random_tunnel_prefix "${CFG_TUNNEL_ZONE:-${CFG_CAMO_ZONE:-${CFG_ZONE}}}")"
+            log "Tunnel 前缀随机生成: ${CFG_TUNNEL_PREFIX}（未给 TUNNEL_PREFIX/TUNNEL_DOMAIN）。"
+        fi
+        [ "${feature}" = "tunnel" ] && ensure_tunnel_name
     fi
     if [ "${feature}" = "anytls" ]; then
         local anytls_spec="${CLI_ANYTLS_PORT:-$(input_value ANYTLS_PORT)}"
@@ -12262,8 +13019,13 @@ cmd_enable() {
     # 确认前完成全部校验：端口模型（validate_cfg_domains 内）、
     # 新增监听占用（含 camo 的 80）、DNS 冲突（副作用前）
     enable_new_listener_checks "${old_features}" "${feature}"
-    if needs_cf_cert; then
+    if needs_cf; then
         case "${feature}" in
+            tunnel)
+                [ -n "${CFG_TUNNEL_ZONE_ID}" ] \
+                    || CFG_TUNNEL_ZONE_ID="$(cf_zone_id_for "${CFG_TUNNEL_ZONE}")"
+                cf_check_dns_conflicts "${CFG_TUNNEL_ZONE_ID}" "${CFG_TUNNEL_DOMAIN}" \
+                    || return 1 ;;
             cdn) cf_check_dns_conflicts "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}" \
                     || return 1 ;;
             anytls|hy2|camo)
@@ -12285,11 +13047,14 @@ cmd_enable() {
         anytls) detail="AnyTLS ${CFG_ANYTLS_PORT}/TCP，TLS SNI=${CFG_CAMO_DOMAIN}" ;;
         hy2) detail="Hysteria2 ${CFG_PORT}/UDP，TLS SNI=${CFG_CAMO_DOMAIN}，混淆默认开" ;;
         cdn) detail="CDN ${CFG_CDN_DOMAIN} 橙云回源 ${CFG_CDN_ORIGIN_PORT}/TCP，客户端 ${CFG_CDN_PREFERRED_DOMAIN}:443，zone SSL 确保 Full Strict" ;;
+        tunnel) detail="Tunnel ${CFG_TUNNEL_DOMAIN}（隧道名 ${CFG_TUNNEL_NAME}，装 cloudflared 并建隧道，客户端 ${CFG_CDN_PREFERRED_DOMAIN}:443）" ;;
         ss2022) detail="SS2022 ${CFG_SS_PORT}/TCP+UDP" ;;
         camo) detail="伪装站 https://${CFG_CAMO_DOMAIN}/（主端口 ${CFG_PORT}）" ;;
     esac
     local cert_note="不涉及证书签发"
-    if needs_cf_cert; then
+    if [ "${feature}" = "tunnel" ]; then
+        cert_note="不涉及证书签发（Tunnel 边缘 TLS）"
+    elif needs_cf_cert; then
         if cert_reissue_needed; then
             cert_note="现有证书不可复用（SAN 不精确/自签/未生效/临期/私钥不配），将重签证书计入 LE 限流"
         else
@@ -12303,7 +13068,8 @@ cmd_enable() {
     prepare_secrets "${BIN_PATH}"
     # apt/确认期间端口可能被占，新增监听复查一遍再动 CF/证书
     enable_new_listener_checks "${old_features}" "${feature}"
-    if needs_cf_cert; then
+    # Tunnel 不用证书/DDNS：启用时不动伪装/CDN 的 DNS 与证书。
+    if needs_cf_cert && [ "${feature}" != "tunnel" ]; then
         [ "${CFG_PUBLIC_IPV4_SOURCE}" = "manual" ] \
             || CFG_PUBLIC_IPV4="$(detect_public_ipv4 || true)"
         [ "${CFG_PUBLIC_IPV6_SOURCE}" = "manual" ] \
@@ -12331,6 +13097,10 @@ cmd_enable() {
         ensure_acme
         issue_certs
     fi
+    if [ "${feature}" = "tunnel" ]; then
+        ensure_cloudflared_binary
+        cf_ensure_tunnel
+    fi
     case " ${PROTOCOL_FEATURES} " in
         *" ${feature} "*) prompt_new_feature_bindings "${feature}" ;;
     esac
@@ -12349,11 +13119,11 @@ cmd_disable() {
     # 只在卸载或明确 disable camo 时才清。
     require_installed
     local feature="${1:-}"
-    [ -n "${feature}" ] || die "用法: $0 disable <reality|anytls|hy2|cdn|ss2022|camo>（真删除，无反悔）"
+    [ -n "${feature}" ] || die "用法: $0 disable <reality|anytls|hy2|cdn|tunnel|ss2022|camo>（真删除，无反悔）"
     feature="$(printf '%s' "${feature}" | tr 'A-Z' 'a-z')"
     case "${feature}" in
-        reality|anytls|hy2|cdn|ss2022|camo) ;;
-        *) die "未知功能: ${feature}（可选 reality/anytls/hy2/cdn/ss2022/camo）。" ;;
+        reality|anytls|hy2|cdn|tunnel|ss2022|camo) ;;
+        *) die "未知功能: ${feature}（可选 reality/anytls/hy2/cdn/tunnel/ss2022/camo）。" ;;
     esac
     feature_enabled "${feature}" \
         || die "功能 ${feature} 当前未启用（已删除或从未添加）。当前功能: ${CFG_FEATURES}"
@@ -12388,6 +13158,10 @@ cmd_disable() {
                 || [ "$(domain_proxied)" != "true" ]; then
                 restore_main_ssl=1
             fi
+            ;;
+        tunnel)
+            del_domain="${CFG_TUNNEL_DOMAIN}"
+            del_zone="${CFG_TUNNEL_ZONE:-${CFG_CAMO_ZONE:-${CFG_ZONE}}}"
             ;;
         camo)
             del_domain="${CFG_CAMO_DOMAIN}"
@@ -12424,7 +13198,7 @@ cmd_disable() {
         cert_note="被删功能的证书文件清理（证书备份池保留）"
     fi
     local cf_note="" retain_note=""
-    [ -n "${del_domain}" ] && cf_note="；删除 DNS 记录 ${del_domain}$([ "${feature}" = "cdn" ] && printf ' 与 Origin/Cache 规则')"
+    [ -n "${del_domain}" ] && cf_note="；删除 DNS 记录 ${del_domain}$([ "${feature}" = "cdn" ] && printf ' 与 Origin/Cache 规则')$([ "${feature}" = "tunnel" ] && printf ' 与 Cloudflare Tunnel %s（cloudflared/token 一并删）' "${CFG_TUNNEL_NAME}")"
     case "${feature}" in
         anytls|hy2)
             feature_enabled camo \
@@ -12568,17 +13342,19 @@ cmd_set_cdn_origin_port() {
 
 cmd_set_cdn_preferred_domain() {
     require_installed
-    feature_enabled cdn || die "cdn 功能未启用。先 $0 enable cdn。"
+    if ! feature_enabled cdn && ! feature_enabled tunnel; then
+        die "cdn/tunnel 功能均未启用。先 $0 enable cdn 或 $0 enable tunnel。"
+    fi
     local domain
     domain="$(normalize_domain "${1:-}")"
     [ -n "${domain}" ] || die "用法: $0 set-cdn-preferred-domain <域名>（默认 ${DEFAULT_CDN_PREFERRED_DOMAIN}）"
     validate_hostname "${domain}" || die "优选域名不合法: ${domain}"
-    confirm "确认把 CDN 优选域名改为 ${domain}:443？（客户端须重新导入 CDN 节点）" || return 1
+    confirm "确认把优选域名改为 ${domain}:443？（客户端须重新导入 CDN/Tunnel 节点）" || return 1
     begin_change
     install_traps
     CFG_CDN_PREFERRED_DOMAIN="${domain}"
     finish_change
-    log "CDN 优选域名已改为 ${domain}:443。"
+    log "优选域名已改为 ${domain}:443（CDN/Tunnel 共用）。"
     print_client_info
 }
 
@@ -12640,7 +13416,7 @@ cmd_set_token() {
         CFG_TOKEN="${old_token}"
         die "新 Token 验证失败（无效/过期或缺 Zone Read），旧 Token 保留未换。"
     fi
-    if needs_cf_cert; then
+    if needs_cf; then
         if ! cf_list_zones >/dev/null; then
             CFG_TOKEN="${old_token}"
             die "新 Token 列域名失败，旧 Token 保留未换。"
@@ -12655,6 +13431,16 @@ cmd_set_token() {
         fi
         [ -n "${CF_OPTIONAL_MISSING}" ] \
             && warn "可选权限缺失（不阻断）: ${CF_OPTIONAL_MISSING}"
+        if feature_enabled tunnel; then
+            local t_account=""
+            t_account="$(cf_account_id_for_zone "${CFG_TUNNEL_ZONE:-${CFG_ZONE}}" || true)"
+            if [ -z "${t_account}" ] || ! cf_probe_tunnel "${t_account}"; then
+                local missing3="${CF_MISSING_PERMISSIONS:-Account Cloudflare Tunnel Edit}"
+                CFG_TOKEN="${old_token}"
+                die "新 Token Tunnel 权限不足，缺: ${missing3}。旧 Token 保留未换。"
+            fi
+            CFG_CF_ACCOUNT_ID="${t_account}"
+        fi
         # 分主域名时伪装 zone 也要探，不能换完才发现伪装域名没权限
         if separate_camo_zone; then
             CFG_CAMO_ZONE_ID="$(cf_zone_id_for "${CFG_CAMO_ZONE}")"
@@ -12677,19 +13463,22 @@ cmd_set_token() {
 
 cmd_reset_credentials() {
     require_installed
-    # 用法: reset-credentials [协议|cdn-path|all] [出站名]
+    # 用法: reset-credentials [协议|cdn-path|tunnel-path|all] [出站名]
     # 指定出站名 = 只重置该出站的凭据，不连带轮换共享密钥
     # （Reality 密钥对/short_id、Hy2 混淆密码、SS2022 服务器
     # PSK）；共享轮换只在不带出站名时发生，确认文案明示。
     local target="${1:-all}" outbound="${2:-}"
     target="$(printf '%s' "${target}" | tr 'A-Z' 'a-z')"
     case "${target}" in
-        reality|anytls|hy2|cdn|ss2022|cdn-path|all) ;;
-        *) die "重置范围不合法: ${target}（可选 reality/anytls/hy2/cdn/ss2022/cdn-path/all）。" ;;
+        reality|anytls|hy2|cdn|tunnel|ss2022|cdn-path|tunnel-path|all) ;;
+        *) die "重置范围不合法: ${target}（可选 reality/anytls/hy2/cdn/tunnel/ss2022/cdn-path/tunnel-path/all）。" ;;
     esac
     if [ "${target}" = "cdn-path" ]; then
         feature_enabled cdn || die "cdn 功能未启用，不能重置 CDN 秘密路径。"
         [ -z "${outbound}" ] || die "cdn-path 重置不带出站名参数。"
+    elif [ "${target}" = "tunnel-path" ]; then
+        feature_enabled tunnel || die "tunnel 功能未启用，不能重置 Tunnel 秘密路径。"
+        [ -z "${outbound}" ] || die "tunnel-path 重置不带出站名参数。"
     elif [ "${target}" != "all" ]; then
         feature_enabled "${target}" \
             || die "协议 ${target} 当前未启用（已启用: ${CFG_FEATURES}），无需重置其凭据。"
@@ -12712,6 +13501,8 @@ cmd_reset_credentials() {
         scope_note="只重置出站 ${outbound} 的凭据，不轮换 Reality 密钥对/Hy2 混淆密码/SS2022 服务器 PSK（共享轮换请不带出站名运行）"
     elif [ "${target}" = "cdn-path" ]; then
         scope_note="只换 CDN 秘密路径并同步 Origin/Cache 规则"
+    elif [ "${target}" = "tunnel-path" ]; then
+        scope_note="只换 Tunnel 秘密路径（sing-box 入站同步，隧道 ingress 不变）"
     else
         scope_note="重置全部出站凭据，并连带轮换共享密钥（Reality 密钥对/short_id、Hy2 混淆密码、SS2022 服务器 PSK，按目标范围）"
     fi
@@ -12723,6 +13514,9 @@ cmd_reset_credentials() {
         CFG_CDN_PATH="/$(openssl rand -hex 16)"
         CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
         cf_set_cdn_rules "${CFG_ZONE_ID}"
+    elif [ "${target}" = "tunnel-path" ]; then
+        feature_enabled tunnel || die "tunnel 功能未启用。"
+        CFG_TUNNEL_PATH="/$(openssl rand -hex 16)"
     else
         local names
         if [ -n "${outbound}" ]; then
@@ -12762,12 +13556,95 @@ cmd_reset_credentials() {
     print_client_info
 }
 
+
+cmd_set_tunnel_domain() {
+    # $1 前缀 $2 主域名（可空）。改 Tunnel 域名：新 DNS+ingress
+    # 生效、服务正常后才删旧 CNAME；失败回滚旧域名/ingress/DNS。
+    # 隧道本身与名称不变，不涉及证书。
+    feature_enabled tunnel || die "tunnel 功能未启用。先 $0 enable tunnel。"
+    local prefix zone old_domain old_zone old_prefix new_domain
+    prefix="$(normalize_domain "${1:-}")"
+    [ -n "${prefix}" ] || die "缺少新前缀。"
+    validate_prefix "${prefix}" || die "前缀不合法: ${prefix}"
+    old_domain="${CFG_TUNNEL_DOMAIN}"
+    old_zone="${CFG_TUNNEL_ZONE:-${CFG_CAMO_ZONE:-${CFG_ZONE}}}"
+    old_prefix="${CFG_TUNNEL_PREFIX}"
+    zone="$(normalize_domain "${2:-}")"
+    [ -n "${zone}" ] || zone="${old_zone}"
+    validate_hostname "${zone}" || die "主域名不合法: ${zone}"
+    new_domain="$(join_domain "${prefix}" "${zone}")"
+    if [ "${new_domain}" = "${old_domain}" ]; then
+        log "tunnel 域名已经是 ${new_domain}，无需修改。"
+        return 0
+    fi
+    if [ "${new_domain}" = "${CFG_CAMO_DOMAIN}" ] \
+        || [ "${new_domain}" = "${CFG_CDN_DOMAIN}" ] \
+        || [ "${new_domain}" = "$(normalize_domain "${CFG_REALITY_TARGET:-}")" ]; then
+        die "新域名 ${new_domain} 与伪装/CDN/Reality 域名冲突，已拒绝。"
+    fi
+    [ -n "${CFG_TOKEN}" ] || die "改 Tunnel 域名需要 Cloudflare Token（状态里无 Token）。"
+    cf_verify_token || die "Cloudflare Token 验证失败：可能无效/过期，或缺 Zone Read 权限。"
+    cf_list_zones >/dev/null || die "列出 Cloudflare 域名失败：Token 可能缺 Zone Read 权限。"
+    local new_zone_id
+    new_zone_id="$(cf_zone_id_for "${zone}")"
+    cf_probe_zone "${new_zone_id}" 0 \
+        || die "Tunnel 主域名 ${zone} 权限不足，缺: ${CF_MISSING_PERMISSIONS}。"
+    CFG_CF_ACCOUNT_ID="$(cf_account_id_for_zone "${zone}" || true)"
+    if [ -z "${CFG_CF_ACCOUNT_ID}" ] \
+        || ! cf_probe_tunnel "${CFG_CF_ACCOUNT_ID}"; then
+        die "Tunnel 权限不足，缺: ${CF_MISSING_PERMISSIONS:-Account Cloudflare Tunnel Edit}。"
+    fi
+    # 暂定新值做 DNS 冲突检查（改名选项会同步 CFG_TUNNEL_*）
+    CFG_TUNNEL_PREFIX="${prefix}"; CFG_TUNNEL_DOMAIN="${new_domain}"
+    CFG_TUNNEL_ZONE="${zone}"; CFG_TUNNEL_ZONE_ID="${new_zone_id}"
+    if ! cf_check_dns_conflicts "${new_zone_id}" "${new_domain}"; then
+        CFG_TUNNEL_PREFIX="${old_prefix}"; CFG_TUNNEL_DOMAIN="${old_domain}"
+        CFG_TUNNEL_ZONE="${old_zone}"; CFG_TUNNEL_ZONE_ID=""
+        return 1
+    fi
+    prefix="${CFG_TUNNEL_PREFIX}"; new_domain="${CFG_TUNNEL_DOMAIN}"
+    if ! confirm "确认把 Tunnel 域名从 ${old_domain:-无} 改为 ${new_domain}？（隧道 ${CFG_TUNNEL_NAME} 不变；新 DNS+ingress 生效、服务正常后删旧 CNAME、无反悔；客户端须重新导入）"; then
+        CFG_TUNNEL_PREFIX="${old_prefix}"; CFG_TUNNEL_DOMAIN="${old_domain}"
+        CFG_TUNNEL_ZONE="${old_zone}"; CFG_TUNNEL_ZONE_ID=""
+        return 1
+    fi
+    begin_change
+    install_traps
+    cf_journal_record "tunnel-ingress:${CFG_TUNNEL_ID}" \
+        "$(jq -cn --arg a "${CFG_CF_ACCOUNT_ID}" --arg id "${CFG_TUNNEL_ID}" \
+            --arg h "${old_domain}" \
+            '{kind:"tunnel-ingress",account_id:$a,tunnel_id:$id,hostname:$h}')"
+    ensure_cloudflared_binary
+    cf_ensure_tunnel
+    finish_change keep_backup
+    if [ -n "${old_domain}" ] && [ "${old_domain}" != "${new_domain}" ]; then
+        local old_zone_id=""
+        if [ "${old_zone}" = "${zone}" ]; then
+            old_zone_id="${new_zone_id}"
+        else
+            old_zone_id="$(cf_zone_id_for "${old_zone}")" \
+                || die "查询旧 Tunnel 域名 ${old_domain} 所在 zone 失败，改域名已回滚。"
+        fi
+        cf_delete_record_type "${old_zone_id}" CNAME "${old_domain}" \
+            || die "删除旧 Tunnel 域名 ${old_domain} 的 CNAME 失败，改域名已回滚。"
+    fi
+    CF_JOURNAL_FILE=""
+    CHANGE_BACKUP=""
+    offer_test_nodes
+    log "tunnel 域名已更新为 ${new_domain}。旧域名 ${old_domain} 的 CNAME 已删除。"
+    print_client_info
+}
+
 cmd_set_domain() {
-    # 用法: set-domain <camo|cdn> <前缀> [主域名]
+    # 用法: set-domain <camo|cdn|tunnel> <前缀> [主域名]
     require_installed
     local kind prefix="${2:-}" zone="${3:-}"
     kind="$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')"
-    case "${kind}" in camo|cdn) ;; *) die "用法: $0 set-domain <camo|cdn> <前缀> [主域名]（v2.3.0 起无节点域名，AnyTLS/Hy2 用伪装域名）" ;; esac
+    case "${kind}" in
+        tunnel) cmd_set_tunnel_domain "${prefix}" "${zone}"; return $? ;;
+        camo|cdn) ;;
+        *) die "用法: $0 set-domain <camo|cdn|tunnel> <前缀> [主域名]（v2.3.0 起无节点域名，AnyTLS/Hy2 用伪装域名）" ;;
+    esac
     # 校验前置：功能须已启用（未启用先 enable，不要借改域名偷偷启用）
     if [ "${kind}" = "camo" ] && ! feature_enabled camo; then
         die "camo 功能未启用。先 $0 enable camo（或 anytls/hy2 自动带 camo）。"
@@ -12811,6 +13688,9 @@ cmd_set_domain() {
     if feature_enabled reality \
         && [ "$(normalize_domain "${CFG_REALITY_TARGET}")" = "${new_domain}" ]; then
         die "新域名 ${new_domain} 与 Reality 域名相同，SNI 分流会撞，已拒绝。"
+    fi
+    if [ -n "${CFG_TUNNEL_DOMAIN}" ] && [ "${new_domain}" = "${CFG_TUNNEL_DOMAIN}" ]; then
+        die "新域名 ${new_domain} 与 Tunnel 域名相同，已拒绝。"
     fi
     [ "${kind}" = "camo" ] && camo_prefix_sync_hint
     # 暂定新值做完整校验：域名模型、Token 双 zone 探针、DNS 冲突
@@ -12970,6 +13850,8 @@ EOF_CERT_OK
 UPD_SCRIPT_CUR="" UPD_SCRIPT_LATEST="" UPD_SCRIPT_STATE=""
 UPD_SINGBOX_CUR="" UPD_SINGBOX_LATEST="" UPD_SINGBOX_STATE=""
 UPD_NGINX_CUR="" UPD_NGINX_LATEST="" UPD_NGINX_STATE=""
+UPD_ACME_CUR="" UPD_ACME_LATEST="" UPD_ACME_STATE=""
+UPD_CLOUDFLARED_CUR="" UPD_CLOUDFLARED_LATEST="" UPD_CLOUDFLARED_STATE=""
 UPD_SELECTABLE=()
 
 version_newer() {
@@ -13132,6 +14014,21 @@ check_updates() {
         UPD_ACME_STATE="$(update_state_for "${UPD_ACME_CUR}" "${UPD_ACME_LATEST}")"
     fi
 
+    UPD_CLOUDFLARED_CUR="$(cloudflared_current_version)"
+    if ! feature_enabled tunnel; then
+        # 不选 Tunnel 不装 cloudflared，合并更新也不查不更。
+        UPD_CLOUDFLARED_LATEST=""
+        UPD_CLOUDFLARED_STATE="not-needed"
+    elif [ -z "${UPD_CLOUDFLARED_CUR}" ]; then
+        log "检查 cloudflared 最新版..."
+        UPD_CLOUDFLARED_LATEST="$(check_cloudflared_latest || true)"
+        UPD_CLOUDFLARED_STATE="missing"
+    else
+        log "检查 cloudflared 最新版..."
+        UPD_CLOUDFLARED_LATEST="$(check_cloudflared_latest || true)"
+        UPD_CLOUDFLARED_STATE="$(update_state_for "${UPD_CLOUDFLARED_CUR}" "${UPD_CLOUDFLARED_LATEST}")"
+    fi
+
     UPD_SELECTABLE=()
     [ "${UPD_SCRIPT_STATE}" = "update" ] && UPD_SELECTABLE+=(script)
     [ "${UPD_SINGBOX_STATE}" = "update" ] && UPD_SELECTABLE+=(singbox)
@@ -13140,6 +14037,9 @@ check_updates() {
     esac
     case "${UPD_ACME_STATE}" in
         update|missing) UPD_SELECTABLE+=(acme) ;;
+    esac
+    case "${UPD_CLOUDFLARED_STATE}" in
+        update|missing) UPD_SELECTABLE+=(cloudflared) ;;
     esac
     return 0
 }
@@ -13201,6 +14101,16 @@ print_update_table() {
             "${UPD_ACME_CUR:-未知}" "${UPD_ACME_LATEST:-未知}" \
             "$(update_state_cn "${UPD_ACME_STATE}")"
     fi
+    # cloudflared 只在启用 Tunnel 时出现（不选不动、不占一行）
+    if [ "${UPD_CLOUDFLARED_STATE}" = "missing" ]; then
+        printf '  [%s] %-10s %s  %s\n\n' "$(update_item_num cloudflared)" "cloudflared" \
+            "未安装" "$(update_state_cn "${UPD_CLOUDFLARED_STATE}")"
+    elif [ "${UPD_CLOUDFLARED_STATE}" != "not-needed" ] \
+        && [ -n "${UPD_CLOUDFLARED_STATE}" ]; then
+        printf '  [%s] %-10s %s -> %s  %s\n\n' "$(update_item_num cloudflared)" "cloudflared" \
+            "${UPD_CLOUDFLARED_CUR:-未知}" "${UPD_CLOUDFLARED_LATEST:-未知}" \
+            "$(update_state_cn "${UPD_CLOUDFLARED_STATE}")"
+    fi
 }
 
 parse_update_selection() {
@@ -13236,17 +14146,18 @@ update_item_cn() {
         singbox) printf 'sing-box' ;;
         nginx) printf 'nginx' ;;
         acme) printf 'acme.sh' ;;
+        cloudflared) printf 'cloudflared' ;;
     esac
 }
 
 execute_update_items() {
-    # $@ 项名（script/singbox/nginx/acme）。调用前已确认；执行顺序
-    # sing-box -> nginx -> acme.sh -> 脚本（脚本最后换，避免中途
+    # $@ 项名（script/singbox/nginx/acme/cloudflared）。调用前已确认；执行顺序
+    # sing-box -> nginx -> acme.sh -> cloudflared -> 脚本（脚本最后换，避免中途
     # 换脚本）。单项失败不中断其余项,
     # 全部跑完汇总；有失败返回 1。
     local items=" $* " item failed="" saved_yes="${ASSUME_YES}"
     ASSUME_YES=1
-    for item in singbox nginx acme script; do
+    for item in singbox nginx acme cloudflared script; do
         case "${items}" in *" ${item} "*) ;; *) continue ;; esac
         log "---- 更新$(update_item_cn "${item}") ----"
         local rc=0
@@ -13254,6 +14165,7 @@ execute_update_items() {
             singbox) ( cmd_update_singbox ) || rc=$? ;;
             nginx) ( cmd_update_nginx ) || rc=$? ;;
             acme) ( cmd_update_acme ) || rc=$? ;;
+            cloudflared) ( cmd_update_cloudflared ) || rc=$? ;;
             script) ( cmd_update_script ) || rc=$? ;;
         esac
         if [ "${rc}" -eq 0 ]; then
@@ -13280,7 +14192,7 @@ cmd_check_update() {
     check_updates
     print_update_table
     if [ "${#UPD_SELECTABLE[@]}" -gt 0 ]; then
-        log "有可更新项。运行 singbox 选「更新」多选更新，或: $0 update --all --yes（全部）/ update（sing-box）/ update-nginx / update-acme / update-script"
+        log "有可更新项。运行 singbox 选「更新」多选更新，或: $0 update --all --yes（全部）/ update（sing-box）/ update-nginx / update-acme / update-cloudflared / update-script"
     else
         log "没有可更新项（检查失败的项见上表，可稍后重试）。"
     fi
@@ -13609,11 +14521,78 @@ cmd_update_acme() {
     log "更新完成: acme.sh ${latest}（sha256 ${DOWNLOADED_ACME_SHA256:-未知}），账户与证书注册保留。"
 }
 
+cmd_update_cloudflared() {
+    require_installed
+    if ! feature_enabled tunnel; then
+        die "当前功能 (${CFG_FEATURES}) 未启用 Tunnel，不更新 cloudflared（不选不装）。启用 tunnel 后再更新。"
+    fi
+    local arch current latest
+    arch="$(detect_arch "$(uname -m)")" \
+        || die "不支持的架构: $(uname -m)（仅 amd64/arm64）。"
+    current="$(cloudflared_current_version)"
+    latest="${UPD_CLOUDFLARED_LATEST:-}"
+    if [ -z "${latest}" ]; then
+        log "检查 cloudflared 最新版..."
+        latest="$(check_cloudflared_latest || true)"
+    fi
+    if [ -n "${latest}" ] && [ -n "${current}" ] \
+        && ! version_newer "${latest}" "${current}"; then
+        if version_newer "${current}" "${latest}"; then
+            log "cloudflared 当前 ${current} 比源上最新版 ${latest} 还新，拒绝降级，未下载。"
+        else
+            log "cloudflared 已是最新版 ${current}，无需更新（未下载）。"
+        fi
+        return 0
+    fi
+    [ -n "${latest}" ] \
+        || warn "查不到 cloudflared 最新版（GitHub API 无响应），改为直接下载校验。"
+    if [ -z "${current}" ]; then
+        log "cloudflared 未安装，补装官方最新版 ${latest:-（下载时确定）}（Tunnel 需要）"
+    else
+        log "cloudflared ${current} -> ${latest:-最新版}（官方 GitHub release，sha256 校验）"
+    fi
+    confirm "确认更新 cloudflared？" || return 1
+    make_tmp
+    install_traps
+    download_cloudflared "${arch}" "${TMP_DIR}/cloudflared"
+    if [ -n "${current}" ] && version_newer "${current}" "${DOWNLOADED_CLOUDFLARED_VERSION}"; then
+        die "下载到的 cloudflared ${DOWNLOADED_CLOUDFLARED_VERSION} 比当前 ${current} 旧，拒绝降级，已保留旧二进制。"
+    fi
+    if [ "${DOWNLOADED_CLOUDFLARED_VERSION}" = "${current}" ]; then
+        log "cloudflared 已是最新版 ${current}，无需更新。"
+        return 0
+    fi
+    local had_old=0
+    if [ -x "${CLOUDFLARED_BIN}" ]; then
+        cp -a "${CLOUDFLARED_BIN}" "${TMP_DIR}/cloudflared.old"
+        had_old=1
+    fi
+    mkdir -p "$(dirname "${CLOUDFLARED_BIN}")"
+    install -m 0755 "${TMP_DIR}/cloudflared" "${CLOUDFLARED_BIN}"
+    write_units
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable singbox-lite-cloudflared.service >/dev/null 2>&1 || true
+    if restart_service singbox-lite-cloudflared.service; then
+        log "更新完成: cloudflared ${DOWNLOADED_CLOUDFLARED_VERSION}，Tunnel 服务运行正常。"
+    else
+        warn "新版 cloudflared 启动失败，正在恢复旧二进制..."
+        if [ "${had_old}" -eq 1 ]; then
+            install -m 0755 "${TMP_DIR}/cloudflared.old" "${CLOUDFLARED_BIN}"
+            restart_service singbox-lite-cloudflared.service >/dev/null 2>&1 || true
+        else
+            rm -f "${CLOUDFLARED_BIN}"
+            systemctl disable --now singbox-lite-cloudflared.service >/dev/null 2>&1 || true
+        fi
+        die "cloudflared 更新失败，已恢复旧版 ${current:-未安装}。用 journalctl -u singbox-lite-cloudflared 查看原因。"
+    fi
+}
+
 cf_cleanup_scope_needed() {
     # 卸载 CF 清理范围按保留标记判断，不看当前启用功能：
     # 禁用全部证书功能后域名/DNS/规则/SSL 标记仍在，--delete-dns
     # 仍应能清。
     [ -n "${CFG_CAMO_DOMAIN}" ] || [ -n "${CFG_CDN_DOMAIN}" ] \
+        || [ -n "${CFG_TUNNEL_DOMAIN}" ] || [ -n "${CFG_TUNNEL_ID}" ] \
         || [ -n "${CFG_LEGACY_NODE_DOMAIN}" ] \
         || [ "${CFG_SSL_CHANGED}" = "1" ] \
         || [ "${CFG_CAMO_SSL_CHANGED}" = "1" ]
@@ -13633,10 +14612,12 @@ cf_cleanup_best_effort() {
         local domain
         if [ "${delete_dns}" -eq 1 ]; then
             for domain in "${CFG_CAMO_DOMAIN}" "${CFG_CDN_DOMAIN}" \
-                    "${CFG_LEGACY_NODE_DOMAIN}"; do
+                    "${CFG_TUNNEL_DOMAIN}" "${CFG_LEGACY_NODE_DOMAIN}"; do
                 [ -n "${domain}" ] \
                     && failures="${failures} DNS记录${domain}"
             done
+            [ -n "${CFG_TUNNEL_ID}" ] \
+                && failures="${failures} Tunnel隧道${CFG_TUNNEL_NAME}"
         fi
         [ "${remove_rules}" -eq 1 ] \
             && failures="${failures} Origin/Cache规则(singbox_lite_cdn_origin_*/singbox_lite_cdn_cache_*)"
@@ -13710,6 +14691,25 @@ cf_cleanup_best_effort() {
                 failures="${failures} DNS记录${CFG_CAMO_DOMAIN}"
             fi
         fi
+        if [ -n "${CFG_TUNNEL_DOMAIN}" ]; then
+            local tunnel_zone_id=""
+            tunnel_zone_id="$( (cf_zone_id_for "${CFG_TUNNEL_ZONE:-${CFG_ZONE}}") 2>/dev/null )" \
+                || tunnel_zone_id=""
+            if [ -n "${tunnel_zone_id}" ]; then
+                ( cf_delete_record_type "${tunnel_zone_id}" CNAME "${CFG_TUNNEL_DOMAIN}" ) \
+                    || failures="${failures} DNS记录${CFG_TUNNEL_DOMAIN}"
+            else
+                failures="${failures} DNS记录${CFG_TUNNEL_DOMAIN}"
+            fi
+        fi
+        if [ -n "${CFG_TUNNEL_ID}" ]; then
+            if [ -n "${CFG_CF_ACCOUNT_ID}" ]; then
+                cf_tunnel_delete_api "${CFG_CF_ACCOUNT_ID}" "${CFG_TUNNEL_ID}" \
+                    || failures="${failures} Tunnel隧道${CFG_TUNNEL_NAME}"
+            else
+                failures="${failures} Tunnel隧道${CFG_TUNNEL_NAME}"
+            fi
+        fi
     fi
     CF_CLEANUP_PENDING="${failures# }"
     return 0
@@ -13766,7 +14766,7 @@ cmd_uninstall() {
         local delete_dns="${DELETE_DNS}" remove_rules=0 restore_ssl=0 yn=0
         if [ "${ASSUME_YES}" -ne 1 ] && [ -t 0 ]; then
             if [ "${delete_dns}" -ne 1 ]; then
-                ask_yes_no "同时删除 Cloudflare 上伪装/CDN 的 A/AAAA 记录？" n || yn=$?
+                ask_yes_no "同时删除 Cloudflare 上伪装/CDN/Tunnel 的 DNS 记录（Tunnel 另删隧道本身）？" n || yn=$?
                 [ "${yn}" -eq 2 ] && { log "已取消卸载，未做改动。"; return 1; }
                 [ "${yn}" -eq 0 ] && delete_dns=1
             fi
@@ -13792,10 +14792,12 @@ cmd_uninstall() {
         if [ "${delete_dns}" -ne 1 ]; then
             local domain
             for domain in "${CFG_CAMO_DOMAIN}" "${CFG_CDN_DOMAIN}" \
-                    "${CFG_LEGACY_NODE_DOMAIN}"; do
+                    "${CFG_TUNNEL_DOMAIN}" "${CFG_LEGACY_NODE_DOMAIN}"; do
                 [ -n "${domain}" ] \
                     && cf_pending="${cf_pending} DNS记录${domain}"
             done
+            [ -n "${CFG_TUNNEL_ID}" ] \
+                && cf_pending="${cf_pending} Tunnel隧道${CFG_TUNNEL_NAME}"
         fi
         if [ "${remove_rules}" -ne 1 ] && [ -n "${CFG_CDN_DOMAIN}" ]; then
             cf_pending="${cf_pending} Origin/Cache规则(singbox_lite_cdn_origin_*/singbox_lite_cdn_cache_*)"
@@ -13840,10 +14842,12 @@ cmd_uninstall() {
         fi
     fi
     systemctl disable --now singbox-lite.service singbox-lite-nginx.service \
+        singbox-lite-cloudflared.service \
         singbox-lite-ddns.timer singbox-lite-renew.timer >/dev/null 2>&1 || true
-    # WARP 凭据普通/全量卸载都删（随 ETC_DIR 一并删，这里显式先删明示）
-    rm -f "${WARP_CRED_PATH}"
+    # WARP/Tunnel 凭据普通/全量卸载都删（随 ETC_DIR 一并删，这里显式先删明示）
+    rm -f "${WARP_CRED_PATH}" "${TUNNEL_TOKEN_PATH}"
     rm -f "${UNIT_DIR}/singbox-lite.service" "${UNIT_DIR}/singbox-lite-nginx.service" \
+        "${UNIT_DIR}/singbox-lite-cloudflared.service" \
         "${UNIT_DIR}/singbox-lite-ddns.service" "${UNIT_DIR}/singbox-lite-ddns.timer" \
         "${UNIT_DIR}/singbox-lite-renew.service" "${UNIT_DIR}/singbox-lite-renew.timer" \
         "${LOGROTATE_PATH}" "${SHORTCUT_PATH}"
@@ -13954,6 +14958,15 @@ EOF_GROUPS
             # 不要求 CF Token 有效。
             ensure_acme
             issue_certs
+        fi
+    fi
+    if feature_enabled tunnel; then
+        ensure_cloudflared_binary
+        if [ -n "${CFG_TOKEN}" ]; then
+            ensure_cf_for_feature tunnel
+            cf_ensure_tunnel
+        else
+            warn "Tunnel 已启用但状态里无 Cloudflare Token，cloudflared 二进制已补，隧道/DNS/token 无法同步；补 Token 后运行 singbox repair。"
         fi
     fi
     gen_credentials direct
@@ -14332,6 +15345,7 @@ menu_protocol_label() {
         hy2) printf 'hy2（主端口 %s/UDP）' "${CFG_PORT}" ;;
         cdn) printf 'cdn（回源端口 %s/TCP，客户端 %s:443）' \
             "${CFG_CDN_ORIGIN_PORT:-随机}" "${CFG_CDN_PREFERRED_DOMAIN}" ;;
+        tunnel) printf 'tunnel（Cloudflare Tunnel，客户端 %s:443）' "${CFG_CDN_PREFERRED_DOMAIN}" ;;
         ss2022) printf 'ss2022（端口 %s/TCP+UDP）' "${CFG_SS_PORT:-随机}" ;;
     esac
 }
@@ -14341,7 +15355,7 @@ menu_add_remove_protocol() {
     # 删除只列已安装。编号为当前列表序号。伪装站 camo 不是
     # 协议、不进增删列表，随 anytls/hy2 自动存在。
     local mode="" answer="" feat="" i
-    local all_feats=(reality anytls hy2 cdn ss2022)
+    local all_feats=(reality anytls hy2 cdn tunnel ss2022)
     local listed=()
     printf '当前协议: %s\n\n' "$(protocols_display)"
     printf '  1) 增加协议\n\n'
@@ -14413,15 +15427,15 @@ menu_modify() {
 
   3) 改主端口 / AnyTLS 端口
 
-  4) 改 CDN 回源端口 / 优选域名
+  4) 改 CDN 回源端口 / 优选域名（CDN/Tunnel 共用）
 
   5) 改 Reality 域名
 
-  6) 改伪装/CDN 名称或主域名
+  6) 改伪装/CDN/Tunnel 名称或主域名
 
   7) 更换 Cloudflare API Token
 
-  8) 重置凭据（含 CDN 秘密路径）
+  8) 重置凭据（含 CDN/Tunnel 秘密路径）
 
   9) 改节点名前缀
 
@@ -14549,12 +15563,13 @@ EOF
                     && menu_run cmd_set_reality_domain "${answer}"
                 ;;
             6)
-                printf '改哪个？\n\n  1) camo（当前 %s）\n\n  2) cdn（当前 %s）\n\n  0) 返回\n\n选择: ' \
-                    "${CFG_CAMO_DOMAIN:-无}" "${CFG_CDN_DOMAIN:-无}"
+                printf '改哪个？\n\n  1) camo（当前 %s）\n\n  2) cdn（当前 %s）\n\n  3) tunnel（当前 %s）\n\n  0) 返回\n\n选择: ' \
+                    "${CFG_CAMO_DOMAIN:-无}" "${CFG_CDN_DOMAIN:-无}" "${CFG_TUNNEL_DOMAIN:-无}"
                 prompt_read answer || continue
                 case "${answer}" in
                     1|camo) answer="camo" ;;
                     2|cdn) answer="cdn" ;;
+                    3|tunnel) answer="tunnel" ;;
                     0|'') continue ;;
                     *) printf '输入不合法。\n\n'; continue ;;
                 esac
@@ -14563,11 +15578,13 @@ EOF
                     camo_prefix_sync_hint
                     [ -n "${CFG_CAMO_COMPANY:-}" ] \
                         && default_prefix="$(camo_company_prefix)"
+                elif [ "${answer}" = "tunnel" ]; then
+                    default_prefix="$(random_tunnel_prefix "${CFG_TUNNEL_ZONE:-${CFG_ZONE}}")"
                 else
                     default_prefix="$(random_cdn_prefix "${CFG_ZONE}")"
                 fi
                 if [ -n "${default_prefix}" ]; then
-                    if [ "${answer}" = "cdn" ]; then
+                    if [ "${answer}" = "cdn" ] || [ "${answer}" = "tunnel" ]; then
                         printf '新前缀（只输前缀，回车=随机 %s，0 返回）: ' \
                             "${default_prefix}"
                     else
@@ -14586,17 +15603,18 @@ EOF
                 ;;
             7) menu_run cmd_set_token ;;
             8)
-                printf '重置范围:\n\n  1) reality\n\n  2) anytls\n\n  3) hy2\n\n  4) cdn\n\n  5) ss2022\n\n  6) cdn-path\n\n  7) all（默认）\n\n  0) 返回\n\n选择（回车=7）: '
+                printf '重置范围:\n\n  1) reality\n\n  2) anytls\n\n  3) hy2\n\n  4) cdn\n\n  5) tunnel\n\n  6) ss2022\n\n  7) cdn-path\n\n  8) tunnel-path\n\n  9) all（默认）\n\n  0) 返回\n\n选择（回车=9）: '
                 prompt_read answer || continue
                 case "${answer}" in
                     1) answer="reality" ;; 2) answer="anytls" ;;
                     3) answer="hy2" ;; 4) answer="cdn" ;;
-                    5) answer="ss2022" ;; 6) answer="cdn-path" ;;
-                    7|'') answer="all" ;;
+                    5) answer="tunnel" ;; 6) answer="ss2022" ;;
+                    7) answer="cdn-path" ;; 8) answer="tunnel-path" ;;
+                    9|'') answer="all" ;;
                 esac
                 if [ "${answer}" != "0" ]; then
                     local reset_ob=""
-                    if [ "${answer:-all}" != "cdn-path" ]; then
+                    if [ "${answer:-all}" != "cdn-path" ] && [ "${answer:-all}" != "tunnel-path" ]; then
                         printf '出站名（回车 = 全部出站 + 共享密钥轮换；填名 = 只重置该出站）: '
                         prompt_read reset_ob || continue
                     fi
@@ -14701,13 +15719,13 @@ EOF
 
 usage() {
     cat <<EOF
-singbox-lite ${SCRIPT_VERSION}: 全二进制轻量版（sing-box + nginx），必须有域名（Cloudflare 托管），统一建伪装站+nginx 再选节点协议；CDN 选了才建其域名+证书。
-direct 始终绑全部协议；中转出站可绑定任意条入站协议，也可不绑定仅存储。节点地址用本机 IPv4/IPv6（CDN 用优选域名）。
+singbox-lite ${SCRIPT_VERSION}: 全二进制轻量版（sing-box + nginx，Tunnel 选了另装 cloudflared），必须有域名（Cloudflare 托管），统一建伪装站+nginx 再选节点协议；CDN/Tunnel 选了才建，不选不动。
+direct 始终绑全部协议；中转出站可绑定任意条入站协议，也可不绑定仅存储。节点地址用本机 IPv4/IPv6（CDN/Tunnel 用优选域名）。
 仓库: ${REPO_URL}（安装后快捷命令: singbox）
 
 用法:
   singbox                               交互菜单（三态判断；已安装第一项查看现有节点）
-  ./install.sh install [--with reality,anytls,hy2,cdn,ss2022] [--port 主端口]
+  ./install.sh install [--with reality,anytls,hy2,cdn,tunnel,ss2022] [--port 主端口]
                        [--anytls-port 端口] [--cdn-origin-port 端口|random]
                        [--outbound name=file:reality,anytls]
                        [--node-name-prefix 前缀|none]
@@ -14720,21 +15738,22 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
   ./install.sh show [links|yaml|outbound|all]
                                         查看节点（默认只链接；yaml/outbound/all 按需）
   ./install.sh status                   状态摘要（版本/协议/出站/端口/服务/证书，非交互）
-  ./install.sh doctor                   健康自检（服务/端口/证书/DDNS/黄云/CDN回源暴露/时钟/伪装站/WARP/资源，只读；有 ✗ 退出码非零）
+  ./install.sh doctor                   健康自检（服务/端口/证书/DDNS/黄云/CDN回源暴露/Tunnel/时钟/伪装站/WARP/资源，只读；有 ✗ 退出码非零）
   ./install.sh test-nodes               节点连通性自测（本机逐个连接节点池，报出口 IP/耗时）
-  ./install.sh logs [singbox|nginx|timers] [行数]
+  ./install.sh logs [singbox|nginx|cloudflared|timers] [行数]
                                         查看最近日志（默认 singbox，50 行）
   ./install.sh repair [--yes]           按保存状态修复残缺安装
   ./install.sh ddns                     立即同步 Cloudflare DNS 记录（定时器同款）
   ./install.sh renew-cert               立即检查并续期证书（未临期跳过，定时器同款）
-  ./install.sh check-update             统一检查脚本/sing-box/nginx/acme.sh 版本（只读：不 apt-get update、不安装）
+  ./install.sh check-update             统一检查脚本/sing-box/nginx/acme.sh 版本（启用 Tunnel 时另含 cloudflared；只读：不 apt-get update、不安装）
   ./install.sh update [--yes]           更新 sing-box（官方源校验）
-  ./install.sh update --all [--yes]     更新全部可更新项（脚本/sing-box/nginx/acme.sh）
+  ./install.sh update --all [--yes]     更新全部可更新项（脚本/sing-box/nginx/acme.sh，启用 Tunnel 时另含 cloudflared）
   ./install.sh update-nginx [--yes]     更新 nginx（apt 只升级 nginx 与 stream 模块；
                                         当前功能不需要 nginx 时不更新系统 nginx；缺失/stream 缺失补装；
-                                        脚本/sing-box/nginx/acme.sh 均拒绝降级）
+                                        脚本/sing-box/nginx/acme.sh/cloudflared 均拒绝降级）
   ./install.sh update-acme [--yes]      更新 acme.sh（官方 tag 下载，sha256 校验/记录；
                                         无证书功能时不更新；拒绝降级，失败恢复旧版）
+  ./install.sh update-cloudflared [--yes] 更新 cloudflared（官方 release sha256 校验；未启用 Tunnel 时不更新；拒绝降级，失败恢复旧版）
   ./install.sh update-script [--yes]    更新脚本本身（${DEFAULT_UPDATE_URL}）
   ./install.sh uninstall [--yes] [--delete-dns] [--keep-cert|--full]
                                         默认普通卸载（保留证书备份）；--full 全量卸载连证书备份/acme 数据一起删；
@@ -14759,9 +15778,9 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
   ./install.sh set-cdn-origin-port <端口|random> [--yes]
   ./install.sh set-cdn-preferred-domain <域名> [--yes]   默认 ${DEFAULT_CDN_PREFERRED_DOMAIN}
   ./install.sh set-reality-domain <完整域名> [--yes]
-  ./install.sh set-domain <camo|cdn> <前缀> [主域名] [--yes]
+  ./install.sh set-domain <camo|cdn|tunnel> <前缀> [主域名] [--yes]
   ./install.sh set-token [--yes]        更换 CF Token（验证通过才替换）
-  ./install.sh reset-credentials [协议|cdn-path|all] [出站名] [--yes]
+  ./install.sh reset-credentials [协议|cdn-path|tunnel-path|all] [出站名] [--yes]
                                         带出站名只重置该出站凭据；不带才连带轮换共享密钥
                                         （Reality 密钥对/Hy2 混淆/SS2022 服务器 PSK）
   ./install.sh warp enable [--domains *.example.com,...] [--yes]
@@ -14778,8 +15797,9 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
 
 非交互输入（环境变量优先，其次 .env）:
   CLOUDFLARE_TOKEN / ZONE_NAME / CAMO_ZONE_NAME（伪装分主域名时）
-  CAMO_PREFIX / CDN_PREFIX（只输前缀；或 CAMO_DOMAIN/CDN_DOMAIN 完整域名；
-                        CAMO_PREFIX 不给则默认伪装公司名首词小写）
+  CAMO_PREFIX / CDN_PREFIX / TUNNEL_PREFIX（只输前缀；或 CAMO_DOMAIN/CDN_DOMAIN/TUNNEL_DOMAIN 完整域名；
+                        CAMO_PREFIX 不给则默认伪装公司名首词小写；CDN/Tunnel 前缀不给则随机生成；
+                        TUNNEL_ZONE_NAME 隧道主域名（默认同伪装/主域名）；TUNNEL_NAME 隧道名（默认国家+VPS公司名））
   FEATURES / SINGBOX_PORT / ANYTLS_PORT / CDN_ORIGIN_PORT / CDN_PREFERRED_DOMAIN
   REALITY_DOMAIN / PUBLIC_IPV4 / PUBLIC_IPV6
   NODE_NAME_PREFIX（未给则安装时自动生成国家-公司名首词；none = 无前缀）
@@ -14842,7 +15862,7 @@ cli_validate_opts() {
         install)
             allowed=" --with --port --anytls-port --cdn-origin-port --node-name-prefix --outbound --warp --domains --warp-domains --firewall-auto --yes " ;;
         update) allowed=" --all --yes " ;;
-        update-all|update-script|update-nginx|update-acme|repair) allowed=" --yes " ;;
+        update-all|update-script|update-nginx|update-acme|update-cloudflared|repair) allowed=" --yes " ;;
         uninstall) allowed=" --yes --delete-dns --keep-cert --full " ;;
         enable) allowed=" --bind --anytls-port --cdn-origin-port --yes " ;;
         add-outbound|edit-outbound|set-binding) allowed=" --bind --yes " ;;
@@ -14887,7 +15907,7 @@ main() {
     CLI_CMD_SEEN=""
     while [ $# -gt 0 ]; do
         case "$1" in
-            install|update|update-all|update-script|update-nginx|update-acme|check-update|uninstall|list-outbounds|ddns|renew-cert|repair|status|doctor|test-nodes)
+            install|update|update-all|update-script|update-nginx|update-acme|update-cloudflared|check-update|uninstall|list-outbounds|ddns|renew-cert|repair|status|doctor|test-nodes)
                 cli_set_cmd "$1"
                 cmd="$1" ;;
             show)
@@ -14915,9 +15935,9 @@ main() {
             set-domain)
                 cli_set_cmd "$1"
                 cmd="$1"; shift
-                [ $# -ge 2 ] || die "用法: $0 set-domain <camo|cdn> <前缀> [主域名]"
-                cli_check_positional "$0 set-domain <camo|cdn> <前缀>" "$1"
-                cli_check_positional "$0 set-domain <camo|cdn> <前缀>" "$2"
+                [ $# -ge 2 ] || die "用法: $0 set-domain <camo|cdn|tunnel> <前缀> [主域名]"
+                cli_check_positional "$0 set-domain <camo|cdn|tunnel> <前缀>" "$1"
+                cli_check_positional "$0 set-domain <camo|cdn|tunnel> <前缀>" "$2"
                 cmd_arg="$1"; cmd_arg2="$2"; shift
                 if [ $# -ge 2 ]; then
                     case "$2" in --*) ;; *) cmd_arg3="$2"; shift ;; esac
@@ -14974,7 +15994,7 @@ main() {
                     cmd_arg="status"
                 fi ;;
             --with) cli_seen_opt --with; shift
-                [ $# -gt 0 ] || die "用法: --with reality,anytls,hy2,cdn,ss2022"
+                [ $# -gt 0 ] || die "用法: --with reality,anytls,hy2,cdn,tunnel,ss2022"
                 cli_check_value --with "$1"; WITH_FEATURES="$1" ;;
             --with=*) cli_seen_opt --with
                 cli_check_value --with "${1#--with=}"
@@ -15128,6 +16148,7 @@ main() {
         update-script) cmd_update_script ;;
         update-nginx) cmd_update_nginx ;;
         update-acme) cmd_update_acme ;;
+        update-cloudflared) cmd_update_cloudflared ;;
         check-update) cmd_check_update ;;
         uninstall) cmd_uninstall ;;
         repair) cmd_repair ;;
