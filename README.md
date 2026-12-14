@@ -9,12 +9,13 @@ Origin Rule 与 ACME DNS-01 证书。一台入口机可同时跑多个协议；
 能做的都尽量做，只为降低 VPS 被封的概率：默认 443 端口对外
 提供内容完整的伪装站，域名、证书与站内公司身份彼此一致，
 主动探测看到的只是一个正常的企业内部门户；AnyTLS 独立端口
-也用伪装域名证书，像公司网站的其他服务；即使 IP 被封，
+也用伪装域名证书（但无 fallback，见下「协议与端口」说明）；
+即使 IP 被封，
 启用 CDN 或 Tunnel 节点还能兜底。
 
 本项目主要由 Muse AI 协助设计、编写与测试，需求与取舍由作者决定。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.8.3（稳定版）
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.8.4（稳定版）
 - 支持：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
 - **必须有域名**（Cloudflare 托管）：无域名无法使用本脚本，
   没有无域名中转入口；中转机同样全功能安装、任选协议作中转
@@ -104,8 +105,13 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
   `singbox test-nodes` 逐个实连节点池
   报出口 IP；`singbox logs` 看日志；`singbox status` 状态摘要。
 - 菜单不设更新项：每次运行 `singbox` 进入菜单前自动检查
-  更新（`SINGBOX_LITE_NO_UPDATE_CHECK=1` 可跳过），全部已
-  最新只报一行，有可更新项才出对照表并编号多选确认更新。
+  更新（`SINGBOX_LITE_NO_UPDATE_CHECK=1` 可跳过），检查结果
+  缓存 6 小时，缓存内直接用缓存结果（全部已最新只报一行，
+  有可更新项才出对照表并编号多选确认更新），不重复请求
+  GitHub；缓存过期才重新实查。自动检查失败且无可更新项时
+  静默直接进菜单、不报警；手动 `singbox check-update` 绕过
+  缓存强制实查、显示检查失败项并刷新缓存。执行更新后缓存
+  失效，下次进菜单重新实查。
   合并检查脚本 / sing-box / nginx / acme.sh（启用 Tunnel
   时另含 cloudflared，不选不查不更），顺序
   sing-box → nginx → acme.sh → cloudflared → 脚本；拒绝降级，
@@ -134,15 +140,29 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
 主端口(默认 443)由 nginx SNI 分流：Reality 域名 → Reality；
 CDN 域名 → 秘密 WS 路径反代 sing-box、其余路径伪装站/404；
 伪装/未知/无 SNI → 伪装站（仅 Reality 时进黑洞拒绝）。
-AnyTLS 独立端口不经 nginx，SNI/证书为伪装域名。
+AnyTLS 独立端口不经 nginx，SNI/证书为伪装域名。注意官方
+sing-box 的 AnyTLS 入站没有 fallback（回落）：未带正确凭据的
+连接（浏览器直接访问、扫描器、主动探测）完成 TLS 握手后
+认证失败会被直接断开，打开不了任何网页，日志会出现
+`unknown user password: fallback disabled` 一类报错与扫描
+噪音，这是协议固有特征、不是故障。给 AnyTLS 端口前置
+nginx SNI 分流也挡不住主动探测：它只能挡无 SNI/错 SNI 的
+扫描，探测方从实际流量里知道端口与伪装域名，带正确 SNI
+连过来仍会进 AnyTLS 并被断开；换高位端口、fail2ban 同理
+只能减少扫描噪音。所以脚本不做这类假防护，AnyTLS 定位
+备用协议，抗主动探测以 Reality 为主力。
 端口默认/自定义都查占用，被占显示进程并拒绝，不强占系统 nginx。
 80 跳转伪装站。Reality 域名不能与伪装/CDN 重复、不能解析到本机 IP，
 能不能用由用户导入节点实测。
 
 Tunnel 为可选节点：cloudflared 主动连 Cloudflare，客户端连
 优选域名 `cf.877774.xyz:443`、SNI/Host 为 Tunnel 域名，边缘经
-隧道转发到本机内部 WS 入站，不暴露源站回源端口、不用放行新
-端口，VPS IP 变化也不受影响。普通 CDN 的优选 IP 可能被
+隧道按路径分流：秘密 WS 路径进本机内部 WS 入站，根路径等
+其余路径返回伪装站（浏览器/探测看到正常门户页，不被掐断
+暴露节点特征），不暴露源站回源端口、不用放行新端口，VPS
+IP 变化也不受影响。存量 Tunnel 升级后运行一次 `singbox
+repair` 同步 ingress 分流（doctor 会提示旧式 ingress 未同步）；
+重置 Tunnel 秘密路径会自动同步 ingress。普通 CDN 的优选 IP 可能被
 Cloudflare 按 zone 限制（403/1034）时，Tunnel 走隧道连接、
 不受同一限制，可作兜底。代价：多一个 cloudflared 进程与
 二进制、多一跳延迟，Token 需另加 Tunnel 权限（见下）。

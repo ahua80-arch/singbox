@@ -37,7 +37,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.8.3"
+SCRIPT_VERSION="2.8.4"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -62,6 +62,11 @@ DDNS_STATUS_PATH="${ETC_DIR}/ddns-status"
 WARP_CRED_PATH="${ETC_DIR}/warp.json"
 TUNNEL_TOKEN_PATH="${ETC_DIR}/cloudflared-token"
 RENEW_STATUS_PATH="${ETC_DIR}/renew-status"
+UPDATE_CACHE_PATH="${ETC_DIR}/update-check-cache"
+# 自动检查更新结果缓存有效期（秒）：6 小时内进菜单直接用缓存，
+# 不重复打未认证 GitHub API（60 次/小时/IP，频繁进菜单会打满
+# 额度后每次误报检查失败）；手动 check-update 绕过缓存强制实查。
+UPDATE_CACHE_TTL=21600
 WEB_ROOT="${PREFIX}/var/www/singbox-lite"
 LOG_DIR="${PREFIX}/var/log/singbox-lite"
 CACHE_DIR="${PREFIX}/var/cache/singbox-lite"
@@ -3160,6 +3165,7 @@ remove_install_dirs() {
         cert.pem cert.pem.tmp key.pem key.pem.tmp \
         camo-cert.pem camo-cert.pem.tmp camo-key.pem camo-key.pem.tmp \
         nodes.txt nodes.txt.tmp ddns-status renew-status \
+        update-check-cache update-check-cache.tmp \
         warp.json warp.json.tmp ssl-quiet-main ssl-quiet-camo \
         '.config.*' '.config-bak.*' \
         || failures="${failures} ${ETC_DIR}"
@@ -3238,7 +3244,8 @@ ensure_dir_perms() {
     ensure_log_perms
     local f
     for f in "${ENV_PATH}" "${NODES_PATH}" "${WARP_CRED_PATH}" \
-             "${DDNS_STATUS_PATH}" "${RENEW_STATUS_PATH}"; do
+             "${DDNS_STATUS_PATH}" "${RENEW_STATUS_PATH}" \
+             "${UPDATE_CACHE_PATH}"; do
         [ -f "${f}" ] && chmod 600 "${f}" 2>/dev/null || true
     done
     ( set +f
@@ -4202,13 +4209,13 @@ EOF_RECS
                 fi
                 ;;
             tunnel-ingress)
-                local ti_account ti_id ti_host ti_body
+                local ti_account ti_id ti_host ti_path ti_body
                 ti_account="$(printf '%s' "${line}" | jq -r '.account_id // ""')"
                 ti_id="$(printf '%s' "${line}" | jq -r '.tunnel_id // ""')"
                 ti_host="$(printf '%s' "${line}" | jq -r '.hostname // ""')"
-                ti_body="$(jq -cn --arg host "${ti_host}" \
-                    --arg svc "http://127.0.0.1:${INTERNAL_TUNNEL_WS_PORT}" \
-                    '{config:{ingress:[{hostname:$host,service:$svc},{service:"http_status:404"}]}}')"
+                ti_path="$(printf '%s' "${line}" | jq -r '.path // ""')"
+                [ -n "${ti_path}" ] || ti_path="${CFG_TUNNEL_PATH}"
+                ti_body="$(cf_tunnel_ingress_body "${ti_host}" "${ti_path}")"
                 if [ -n "${ti_account}" ] && [ -n "${ti_id}" ] \
                     && cf_api_raw PUT "/accounts/${ti_account}/cfd_tunnel/${ti_id}/configurations" "${ti_body}" >/dev/null; then
                     log "Cloudflare 回滚: Tunnel ingress 已恢复为 ${ti_host}。"
@@ -5218,8 +5225,10 @@ cf_remove_cdn_rules() {
 
 # ---------- Cloudflare Tunnel（可选，选了才建） ----------
 # VLESS+WS 经 cloudflared 主动连 Cloudflare：客户端连优选域名
-# 443、SNI/Host 为 Tunnel 域名，边缘经隧道转发到本机
-# 127.0.0.1:10447 的 sing-box WS 入站。不选 tunnel 不装
+# 443、SNI/Host 为 Tunnel 域名，ingress 按路径分流：秘密
+# WS 路径转发到本机 127.0.0.1:10447 的 sing-box WS 入站，
+# 根路径等其余路径回内部伪装站（无伪装站回 404），探测
+# 看到正常门户页、不被 bad path 掐断。不选 tunnel 不装
 # cloudflared、不建隧道/DNS、不留状态。隧道远程管理
 # （config_src=cloudflare），ingress 由 API 下发；运行 token
 # 只存 0600 文件，unit 用 --token-file，不进 argv/日志。
@@ -5345,10 +5354,33 @@ cf_tunnel_delete_api() {
     cf_api_raw DELETE "/accounts/$1/cfd_tunnel/$2" >/dev/null 2>&1
 }
 
+tunnel_fallback_service() {
+    # Tunnel 域名非秘密路径的去处：有伪装站回内部 HTTP 伪装站
+    # （127.0.0.1:18080，与 Hy2 masquerade 同一服务，边缘已
+    # 终止 TLS、本机明文回环即可），浏览器/探测看到正常门户
+    # 页，不再进 WS 入站被 bad path 掐断暴露特征。无伪装站
+    # （旧无 camo 形态后加 Tunnel）回普通 404，同样不掐断。
+    if feature_enabled camo; then
+        printf 'http://127.0.0.1:%s' "${INTERNAL_HTTP_PORT}"
+    else
+        printf 'http_status:404'
+    fi
+}
+
 cf_tunnel_ingress_body() {
-    jq -cn --arg host "${CFG_TUNNEL_DOMAIN}" \
+    # $1 主机名（默认 CFG_TUNNEL_DOMAIN）$2 秘密路径（默认
+    # CFG_TUNNEL_PATH）。ingress 按序首命中：秘密 WS 路径
+    # 精确匹配 -> sing-box WS 入站；同域名其余路径（根路径
+    # 等）-> 伪装站/404；其他主机名 -> 404。path 是正则，
+    # 秘密路径的正则元字符须转义并锚定首尾，只认完整路径。
+    local host="${1:-${CFG_TUNNEL_DOMAIN}}" path="${2:-${CFG_TUNNEL_PATH}}"
+    local regex
+    regex="^$(printf '%s' "${path}" | sed 's/[][\\.^$*+?(){}|]/\\&/g')$"
+    jq -cn --arg host "${host}" --arg path "${regex}" \
         --arg svc "http://127.0.0.1:${INTERNAL_TUNNEL_WS_PORT}" \
-        '{config:{ingress:[{hostname:$host,service:$svc},
+        --arg fallback "$(tunnel_fallback_service)" \
+        '{config:{ingress:[{hostname:$host,path:$path,service:$svc},
+                           {hostname:$host,service:$fallback},
                            {service:"http_status:404"}]}}'
 }
 
@@ -5413,7 +5445,7 @@ cf_ensure_tunnel() {
             log "Cloudflare: 已创建 Tunnel ${CFG_TUNNEL_NAME}。"
         fi
     fi
-    # ingress：Tunnel 域名 -> 本机 WS 入站，其余 404
+    # ingress：秘密路径 -> 本机 WS 入站，其余路径 -> 伪装站/404
     if ! resp="$(cf_api_raw PUT "/accounts/${CFG_CF_ACCOUNT_ID}/cfd_tunnel/${CFG_TUNNEL_ID}/configurations" "$(cf_tunnel_ingress_body)")"; then
         die "设置 Tunnel ingress 失败 (HTTP ${CF_HTTP_CODE}): $(cf_error_text "${resp}")。"
     fi
@@ -5431,7 +5463,7 @@ cf_ensure_tunnel() {
     chown "${SERVICE_USER}:${SERVICE_USER}" "${tmp}" 2>/dev/null || true
     mv "${tmp}" "${TUNNEL_TOKEN_PATH}"
     chmod 600 "${TUNNEL_TOKEN_PATH}"
-    log "Cloudflare: Tunnel ${CFG_TUNNEL_NAME} 已就绪（${CFG_TUNNEL_DOMAIN} -> 本机 WS 入站，token 已存 0600 文件）。"
+    log "Cloudflare: Tunnel ${CFG_TUNNEL_NAME} 已就绪（${CFG_TUNNEL_DOMAIN} 秘密路径 -> 本机 WS 入站、其余路径 -> 伪装站，token 已存 0600 文件）。"
 }
 
 cloudflared_current_version() {
@@ -7018,8 +7050,9 @@ write_nginx_config() {
         ssl_protocols TLSv1.2 TLSv1.3;${security_headers}${root_location}${cdn_location}
     }"
         fi
-        if feature_enabled hy2; then
-            # Hy2 masquerade 目标：内部 HTTP 伪装站（只绑 127.0.0.1）。
+        if feature_enabled hy2 || { feature_enabled tunnel && feature_enabled camo; }; then
+            # 内部 HTTP 伪装站（只绑 127.0.0.1）：Hy2 masquerade
+            # 目标 + Tunnel 域名非秘密路径的 ingress 回落。
             servers="${servers}
     server {
         listen 127.0.0.1:${INTERNAL_HTTP_PORT};
@@ -9718,9 +9751,11 @@ check_install_ports_error() {
         err="$(port_free_error "${CFG_ANYTLS_PORT}" tcp "AnyTLS 入站")" \
             || { printf '%s' "${err}"; return 1; }
     fi
-    if feature_enabled hy2; then
-        err="$(port_free_error "${INTERNAL_HTTP_PORT}" tcp "Hy2 masquerade 内部伪装站")" \
+    if feature_enabled hy2 || { feature_enabled tunnel && feature_enabled camo; }; then
+        err="$(port_free_error "${INTERNAL_HTTP_PORT}" tcp "内部伪装站（Hy2 masquerade/Tunnel 回落）")" \
             || { printf '%s' "${err}"; return 1; }
+    fi
+    if feature_enabled hy2; then
         err="$(port_free_error "${CFG_PORT}" udp "Hysteria2")" \
             || { printf '%s' "${err}"; return 1; }
     fi
@@ -11871,8 +11906,20 @@ doctor_tunnel() {
             'any(.result[]?; .content == $t and .proxied == true)' >/dev/null 2>&1 \
             && dns_ok=1
     fi
-    if [ "${status}" = "healthy" ] && [ "${dns_ok}" -eq 1 ]; then
-        doctor_report pass "Tunnel" "${CFG_TUNNEL_NAME} healthy，${CFG_TUNNEL_DOMAIN} CNAME 橙云指向本隧道，cloudflared $(cloudflared_current_version)"
+    # ingress 路径分流核实：秘密路径 -> WS 入站、其余 -> 伪装站/404。
+    # 旧版 ingress（整域名进 WS 入站，根路径 bad path 掐断）在此
+    # 报 warn 并指 repair 同步，存量升级后能发现未迁移。
+    local ing_resp ing_ok=0
+    ing_resp="$(cf_api_raw GET "/accounts/${CFG_CF_ACCOUNT_ID}/cfd_tunnel/${CFG_TUNNEL_ID}/configurations" 2>/dev/null || true)"
+    if printf '%s' "${ing_resp}" | jq -e \
+        --argjson want "$(cf_tunnel_ingress_body | jq -c '.config.ingress')" \
+        '.result.config.ingress == $want' >/dev/null 2>&1; then
+        ing_ok=1
+    fi
+    if [ "${status}" = "healthy" ] && [ "${dns_ok}" -eq 1 ] && [ "${ing_ok}" -eq 1 ]; then
+        doctor_report pass "Tunnel" "${CFG_TUNNEL_NAME} healthy，${CFG_TUNNEL_DOMAIN} CNAME 橙云指向本隧道，秘密路径进节点、其余路径回伪装站，cloudflared $(cloudflared_current_version)"
+    elif [ "${dns_ok}" -eq 1 ] && [ "${ing_ok}" -ne 1 ]; then
+        doctor_report warn "Tunnel" "隧道状态 ${status}、DNS 正常，但 ingress 不是路径分流（秘密路径进节点、其余回伪装站），多半是旧版 ingress 未同步；运行 singbox repair 同步"
     elif [ "${dns_ok}" -ne 1 ]; then
         doctor_report fail "Tunnel" "隧道状态 ${status}，但 ${CFG_TUNNEL_DOMAIN} CNAME 未橙云指向本隧道（运行 singbox repair 同步）"
     else
@@ -11979,6 +12026,9 @@ doctor_run() {
     if feature_enabled tunnel; then
         doctor_service singbox-lite-cloudflared.service "cloudflared 服务" 1
         doctor_port tcp "${INTERNAL_TUNNEL_WS_PORT}" "Tunnel WS 内部入站"
+        if feature_enabled camo && ! feature_enabled hy2; then
+            doctor_port tcp "${INTERNAL_HTTP_PORT}" "内部伪装站（Tunnel 回落）"
+        fi
     else
         doctor_service singbox-lite-cloudflared.service "cloudflared 服务" 0
     fi
@@ -12775,12 +12825,13 @@ enable_new_listener_checks() {
     # （或 anytls/hy2 自动带 camo）时新增的 80 跳转——旧形态
     # 已有 nginx 时 80 此前并未监听，漏查会装到一半才失败。
     local old_features="$1" feature="$2"
-    local old_nginx=0 old_camo=0 old_hy2=0
+    local old_nginx=0 old_camo=0 old_hy2=0 old_tunnel=0
     case ",${old_features}," in
         *",reality,"*|*",cdn,"*|*",camo,"*) old_nginx=1 ;;
     esac
     case ",${old_features}," in *",camo,"*) old_camo=1 ;; esac
     case ",${old_features}," in *",hy2,"*) old_hy2=1 ;; esac
+    case ",${old_features}," in *",tunnel,"*) old_tunnel=1 ;; esac
     case "${feature}" in
         anytls) check_port_free "${CFG_ANYTLS_PORT}" tcp "AnyTLS 入站" ;;
         hy2) check_port_free "${CFG_PORT}" udp "Hysteria2" ;;
@@ -12801,7 +12852,11 @@ enable_new_listener_checks() {
         check_port_free "${HTTP_PORT}" tcp "80 跳转"
     fi
     if feature_enabled hy2 && [ "${old_hy2}" -eq 0 ]; then
-        check_port_free "${INTERNAL_HTTP_PORT}" tcp "Hy2 masquerade 内部伪装站"
+        check_port_free "${INTERNAL_HTTP_PORT}" tcp "内部伪装站（Hy2 masquerade/Tunnel 回落）"
+    elif feature_enabled tunnel && feature_enabled camo && [ "${old_hy2}" -eq 0 ] \
+        && { [ "${old_tunnel}" -eq 0 ] || [ "${old_camo}" -eq 0 ]; }; then
+        # Tunnel 回落新占内部伪装站端口（旧形态无 Hy2 时此前未监听）
+        check_port_free "${INTERNAL_HTTP_PORT}" tcp "内部伪装站（Tunnel 回落）"
     fi
 }
 
@@ -13690,7 +13745,7 @@ cmd_reset_credentials() {
     elif [ "${target}" = "cdn-path" ]; then
         scope_note="只换 CDN 秘密路径并同步 Origin/Cache 规则"
     elif [ "${target}" = "tunnel-path" ]; then
-        scope_note="只换 Tunnel 秘密路径（sing-box 入站同步，隧道 ingress 不变）"
+        scope_note="只换 Tunnel 秘密路径（sing-box 入站与隧道 ingress 路径分流同步）"
     else
         scope_note="重置全部出站凭据，并连带轮换共享密钥（Reality 密钥对/short_id、Hy2 混淆密码、SS2022 服务器 PSK，按目标范围）"
     fi
@@ -13704,7 +13759,18 @@ cmd_reset_credentials() {
         cf_set_cdn_rules "${CFG_ZONE_ID}"
     elif [ "${target}" = "tunnel-path" ]; then
         feature_enabled tunnel || die "tunnel 功能未启用。"
+        # ingress 按秘密路径分流，换路径必须同步 ingress，
+        # 否则新路径落伪装站、节点不通。先记旧 ingress 补偿
+        # 日志，失败回滚恢复旧路径分流。
+        [ -n "${CFG_TOKEN}" ] && [ -n "${CFG_CF_ACCOUNT_ID}" ] \
+            && [ -n "${CFG_TUNNEL_ID}" ] \
+            || die "换 Tunnel 秘密路径需要同步隧道 ingress，但状态里缺 Cloudflare Token/账户/隧道 ID。先运行 singbox repair 同步后再重置。"
+        cf_journal_record "tunnel-ingress:${CFG_TUNNEL_ID}" \
+            "$(jq -cn --arg a "${CFG_CF_ACCOUNT_ID}" --arg id "${CFG_TUNNEL_ID}" \
+                --arg h "${CFG_TUNNEL_DOMAIN}" --arg p "${CFG_TUNNEL_PATH}" \
+                '{kind:"tunnel-ingress",account_id:$a,tunnel_id:$id,hostname:$h,path:$p}')"
         CFG_TUNNEL_PATH="/$(openssl rand -hex 16)"
+        cf_ensure_tunnel
     else
         local names
         if [ -n "${outbound}" ]; then
@@ -13800,8 +13866,8 @@ cmd_set_tunnel_domain() {
     install_traps
     cf_journal_record "tunnel-ingress:${CFG_TUNNEL_ID}" \
         "$(jq -cn --arg a "${CFG_CF_ACCOUNT_ID}" --arg id "${CFG_TUNNEL_ID}" \
-            --arg h "${old_domain}" \
-            '{kind:"tunnel-ingress",account_id:$a,tunnel_id:$id,hostname:$h}')"
+            --arg h "${old_domain}" --arg p "${CFG_TUNNEL_PATH}" \
+            '{kind:"tunnel-ingress",account_id:$a,tunnel_id:$id,hostname:$h,path:$p}')"
     ensure_cloudflared_binary
     cf_ensure_tunnel
     finish_change keep_backup
@@ -14158,8 +14224,147 @@ check_nginx_latest() {
     printf '%s' "${candidate}"
 }
 
+rebuild_upd_selectable() {
+    # 按 UPD_*_STATE 重建可更新编号清单（实查与缓存命中共用）。
+    UPD_SELECTABLE=()
+    [ "${UPD_SCRIPT_STATE}" = "update" ] && UPD_SELECTABLE+=(script)
+    [ "${UPD_SINGBOX_STATE}" = "update" ] && UPD_SELECTABLE+=(singbox)
+    case "${UPD_NGINX_STATE}" in
+        update|missing|missing-stream) UPD_SELECTABLE+=(nginx) ;;
+    esac
+    case "${UPD_ACME_STATE}" in
+        update|missing) UPD_SELECTABLE+=(acme) ;;
+    esac
+    case "${UPD_CLOUDFLARED_STATE}" in
+        update|missing) UPD_SELECTABLE+=(cloudflared) ;;
+    esac
+    return 0
+}
+
+upd_failed_names() {
+    # 检查失败的组件名（、分隔），无失败输出空。
+    local names=""
+    [ "${UPD_SCRIPT_STATE}" = "failed" ] && names="${names:+${names}、}脚本"
+    [ "${UPD_SINGBOX_STATE}" = "failed" ] && names="${names:+${names}、}sing-box"
+    [ "${UPD_NGINX_STATE}" = "failed" ] && names="${names:+${names}、}nginx"
+    [ "${UPD_ACME_STATE}" = "failed" ] && names="${names:+${names}、}acme.sh"
+    [ "${UPD_CLOUDFLARED_STATE}" = "failed" ] && names="${names:+${names}、}cloudflared"
+    printf '%s' "${names}"
+}
+
+update_cache_save() {
+    # 实查后把各组件当前/最新版本与状态落缓存（key=value，
+    # checked_at 为 epoch 秒），供 6 小时内自动检查直接复用。
+    # 尽力而为：写失败不影响本次检查结果与进菜单。
+    local tmp="${UPDATE_CACHE_PATH}.tmp"
+    mkdir -p "${ETC_DIR}" 2>/dev/null || return 0
+    {
+        printf 'checked_at=%s\n' "$(date +%s)"
+        printf 'script_cur=%s\nscript_latest=%s\nscript_state=%s\n' \
+            "${UPD_SCRIPT_CUR}" "${UPD_SCRIPT_LATEST}" "${UPD_SCRIPT_STATE}"
+        printf 'singbox_cur=%s\nsingbox_latest=%s\nsingbox_state=%s\n' \
+            "${UPD_SINGBOX_CUR}" "${UPD_SINGBOX_LATEST}" "${UPD_SINGBOX_STATE}"
+        printf 'nginx_cur=%s\nnginx_latest=%s\nnginx_state=%s\n' \
+            "${UPD_NGINX_CUR}" "${UPD_NGINX_LATEST}" "${UPD_NGINX_STATE}"
+        printf 'acme_cur=%s\nacme_latest=%s\nacme_state=%s\n' \
+            "${UPD_ACME_CUR}" "${UPD_ACME_LATEST}" "${UPD_ACME_STATE}"
+        printf 'cloudflared_cur=%s\ncloudflared_latest=%s\ncloudflared_state=%s\n' \
+            "${UPD_CLOUDFLARED_CUR}" "${UPD_CLOUDFLARED_LATEST}" \
+            "${UPD_CLOUDFLARED_STATE}"
+    } > "${tmp}" 2>/dev/null || { rm -f "${tmp}"; return 0; }
+    chmod 600 "${tmp}" 2>/dev/null || true
+    mv -f "${tmp}" "${UPDATE_CACHE_PATH}" 2>/dev/null \
+        || rm -f "${tmp}"
+    return 0
+}
+
+update_cache_clear() {
+    # 执行更新后失效：下次进菜单实查，不拿旧缓存误报有更新。
+    rm -f "${UPDATE_CACHE_PATH}" "${UPDATE_CACHE_PATH}.tmp" 2>/dev/null || true
+    return 0
+}
+
+update_cache_load() {
+    # 缓存存在、未过期（6 小时）且内容合法时填充 UPD_* 并
+    # 返回 0；过期/不存在/损坏/与当前形态不符返回 1（走实查）。
+    # 脚本版本或协议形态（nginx/acme/cloudflared 是否需要）变了
+    # 旧缓存直接作废，不拿旧形态的状态提示更新。
+    [ -f "${UPDATE_CACHE_PATH}" ] || return 1
+    local checked_at="" script_cur="" script_latest="" script_state=""
+    local singbox_cur="" singbox_latest="" singbox_state=""
+    local nginx_cur="" nginx_latest="" nginx_state=""
+    local acme_cur="" acme_latest="" acme_state=""
+    local cloudflared_cur="" cloudflared_latest="" cloudflared_state=""
+    local key value
+    while IFS='=' read -r key value || [ -n "${key}" ]; do
+        case "${value}" in *[!A-Za-z0-9._+~:-]*) return 1 ;; esac
+        case "${key}" in
+            checked_at) checked_at="${value}" ;;
+            script_cur) script_cur="${value}" ;;
+            script_latest) script_latest="${value}" ;;
+            script_state) script_state="${value}" ;;
+            singbox_cur) singbox_cur="${value}" ;;
+            singbox_latest) singbox_latest="${value}" ;;
+            singbox_state) singbox_state="${value}" ;;
+            nginx_cur) nginx_cur="${value}" ;;
+            nginx_latest) nginx_latest="${value}" ;;
+            nginx_state) nginx_state="${value}" ;;
+            acme_cur) acme_cur="${value}" ;;
+            acme_latest) acme_latest="${value}" ;;
+            acme_state) acme_state="${value}" ;;
+            cloudflared_cur) cloudflared_cur="${value}" ;;
+            cloudflared_latest) cloudflared_latest="${value}" ;;
+            cloudflared_state) cloudflared_state="${value}" ;;
+            *) return 1 ;;
+        esac
+    done < "${UPDATE_CACHE_PATH}"
+    case "${checked_at}" in ''|*[!0-9]*) return 1 ;; esac
+    local now age
+    now="$(date +%s)"
+    age=$((now - checked_at))
+    [ "${age}" -ge 0 ] && [ "${age}" -lt "${UPDATE_CACHE_TTL}" ] || return 1
+    local st
+    for st in "${script_state}" "${singbox_state}" "${nginx_state}" \
+              "${acme_state}" "${cloudflared_state}"; do
+        case "${st}" in
+            latest|update|ahead|failed|not-needed|missing|missing-stream) ;;
+            *) return 1 ;;
+        esac
+    done
+    [ "${script_cur}" = "${SCRIPT_VERSION}" ] || return 1
+    if needs_nginx; then
+        [ "${nginx_state}" != "not-needed" ] || return 1
+    else
+        [ "${nginx_state}" = "not-needed" ] || return 1
+    fi
+    if needs_cf_cert; then
+        [ "${acme_state}" != "not-needed" ] || return 1
+    else
+        [ "${acme_state}" = "not-needed" ] || return 1
+    fi
+    if feature_enabled tunnel; then
+        [ "${cloudflared_state}" != "not-needed" ] || return 1
+    else
+        [ "${cloudflared_state}" = "not-needed" ] || return 1
+    fi
+    UPD_SCRIPT_CUR="${script_cur}" UPD_SCRIPT_LATEST="${script_latest}"
+    UPD_SCRIPT_STATE="${script_state}"
+    UPD_SINGBOX_CUR="${singbox_cur}" UPD_SINGBOX_LATEST="${singbox_latest}"
+    UPD_SINGBOX_STATE="${singbox_state}"
+    UPD_NGINX_CUR="${nginx_cur}" UPD_NGINX_LATEST="${nginx_latest}"
+    UPD_NGINX_STATE="${nginx_state}"
+    UPD_ACME_CUR="${acme_cur}" UPD_ACME_LATEST="${acme_latest}"
+    UPD_ACME_STATE="${acme_state}"
+    UPD_CLOUDFLARED_CUR="${cloudflared_cur}"
+    UPD_CLOUDFLARED_LATEST="${cloudflared_latest}"
+    UPD_CLOUDFLARED_STATE="${cloudflared_state}"
+    rebuild_upd_selectable
+    return 0
+}
+
 check_updates() {
-    # 统一检查四项，填充 UPD_* 全局变量；单项失败不中断其他项
+    # 统一实查各组件，填充 UPD_* 全局变量并刷新 6 小时缓存；
+    # 单项失败不中断其他项
     UPD_SCRIPT_CUR="${SCRIPT_VERSION}"
     log "检查脚本最新版..."
     UPD_SCRIPT_LATEST="$(check_script_latest || true)"
@@ -14217,18 +14422,8 @@ check_updates() {
         UPD_CLOUDFLARED_STATE="$(update_state_for "${UPD_CLOUDFLARED_CUR}" "${UPD_CLOUDFLARED_LATEST}")"
     fi
 
-    UPD_SELECTABLE=()
-    [ "${UPD_SCRIPT_STATE}" = "update" ] && UPD_SELECTABLE+=(script)
-    [ "${UPD_SINGBOX_STATE}" = "update" ] && UPD_SELECTABLE+=(singbox)
-    case "${UPD_NGINX_STATE}" in
-        update|missing|missing-stream) UPD_SELECTABLE+=(nginx) ;;
-    esac
-    case "${UPD_ACME_STATE}" in
-        update|missing) UPD_SELECTABLE+=(acme) ;;
-    esac
-    case "${UPD_CLOUDFLARED_STATE}" in
-        update|missing) UPD_SELECTABLE+=(cloudflared) ;;
-    esac
+    rebuild_upd_selectable
+    update_cache_save
     return 0
 }
 
@@ -14364,6 +14559,7 @@ execute_update_items() {
         read_env_file soft 2>/dev/null || true
     done
     ASSUME_YES="${saved_yes}"
+    update_cache_clear
     if [ -n "${failed}" ]; then
         warn "以下更新失败: ${failed}（其余所选项已处理，见上方日志）。"
         return 1
@@ -14376,13 +14572,20 @@ execute_update_items() {
 
 cmd_check_update() {
     require_installed
-    log "只读检查（不 apt-get update、不安装任何东西；nginx 候选版本以本机已有 apt 索引为准，索引过期时可能不是最新）。"
+    # 手动检查绕过 6 小时缓存强制实查，并刷新缓存；失败项
+    # 明细只在这里显示（自动检查失败静默，不刷假警告）。
+    log "只读检查（绕过自动检查的 6 小时缓存强制实查；不 apt-get update、不安装任何东西；nginx 候选版本以本机已有 apt 索引为准，索引过期时可能不是最新）。"
     check_updates
     print_update_table
+    local failed_names
+    failed_names="$(upd_failed_names)"
+    if [ -n "${failed_names}" ]; then
+        warn "检查失败项: ${failed_names}（网络不通或 GitHub API 限额等原因，其余项结果见上表，可稍后重试）。"
+    fi
     if [ "${#UPD_SELECTABLE[@]}" -gt 0 ]; then
         log "有可更新项。运行 singbox 会自动检查并提示多选更新，或: $0 update --all --yes（全部）/ update（sing-box）/ update-nginx / update-acme / update-cloudflared / update-script"
     else
-        log "没有可更新项（检查失败的项见上表，可稍后重试）。"
+        log "没有可更新项。"
     fi
 }
 
@@ -15493,25 +15696,26 @@ menu_run() {
 
 auto_check_updates() {
     # 每次运行 singbox 进入已安装菜单前自动检查更新（菜单里
-    # 不再单设「更新」项）：只读检查与执行时持锁，选编号等待
-    # 输入时释放。全部已最新只报一行；有可更新项才出对照表
-    # 并多选确认更新；检查失败不阻断进菜单。
-    # SINGBOX_LITE_NO_UPDATE_CHECK=1 可跳过自动检查。
+    # 不再单设「更新」项）：结果缓存 6 小时，缓存内直接用缓存
+    # （有可更新项仍出对照表提示、全部最新报一行），不重复打
+    # GitHub API；过期/无缓存才实查并刷新缓存。检查失败且无
+    # 可更新项时静默直接进菜单（没真问题不报警，失败明细看
+    # 手动 singbox check-update）；有可更新项时失败项只在对照
+    # 表里标注，不额外 warn。只读检查与执行时持锁，选编号等待
+    # 输入时释放。SINGBOX_LITE_NO_UPDATE_CHECK=1 可跳过自动检查。
     [ "${SINGBOX_LITE_NO_UPDATE_CHECK:-0}" = "1" ] && return 0
-    log "自动检查更新..."
-    if ! acquire_lock return; then
-        log "有其他操作进行中，跳过自动更新检查。"
-        return 0
+    if ! update_cache_load; then
+        log "自动检查更新..."
+        if ! acquire_lock return; then
+            log "有其他操作进行中，跳过自动更新检查。"
+            return 0
+        fi
+        check_updates
+        release_lock
     fi
-    check_updates
-    release_lock
     if [ "${#UPD_SELECTABLE[@]}" -eq 0 ]; then
-        case " ${UPD_SCRIPT_STATE} ${UPD_SINGBOX_STATE} ${UPD_NGINX_STATE} ${UPD_ACME_STATE} ${UPD_CLOUDFLARED_STATE} " in
-            *" failed "*)
-                warn "自动更新检查完成：没有可更新项（部分检查失败，可稍后运行 singbox check-update 重试）。" ;;
-            *)
-                log "自动检查更新：全部已最新。" ;;
-        esac
+        [ -n "$(upd_failed_names)" ] && return 0
+        log "自动检查更新：全部已最新。"
         return 0
     fi
     print_update_table
@@ -16007,7 +16211,7 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
   ./install.sh repair [--yes]           按保存状态修复残缺安装
   ./install.sh ddns                     立即同步 Cloudflare DNS 记录（定时器同款）
   ./install.sh renew-cert               立即检查并续期证书（未临期跳过，定时器同款）
-  ./install.sh check-update             统一检查脚本/sing-box/nginx/acme.sh 版本（启用 Tunnel 时另含 cloudflared；只读：不 apt-get update、不安装）
+  ./install.sh check-update             统一检查脚本/sing-box/nginx/acme.sh 版本（启用 Tunnel 时另含 cloudflared；绕过自动检查 6 小时缓存强制实查并显示失败项；只读：不 apt-get update、不安装）
   ./install.sh update [--yes]           更新 sing-box（官方源校验）
   ./install.sh update --all [--yes]     更新全部可更新项（脚本/sing-box/nginx/acme.sh，启用 Tunnel 时另含 cloudflared）
   ./install.sh update-nginx [--yes]     更新 nginx（apt 只升级 nginx 与 stream 模块；
@@ -16417,12 +16621,12 @@ main() {
     case "${cmd}" in
         install) cmd_install ;;
         update)
-            if [ "${UPDATE_ALL}" -eq 1 ]; then cmd_update_all; else cmd_update_singbox; fi ;;
+            if [ "${UPDATE_ALL}" -eq 1 ]; then cmd_update_all; else cmd_update_singbox; update_cache_clear; fi ;;
         update-all) cmd_update_all ;;
-        update-script) cmd_update_script ;;
-        update-nginx) cmd_update_nginx ;;
-        update-acme) cmd_update_acme ;;
-        update-cloudflared) cmd_update_cloudflared ;;
+        update-script) cmd_update_script; update_cache_clear ;;
+        update-nginx) cmd_update_nginx; update_cache_clear ;;
+        update-acme) cmd_update_acme; update_cache_clear ;;
+        update-cloudflared) cmd_update_cloudflared; update_cache_clear ;;
         check-update) cmd_check_update ;;
         uninstall) cmd_uninstall ;;
         repair) cmd_repair ;;

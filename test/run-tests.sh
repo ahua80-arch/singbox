@@ -4123,9 +4123,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.8.3"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.8.3' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.8.3" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.8.4"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.8.4' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.8.4" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -7285,8 +7285,11 @@ st = json.load(open(sys.argv[1])); tid = sys.argv[2]
 tun = [t for t in st["tunnels"] if t["id"] == tid and not t.get("deleted_at")]
 assert len(tun) == 1 and tun[0]["name"] == "US-XTOM", tun
 ing = tun[0]["config"]["ingress"]
-assert ing[0] == {"hostname": "tun.example.com", "service": "http://127.0.0.1:10447"}, ing
-assert ing[1] == {"service": "http_status:404"}, ing
+assert ing[0] == {"hostname": "tun.example.com", "path": "^/tunnelsecret$",
+                  "service": "http://127.0.0.1:10447"}, ing
+assert ing[1] == {"hostname": "tun.example.com",
+                  "service": "http://127.0.0.1:18080"}, ing
+assert ing[2] == {"service": "http_status:404"}, ing
 rec = [r for r in st["records"] if r["name"] == "tun.example.com" and r["type"] == "CNAME"]
 assert len(rec) == 1 and rec[0]["content"] == f"{tid}.cfargotunnel.com" and rec[0]["proxied"] is True, rec
 PYEOF
@@ -7345,6 +7348,8 @@ import json, sys
 st = json.load(open(sys.argv[1])); tid = sys.argv[2]
 tun = [t for t in st["tunnels"] if t["id"] == tid][0]
 assert tun["config"]["ingress"][0]["hostname"] == "tunnew.example.com", tun
+assert tun["config"]["ingress"][1] == {"hostname": "tunnew.example.com",
+    "service": "http://127.0.0.1:18080"}, tun
 names = [r["name"] for r in st["records"] if r["type"] == "CNAME"]
 assert "tunnew.example.com" in names and "tun.example.com" not in names, names
 PYEOF
@@ -7595,6 +7600,192 @@ if ! grep -q '^menu_update()' "${SCRIPT_DIR}/install.sh" \
     ok "v2.8.3 菜单删更新项改入口自动检查可跳过"
 else bad "v2.8.3 自动检查更新接入"; fi
 
+
+
+# ---- v2.8.4 自动检查 6 小时缓存 + 失败静默 + 手动强制实查 ----
+# 计数型夹具：各 latest 查询实查必留痕，缓存命中应零调用。
+V284_CALLS="${TMP}/v284-calls.log"; : > "${V284_CALLS}"
+check_script_latest() { echo script >> "${V284_CALLS}"; printf '%s' "${SCRIPT_VERSION}"; }
+check_singbox_latest() { echo singbox >> "${V284_CALLS}"; printf '1.14.9'; }
+check_nginx_latest() { echo nginx >> "${V284_CALLS}"; printf '1.26.3-3ubuntu1'; }
+check_acme_latest() { echo acme >> "${V284_CALLS}"; printf '3.1.8'; }
+check_cloudflared_latest() { echo cloudflared >> "${V284_CALLS}"; printf '2025.1.0'; }
+singbox_current_version() { printf '1.14.9'; }
+nginx_current_version() { printf '1.26.3-3ubuntu1'; }
+acme_current_version() { printf '3.1.8'; }
+cloudflared_current_version() { printf ''; }
+CFG_FEATURES="reality,camo"
+# 跳过开关保留：不查、不写缓存
+update_cache_clear; : > "${V284_CALLS}"
+V284_OUT="$(SINGBOX_LITE_NO_UPDATE_CHECK=1 auto_check_updates 2>&1)"
+if [ -z "${V284_OUT}" ] && [ ! -s "${V284_CALLS}" ] \
+    && [ ! -e "${UPDATE_CACHE_PATH}" ]; then
+    ok "v2.8.4 NO_UPDATE_CHECK 跳过自动检查"
+else bad "v2.8.4 跳过开关: out=${V284_OUT} calls=$(cat "${V284_CALLS}")"; fi
+# 无缓存实查并落缓存（600，含 checked_at 与各组件状态）
+V284_OUT="$(auto_check_updates 2>&1)"
+if printf '%s' "${V284_OUT}" | grep -q '全部已最新' \
+    && [ "$(wc -l < "${V284_CALLS}")" -eq 4 ] \
+    && grep -q '^checked_at=[0-9]' "${UPDATE_CACHE_PATH}" \
+    && grep -q '^script_state=latest$' "${UPDATE_CACHE_PATH}" \
+    && grep -q '^cloudflared_state=not-needed$' "${UPDATE_CACHE_PATH}" \
+    && [ "$(stat -c %a "${UPDATE_CACHE_PATH}")" = "600" ]; then
+    ok "v2.8.4 无缓存实查并落缓存"
+else bad "v2.8.4 实查落缓存: out=${V284_OUT} calls=$(cat "${V284_CALLS}") cache=$(cat "${UPDATE_CACHE_PATH}" 2>/dev/null)"; fi
+# 缓存命中不实查，全部最新报一行
+: > "${V284_CALLS}"
+V284_OUT="$(auto_check_updates 2>&1)"
+if [ "${V284_OUT}" = "自动检查更新：全部已最新。" ] \
+    && [ ! -s "${V284_CALLS}" ]; then
+    ok "v2.8.4 缓存命中不实查"
+else bad "v2.8.4 缓存命中: out=${V284_OUT} calls=$(cat "${V284_CALLS}")"; fi
+# 缓存里有可更新项仍出对照表提示多选（不实查）
+UPD_SCRIPT_LATEST="9.9.9" UPD_SCRIPT_STATE="update" update_cache_save
+: > "${V284_CALLS}"
+V284_OUT="$(printf '0\n' | auto_check_updates 2>&1)"
+if printf '%s' "${V284_OUT}" | grep -q '脚本.*9.9.9.*可更新' \
+    && printf '%s' "${V284_OUT}" | grep -q '已取消，未做更新' \
+    && [ ! -s "${V284_CALLS}" ]; then
+    ok "v2.8.4 缓存有更新仍提示多选"
+else bad "v2.8.4 缓存提示更新: out=${V284_OUT} calls=$(cat "${V284_CALLS}")"; fi
+# 缓存过期（>6 小时）实查并刷新 checked_at
+V284_OLD=$(( $(date +%s) - UPDATE_CACHE_TTL - 1 ))
+sed -i "s/^checked_at=.*/checked_at=${V284_OLD}/" "${UPDATE_CACHE_PATH}"
+: > "${V284_CALLS}"
+V284_OUT="$(auto_check_updates 2>&1)"
+V284_NEW="$(sed -n 's/^checked_at=//p' "${UPDATE_CACHE_PATH}")"
+if printf '%s' "${V284_OUT}" | grep -q '全部已最新' \
+    && [ -s "${V284_CALLS}" ] && [ "${V284_NEW}" -gt "${V284_OLD}" ]; then
+    ok "v2.8.4 缓存过期实查并刷新"
+else bad "v2.8.4 缓存过期: out=${V284_OUT} calls=$(cat "${V284_CALLS}") new=${V284_NEW}"; fi
+# 自动模式检查失败静默：实查失败不 warn，缓存命中失败零输出
+check_singbox_latest() { echo singbox >> "${V284_CALLS}"; return 1; }
+update_cache_clear
+V284_OUT="$(auto_check_updates 2>&1)"
+V284_OUT2="$(auto_check_updates 2>&1)"
+if ! printf '%s' "${V284_OUT}" | grep -q '警告\|检查失败\|部分检查失败' \
+    && [ -z "${V284_OUT2}" ] \
+    && grep -q '^singbox_state=failed$' "${UPDATE_CACHE_PATH}"; then
+    ok "v2.8.4 自动检查失败静默进菜单"
+else bad "v2.8.4 失败静默: out=${V284_OUT} out2=${V284_OUT2}"; fi
+# 手动 check-update 绕过新鲜缓存强制实查并显示失败详情
+require_installed() { read_env_file; }
+: > "${V284_CALLS}"
+V284_OUT="$(cmd_check_update 2>&1)"
+if [ -s "${V284_CALLS}" ] \
+    && printf '%s' "${V284_OUT}" | grep -q '检查失败项: sing-box' \
+    && printf '%s' "${V284_OUT}" | grep -q 'sing-box.*检查失败'; then
+    ok "v2.8.4 手动check-update绕过缓存显示失败"
+else bad "v2.8.4 手动实查: out=${V284_OUT} calls=$(cat "${V284_CALLS}")"; fi
+# 执行更新后缓存失效
+cmd_update_nginx() { return 0; }
+execute_update_items nginx >"${TMP}/v284-exec.log" 2>&1
+if [ ! -e "${UPDATE_CACHE_PATH}" ]; then
+    ok "v2.8.4 执行更新后缓存失效"
+else bad "v2.8.4 更新后缓存仍在"; fi
+# 卸载清理清单含缓存文件，README 同步缓存/静默/手动说明
+if grep -q 'update-check-cache update-check-cache.tmp' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '缓存 6 小时' "${SCRIPT_DIR}/README.md" \
+    && grep -q '静默直接进菜单、不报警' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'check-update` 绕过' "${SCRIPT_DIR}/README.md"; then
+    ok "v2.8.4 卸载清缓存与README同步"
+else bad "v2.8.4 卸载/README同步"; fi
+
+
+# ---- v2.8.4 Tunnel ingress 路径分流（秘密路径进节点、其余回伪装站）----
+CFG_FEATURES="tunnel,camo" CFG_CAMO_DOMAIN="www.example.com" CFG_ZONE="example.com"
+CFG_CAMO_ZONE="example.com" CFG_SEPARATE_CAMO_ZONE=0
+CFG_TUNNEL_DOMAIN="tun.example.com" CFG_TUNNEL_ZONE="example.com"
+CFG_TUNNEL_NAME="US-XTOM" CFG_TUNNEL_PATH="/tunnelsecret" CFG_PORT=443
+CFG_CDN_DOMAIN="cdn.example.com" CFG_CDN_PATH="/cdnsecret" CFG_CDN_ORIGIN_PORT=52434
+V284_ING="$(cf_tunnel_ingress_body)"
+if printf '%s' "${V284_ING}" | jq -e '.config.ingress == [
+        {hostname:"tun.example.com",path:"^/tunnelsecret$",
+         service:"http://127.0.0.1:10447"},
+        {hostname:"tun.example.com",service:"http://127.0.0.1:18080"},
+        {service:"http_status:404"}]' >/dev/null; then
+    ok "v2.8.4 Tunnel ingress秘密路径进WS其余回伪装站"
+else bad "v2.8.4 Tunnel ingress: ${V284_ING}"; fi
+# 秘密路径正则元字符转义+锚定，只认完整路径
+V284_ING2="$(cf_tunnel_ingress_body tun.example.com '/a.b+c')"
+if printf '%s' "${V284_ING2}" | jq -e \
+        '.config.ingress[0].path == "^/a\\.b\\+c$"' >/dev/null; then
+    ok "v2.8.4 Tunnel ingress路径正则转义锚定"
+else bad "v2.8.4 Tunnel ingress正则: ${V284_ING2}"; fi
+# 无伪装站（旧形态）其余路径回普通404，不进WS入站掐断
+V284_ING3="$(CFG_FEATURES="tunnel"; cf_tunnel_ingress_body)"
+if printf '%s' "${V284_ING3}" | jq -e \
+        '.config.ingress[1] == {hostname:"tun.example.com",service:"http_status:404"}' \
+        >/dev/null; then
+    ok "v2.8.4 无伪装站Tunnel其余路径404不掐断"
+else bad "v2.8.4 无伪装站ingress: ${V284_ING3}"; fi
+# nginx 内部伪装站监听：tunnel+camo（无hy2）要有，reality+camo不要
+write_nginx_config "${TMP}/nginx-tunnel-camo.conf"
+CFG_FEATURES="reality,camo" CFG_REALITY_TARGET="www.microsoft.com"
+write_nginx_config "${TMP}/nginx-reality-camo2.conf"
+CFG_FEATURES="tunnel,camo"
+if grep -q 'listen 127.0.0.1:18080' "${TMP}/nginx-tunnel-camo.conf" \
+    && ! grep -q 'listen 127.0.0.1:18080' "${TMP}/nginx-reality-camo2.conf"; then
+    ok "v2.8.4 nginx内部伪装站供Tunnel回落"
+else bad "v2.8.4 nginx内部伪装站监听"; fi
+# doctor：旧式ingress（整域名进WS）warn指repair，同步后pass
+CFG_TOKEN="test-token-dummy"
+CF_ZONES_JSON="[]"; cf_list_zones >/dev/null
+mkdir -p "${ETC_DIR}" "$(dirname "${CLOUDFLARED_BIN}")"
+printf '#!/bin/sh\necho "cloudflared version 2026.1.0 (built test)"\n' > "${CLOUDFLARED_BIN}"
+chmod +x "${CLOUDFLARED_BIN}"
+CFG_TUNNEL_ID="" CFG_CF_ACCOUNT_ID=""
+CF_JOURNAL_FILE="${TMP}/v284-journal.jsonl"; : > "${CF_JOURNAL_FILE}"
+cf_ensure_tunnel >"${TMP}/v284-ensure.log" 2>&1
+cf_api_raw PUT "/accounts/${CFG_CF_ACCOUNT_ID}/cfd_tunnel/${CFG_TUNNEL_ID}/configurations" \
+    "$(jq -cn --arg h "${CFG_TUNNEL_DOMAIN}" \
+        '{config:{ingress:[{hostname:$h,service:"http://127.0.0.1:10447"},{service:"http_status:404"}]}}')" \
+    >/dev/null
+DOCTOR_PASS=0 DOCTOR_WARN=0 DOCTOR_FAIL=0
+V284_DOC_OLD="$(doctor_tunnel)"
+cf_ensure_tunnel >"${TMP}/v284-ensure2.log" 2>&1
+DOCTOR_PASS=0 DOCTOR_WARN=0 DOCTOR_FAIL=0
+V284_DOC_NEW="$(doctor_tunnel)"
+if printf '%s' "${V284_DOC_OLD}" | grep -q '⚠ Tunnel.*ingress 不是路径分流.*repair' \
+    && printf '%s' "${V284_DOC_NEW}" | grep -q '✓ Tunnel.*其余路径回伪装站'; then
+    ok "v2.8.4 doctor旧式ingress提示repair同步后通过"
+else bad "v2.8.4 doctor ingress: old=${V284_DOC_OLD} new=${V284_DOC_NEW}"; fi
+# 重置Tunnel秘密路径同步ingress（新路径进WS、其余仍回伪装站）
+gen_credentials direct all
+V284_OLD_PATH="${CFG_TUNNEL_PATH}"
+V284_RESET_OUT="$(
+    systemctl() { return 0; }
+    offer_test_nodes() { :; }
+    require_installed() { :; }
+    ASSUME_YES=1 cmd_reset_credentials tunnel-path 2>&1
+)"
+V284_NEW_PATH="$(printf '%s' "${V284_RESET_OUT}" | sed -n 's/.*path=%2F\([0-9a-f]*\).*/\/\1/p' | head -n 1)"
+V284_RESET_OK=0
+python3 - "${TMP}/cf-state.json" "${CFG_TUNNEL_ID}" "${V284_NEW_PATH}" <<'PYEOF' && V284_RESET_OK=1
+import json, sys
+st = json.load(open(sys.argv[1])); tid, path = sys.argv[2], sys.argv[3]
+assert path and path != "/tunnelsecret", path
+tun = [t for t in st["tunnels"] if t["id"] == tid and not t.get("deleted_at")][0]
+ing = tun["config"]["ingress"]
+assert ing[0] == {"hostname": "tun.example.com", "path": f"^{path}$",
+                  "service": "http://127.0.0.1:10447"}, ing
+assert ing[1] == {"hostname": "tun.example.com",
+                  "service": "http://127.0.0.1:18080"}, ing
+PYEOF
+if [ "${V284_RESET_OK}" = "1" ]; then
+    ok "v2.8.4 重置Tunnel秘密路径同步ingress"
+else bad "v2.8.4 重置路径同步ingress: path=${V284_NEW_PATH} out=${V284_RESET_OUT}"; fi
+CFG_TUNNEL_PATH="${V284_OLD_PATH}"
+# README 同步分流/repair说明
+if grep -q '秘密 WS 路径进本机内部 WS 入站，根路径等' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'repair` 同步 ingress 分流' "${SCRIPT_DIR}/README.md"; then
+    ok "v2.8.4 README Tunnel路径分流说明"
+else bad "v2.8.4 README Tunnel分流说明"; fi
+if grep -q 'AnyTLS 入站没有 fallback' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'nginx SNI 分流也挡不住主动探测' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'AnyTLS 定位' "${SCRIPT_DIR}/README.md"; then
+    ok "v2.8.4 README AnyTLS无fallback与SNI前置说明"
+else bad "v2.8.4 README AnyTLS fallback说明"; fi
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]
