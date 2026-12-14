@@ -14,7 +14,7 @@ Origin Rule 与 ACME DNS-01 证书。一台入口机可同时跑多个协议；
 
 本项目主要由 Muse AI 协助设计、编写与测试，需求与取舍由作者决定。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.8.2（稳定版）
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.8.3（稳定版）
 - 支持：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
 - **必须有域名**（Cloudflare 托管）：无域名无法使用本脚本，
   没有无域名中转入口；中转机同样全功能安装、任选协议作中转
@@ -78,13 +78,12 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
 
 ```text
 1) 查看现有节点
-2) 更新
-3) 修改
-4) 卸载
-5) 健康自检（doctor）
-6) 节点连通性自测
-7) 查看日志
-8) 查看脚本设置/状态
+2) 修改
+3) 卸载
+4) 健康自检（doctor）
+5) 节点连通性自测
+6) 查看日志
+7) 查看脚本设置/状态
 0) 退出
 ```
 
@@ -92,8 +91,10 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
   分开显示，组内每条空一行，空组不显示标题）；YAML 用 `singbox show yaml`，
   全量 `singbox show all`。中转 outbound JSON 在启用 SS2022 时显示。
 - 修改：增删协议（先选增加/删除，增加只列未安装并提示已安装、
-  删除只列已安装；伪装站不是协议、不进增删列表，随 AnyTLS/Hy2
-  自动存在，协议行只注明「含伪装站」）、出站管理与绑定、
+  删除只列已安装且可多选编号一次删多个、不能删光全部协议；
+  伪装站不是协议、不进增删列表，随 AnyTLS/Hy2
+  自动存在，协议行只注明「含伪装站」）、出站管理
+  （添加/编辑/删除/改绑定/改名）与绑定、
   改端口/域名/前缀/凭据、
   换 Token、WARP 管理。能编号就不打关键词；无效序号提示重输。
 - `singbox doctor` 只读自检服务/端口/证书/DDNS/黄云/时钟/伪装站/
@@ -102,8 +103,11 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
   首跑，不报假警报；定时器异常或证书临期才 ⚠）；
   `singbox test-nodes` 逐个实连节点池
   报出口 IP；`singbox logs` 看日志；`singbox status` 状态摘要。
-- 更新合并检查脚本 / sing-box / nginx / acme.sh（启用 Tunnel
-  时另含 cloudflared，不选不查不更），编号多选，顺序
+- 菜单不设更新项：每次运行 `singbox` 进入菜单前自动检查
+  更新（`SINGBOX_LITE_NO_UPDATE_CHECK=1` 可跳过），全部已
+  最新只报一行，有可更新项才出对照表并编号多选确认更新。
+  合并检查脚本 / sing-box / nginx / acme.sh（启用 Tunnel
+  时另含 cloudflared，不选不查不更），顺序
   sing-box → nginx → acme.sh → cloudflared → 脚本；拒绝降级，
   失败保留旧版。cloudflared 从官方 GitHub release 下载并做
   SHA256 digest 校验，也可单独 `singbox update-cloudflared`。
@@ -166,6 +170,11 @@ Full (Strict) 并记录原值、卸载可恢复；这是 Zone 级设置）；
   server、未知字段等）须确认：交互逐项问，非交互 `--yes` 视为确认。
 - 按入站用户 `auth_user` 路由到同名出站；内网/保留地址拦截。
 - 非交互添加示例：`singbox add-outbound relay-hk /root/relay-hk.json --yes`。
+- 已存中转出站可改名：修改菜单「出站管理 → 改名」，或
+  `singbox rename-outbound <旧名> <新名> --yes`。绑定与节点
+  凭据保留，出站 tag、入站用户名（`auth_user`）与节点名
+  同步新名；重名、保留名（direct/proxy/warp/reject）拒绝。
+  已导入客户端的旧链接凭据不变仍可用，重新导入才更新显示名。
 - 节点地址用本机 IPv4/IPv6（名称带 `-v4`/`-v6`），SNI/Host 为域名，
   链式代理无 DNS 问题；CDN/Tunnel 例外用优选域名。IP 变化后
   重新导入（CDN/Tunnel 不受影响）。
@@ -239,9 +248,11 @@ singbox warp status
 ## 修改、卸载与证书
 
 - 增删协议真增删：删除即清配置/凭据/绑定/节点、无反悔，
-  重新添加全新凭据须重新导入；伪装站随 AnyTLS/Hy2 自动存在、
-  不单独增删，删 AnyTLS/Hy2 等协议不连带删伪装站/证书/DNS
-  （只在卸载或明确操作时才清）；最后一个协议只能卸载。
+  重新添加全新凭据须重新导入；删除可多选（菜单编号空格/
+  逗号分隔，或 `singbox disable hy2,cdn --yes`）一次确认
+  一个事务删完，不能删光全部协议、至少保留一个。伪装站随
+  AnyTLS/Hy2 自动存在、不单独增删，删 AnyTLS/Hy2 等协议
+  不连带删伪装站/证书/DNS（只在卸载或明确操作时才清）。
   删 CDN 节点同步删 CDN 域名 DNS 与 Origin/Cache 规则，
   但证书与证书域名保留复用；下次添加 CDN 时提示直接
   使用该证书域名（也可改用新域名）。

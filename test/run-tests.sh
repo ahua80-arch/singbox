@@ -944,22 +944,22 @@ printf '%s' "${MENU_OUT}" | grep -q '1) 查看现有节点' \
     && printf '%s' "${MENU_OUT}" | grep -q '节点池' \
     && ok "已安装菜单第一项查看现有节点" || bad "已安装菜单第一项查看现有节点"
 
-# v2.6.0 菜单首页只一行版本+协议，完整状态选 8 才显示
+# v2.6.0 菜单首页只一行版本+协议，完整状态选 7 才显示
 V260_MENU_HOME="$(printf '0\n' | menu_installed 2>&1)"
-V260_MENU_STATUS="$(printf '8\n0\n' | menu_installed 2>&1)"
+V260_MENU_STATUS="$(printf '7\n0\n' | menu_installed 2>&1)"
 if printf '%s' "${V260_MENU_HOME}" | grep -q 'singbox-lite .*，协议:' \
-    && printf '%s' "${V260_MENU_HOME}" | grep -q '8) 查看脚本设置/状态' \
+    && printf '%s' "${V260_MENU_HOME}" | grep -q '7) 查看脚本设置/状态' \
     && ! printf '%s' "${V260_MENU_HOME}" | grep -q '已装协议:' \
     && ! printf '%s' "${V260_MENU_HOME}" | grep -q '节点名前缀:'; then
     ok "v2.6.0 菜单首页只一行不刷状态"
 else bad "v2.6.0 菜单首页: ${V260_MENU_HOME}"; fi
 printf '%s' "${V260_MENU_STATUS}" | grep -q '已装协议:' \
     && printf '%s' "${V260_MENU_STATUS}" | grep -q '节点名前缀:' \
-    && ok "v2.6.0 菜单8显示完整状态汇总" || bad "v2.6.0 菜单8状态"
+    && ok "v2.6.0 菜单7显示完整状态汇总" || bad "v2.6.0 菜单7状态"
 
 # v2.6.1 子菜单提示行间空行 + 增删协议拆开（增加只列未安装并
 # 提示已安装，删除只列已安装）
-V261_PROTO="$(printf '3\n1\n1\n0\n0\n0\n' | menu_installed 2>&1)"
+V261_PROTO="$(printf '2\n1\n1\n0\n0\n0\n' | menu_installed 2>&1)"
 V261_ADD="$(printf '1\n0\n' | menu_add_remove_protocol 2>&1)"
 V261_DEL="$(printf '2\n0\n' | menu_add_remove_protocol 2>&1)"
 V261_PREFIX="$(printf '0\n' | menu_set_node_name_prefix 2>&1)"
@@ -1117,7 +1117,7 @@ TABLE2_OUT="$(print_update_table)"
     && ok "纯中转 nginx/acme 不需要跳过" || bad "纯中转 nginx/acme 状态: ${UPD_NGINX_STATE}/${UPD_ACME_STATE}"
 rm -f "${TMP}/nginx-absent"
 
-# 菜单多选只更新 nginx（脚本/sing-box 已最新夹具）
+# 自动检查多选只更新 nginx（脚本/sing-box 已最新夹具）
 cat > "${TMP}/cur-install.sh" <<EOF
 #!/usr/bin/env bash
 SCRIPT_VERSION="${SCRIPT_VERSION}"
@@ -1134,10 +1134,10 @@ chmod +x "${BIN_PATH}"
 CFG_FEATURES="reality,camo" CFG_VERSION="1.14.9"
 write_env_file
 rm -f "${NGINX_CONF}"
-MENU_UPD_OUT="$(printf '1\ny\n' | menu_update 2>&1)"
+MENU_UPD_OUT="$(printf '1\ny\n' | auto_check_updates 2>&1)"
 printf '%s' "${MENU_UPD_OUT}" | grep -q '更新完成: nginx 1.26.3-3ubuntu1' \
     && grep -q 'apt-get install -y --only-upgrade nginx libnginx-mod-stream' "${TMP}/apt.log" \
-    && ok "菜单多选更新 nginx" || bad "菜单多选更新 nginx: ${MENU_UPD_OUT}"
+    && ok "自动检查多选更新 nginx" || bad "自动检查多选更新 nginx: ${MENU_UPD_OUT}"
 export PATH="${OLD_PATH}"
 unset SINGBOX_LITE_ALLOW_FILE_UPDATE SINGBOX_LITE_UPDATE_URL SINGBOX_LITE_GITHUB_API
 
@@ -2623,9 +2623,10 @@ printf '%s' "${MENU_LOGS_OUT}" | grep -q '1) sing-box' \
 unset -f journalctl
 # 主菜单含 doctor/test-nodes/logs 入口，help 同步
 MENU_OUT="$(printf '0\n' | menu_installed 2>&1)"
-printf '%s' "${MENU_OUT}" | grep -q '5) 健康自检（doctor）' \
-    && printf '%s' "${MENU_OUT}" | grep -q '6) 节点连通性自测' \
-    && printf '%s' "${MENU_OUT}" | grep -q '7) 查看日志' \
+printf '%s' "${MENU_OUT}" | grep -q '4) 健康自检（doctor）' \
+    && printf '%s' "${MENU_OUT}" | grep -q '5) 节点连通性自测' \
+    && printf '%s' "${MENU_OUT}" | grep -q '6) 查看日志' \
+    && ! printf '%s' "${MENU_OUT}" | grep -q '2) 更新' \
     && ok "主菜单 doctor/test-nodes/logs 入口" || bad "主菜单新入口"
 HELP_OUT="$(usage)"
 # 字符串匹配不用 grep -q：大文本 pipefail 下 grep 早退 SIGPIPE 会误报
@@ -2916,7 +2917,7 @@ CFG_CDN_ORIGIN_PORT=23456; CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.com"
 CFG_CAMO_DOMAIN="www.example.com"; CFG_CDN_DOMAIN="cdn.example.com"
 CFG_TOKEN="test-token-dummy"
 write_env_file
-MENU_CANCEL_OUT="$(printf '4\n0\n0\n' | timeout 60 bash -c '
+MENU_CANCEL_OUT="$(printf '3\n0\n0\n' | timeout 60 bash -c '
     source "$1/install.sh"; set +e
     export SINGBOX_LITE_PREFIX="$2"
     menu_installed' _ "${SCRIPT_DIR}" "${SINGBOX_LITE_PREFIX}" 2>&1)"
@@ -3988,7 +3989,7 @@ if printf '%s' "${P3_TN_OUT}" | grep -q '无公网 IP 记录，跳过' \
     ok "P3 test-nodes无公网IP跳过不测127"
 else bad "P3 test-nodes无IP: ${P3_TN_OUT}"; fi
 # README/菜单同步静态检查
-for pat in '5) 健康自检（doctor）' '6) 节点连通性自测' '7) 查看日志' \
+for pat in '4) 健康自检（doctor）' '5) 节点连通性自测' '6) 查看日志' \
            '只出链接' '注册在二进制就位后' '主端口(默认 443)' \
            'add-outbound relay-hk /root/relay-hk.json --yes' \
            '入口机可启用' '80 跳转' 'DDNS/续期定时器'; do
@@ -4122,9 +4123,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.8.2"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.8.2' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.8.2" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.8.3"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.8.3' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.8.3" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -4582,7 +4583,7 @@ P1_UPD_FLAG="${SCRIPT_UPDATED}"
 eval "${P1_SAVED_UPDATE_SCRIPT}"
 SCRIPT_UPDATED=0
 if [ "${P1_UPD_FLAG}" = "1" ] \
-    && ! grep -A3 '^menu_update()' "${SCRIPT_DIR}/install.sh" | grep -q 'menu_run'; then
+    && ! grep -A3 '^auto_check_updates()' "${SCRIPT_DIR}/install.sh" | grep -q 'menu_run'; then
     ok "审查4 SCRIPT_UPDATED同shell传播无丢失"
 else
     bad "审查4 SCRIPT_UPDATED: flag=${P1_UPD_FLAG}"
@@ -6808,8 +6809,8 @@ V276_OUT="$(doctor_status_file "${DDNS_STATUS_PATH}" "DDNS 最近结果" 1 \
     singbox-lite-ddns.timer
 doctor_status_file "${RENEW_STATUS_PATH}" "续期最近结果" 1 \
     singbox-lite-renew.timer 1)"
-if printf '%s' "${V276_OUT}" | grep -q '✓ DDNS 最近结果：暂无记录（定时器尚未首跑' \
-    && printf '%s' "${V276_OUT}" | grep -q '⚠ 续期最近结果：暂无记录，且证书剩余'; then
+if grep -q '✓ DDNS 最近结果：暂无记录（定时器尚未首跑' <<<"${V276_OUT}" \
+    && grep -q '⚠ 续期最近结果：暂无记录，且证书剩余' <<<"${V276_OUT}"; then
     ok "v2.7.6 doctor证书临期续期暂无记录⚠"
 else bad "v2.7.6 doctor临期⚠: ${V276_OUT}"; fi
 # 定时器异常：暂无记录 ⚠（证书充足也不掩盖）
@@ -7412,6 +7413,188 @@ if grep -q '5) tunnel' "${SCRIPT_DIR}/install.sh" \
     ok "v2.8.0 安装/增删列表与CLI接入Tunnel"
 else bad "v2.8.0 静态接入断言"; fi
 CFG_NODE_NAME_PREFIX=""
+
+# ---- v2.8.3 已存中转出站改名 ----
+OUTBOUNDS_DIR="${ETC_DIR}/outbounds"; CREDENTIALS_DIR="${ETC_DIR}/credentials"
+mkdir -p "${OUTBOUNDS_DIR}" "${CREDENTIALS_DIR}"
+systemctl() { return 0; }
+ASSUME_YES=1
+cat > "${TMP}/fake-sing-box-rename" <<'STUB'
+#!/bin/sh
+if [ "$1" = "check" ] && [ -f "${FAIL_FLAG:-/nonexistent}" ]; then exit 1; fi
+if [ "$1" = "generate" ] && [ "$2" = "uuid" ]; then
+    cat /proc/sys/kernel/random/uuid; exit 0
+fi
+exit 0
+STUB
+chmod +x "${TMP}/fake-sing-box-rename"
+BIN_PATH="${TMP}/fake-sing-box-rename"
+CFG_FEATURES="reality,anytls,hy2,cdn,camo"
+CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.com"
+CFG_CAMO_DOMAIN="www.example.com"; CFG_CDN_DOMAIN="cdn.example.com"
+CFG_CDN_PATH="/cdnsecret"; CFG_CDN_ORIGIN_PORT=52434
+CFG_REALITY_TARGET="www.debian.org"; CFG_PUBLIC_IPV4="203.0.113.10"
+CFG_PUBLIC_IPV6=""; CFG_NODE_NAME_PREFIX="hk1"
+CFG_PORT=443; CFG_ANYTLS_PORT=8443
+gen_credentials direct all
+write_env_file
+cmd_add_outbound relay-old "${TMP}/jp.json" "reality,anytls" >/dev/null
+V283_UUID="$(cred_field relay-old uuid)"
+V283_PW="$(cred_field relay-old anytls_password)"
+cmd_rename_outbound relay-old relay-new >"${TMP}/v283-rename.log" 2>&1
+if [ ! -e "${OUTBOUNDS_DIR}/relay-old.json" ] \
+    && [ ! -e "${CREDENTIALS_DIR}/relay-old.json" ] \
+    && [ "$(jq -r '.tag' "${OUTBOUNDS_DIR}/relay-new.json")" = "relay-new" ] \
+    && [ "$(jq -r '.server' "${OUTBOUNDS_DIR}/relay-new.json")" = "relay-jp.example.net" ] \
+    && [ "$(stat -c '%a' "${OUTBOUNDS_DIR}/relay-new.json")" = "600" ] \
+    && [ "$(stat -c '%a' "${CREDENTIALS_DIR}/relay-new.json")" = "600" ] \
+    && [ "$(cred_field relay-new uuid)" = "${V283_UUID}" ] \
+    && [ "$(cred_field relay-new anytls_password)" = "${V283_PW}" ] \
+    && [ "$(outbound_bindings relay-new)" = "reality,anytls" ]; then
+    ok "v2.8.3 改名同步文件/tag且绑定凭据保留"
+else bad "v2.8.3 改名: $(cat "${TMP}/v283-rename.log")"; fi
+write_singbox_config "${TMP}/config-v283.json"
+python3 - "${TMP}/config-v283.json" <<'PYEOF' && ok "v2.8.3 改名同步入站用户名/auth_user/outbound tag" || bad "v2.8.3 配置同步"
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+users = [u["name"] for i in cfg["inbounds"] for u in i.get("users", [])]
+assert "relay-new" in users and "relay-old" not in users, users
+assert any(r.get("auth_user") == ["relay-new"] and r.get("outbound") == "relay-new"
+           for r in cfg["route"]["rules"]), cfg["route"]["rules"]
+assert not any(r.get("auth_user") == ["relay-old"] for r in cfg["route"]["rules"])
+tags = [o["tag"] for o in cfg["outbounds"]]
+assert "relay-new" in tags and "relay-old" not in tags, tags
+PYEOF
+V283_INFO="$(print_client_info)"
+if printf '%s' "${V283_INFO}" | grep -q '#hk1-AnyTLS-relay-new-v4' \
+    && ! printf '%s' "${V283_INFO}" | grep -q 'relay-old' \
+    && grep -q 'relay-new' "${NODES_PATH}" \
+    && ! grep -q 'relay-old' "${NODES_PATH}"; then
+    ok "v2.8.3 改名同步节点名与nodes.txt"
+else bad "v2.8.3 节点名同步"; fi
+# 零绑定仅存储出站也可改名，仍不进节点池/配置
+cmd_add_outbound relay-store-old "${TMP}/jp.json" none >/dev/null
+cmd_rename_outbound relay-store-old relay-store-new >/dev/null
+write_singbox_config "${TMP}/config-v283-store.json"
+V283_INFO="$(print_client_info)"
+if [ -z "$(outbound_bindings relay-store-new)" ] \
+    && [ "$(bindings_display relay-store-new)" = "未绑定（仅存储）" ] \
+    && ! grep -q 'relay-store-new' "${TMP}/config-v283-store.json" \
+    && printf '%s' "${V283_INFO}" | grep -q 'relay-store-new -> 未绑定（仅存储）' \
+    && ! printf '%s' "${V283_INFO}" | grep -q 'AnyTLS-relay-store-new'; then
+    ok "v2.8.3 零绑定出站改名仍仅存储"
+else bad "v2.8.3 零绑定改名"; fi
+# 重名（含仅剩凭据文件的孤儿名）拒绝且原出站不动
+cmd_add_outbound relay-taken "${TMP}/jp.json" none >/dev/null
+printf '{"bindings":"anytls"}\n' > "${CREDENTIALS_DIR}/relay-orphan.json"
+V283_DUP_OK=1
+for V283_TARGET in relay-taken relay-orphan; do
+    if (cmd_rename_outbound relay-new "${V283_TARGET}") \
+            >"${TMP}/v283-dup.log" 2>&1; then
+        V283_DUP_OK=0
+    fi
+    grep -q '已存在，请改名' "${TMP}/v283-dup.log" || V283_DUP_OK=0
+done
+rm -f "${CREDENTIALS_DIR}/relay-orphan.json"
+if [ "${V283_DUP_OK}" = "1" ] \
+    && [ -f "${OUTBOUNDS_DIR}/relay-new.json" ] \
+    && [ "$(cred_field relay-new anytls_password)" = "${V283_PW}" ] \
+    && [ -f "${OUTBOUNDS_DIR}/relay-taken.json" ]; then
+    ok "v2.8.3 改名重名拒绝且原出站不动"
+else bad "v2.8.3 重名拒绝"; fi
+# 同名/保留名/非法名、direct 与不存在的旧名拒绝
+V283_BAD_OK=1
+for V283_TARGET in relay-new direct proxy warp reject 'bad/name' '-bad'; do
+    (cmd_rename_outbound relay-new "${V283_TARGET}") >/dev/null 2>&1 \
+        && V283_BAD_OK=0
+done
+(cmd_rename_outbound direct relay-direct-new) >/dev/null 2>&1 && V283_BAD_OK=0
+(cmd_rename_outbound relay-missing relay-x) >/dev/null 2>&1 && V283_BAD_OK=0
+if [ "${V283_BAD_OK}" = "1" ] \
+    && [ -f "${OUTBOUNDS_DIR}/relay-new.json" ] \
+    && [ ! -e "${OUTBOUNDS_DIR}/relay-x.json" ]; then
+    ok "v2.8.3 改名同名/保留/非法/direct/不存在拒绝"
+else bad "v2.8.3 非法改名拒绝"; fi
+# 改名中途校验失败回滚：旧名文件/凭据恢复，新名无残留
+export FAIL_FLAG="${TMP}/fail-flag"
+touch "${FAIL_FLAG}"
+V283_STUB_FAILS=0
+"${BIN_PATH}" check -c /dev/null >/dev/null 2>&1 || V283_STUB_FAILS=1
+if [ "${V283_STUB_FAILS}" != "1" ]; then
+    bad "v2.8.3 改名回滚夹具check应失败"
+elif (cmd_rename_outbound relay-new relay-rolled) >"${TMP}/v283-roll.log" 2>&1; then
+    bad "v2.8.3 改名check失败应报错"
+else
+    ok "v2.8.3 改名check失败报错"
+fi
+rm -f "${FAIL_FLAG}"
+if [ -f "${OUTBOUNDS_DIR}/relay-new.json" ] \
+    && [ "$(cred_field relay-new anytls_password)" = "${V283_PW}" ] \
+    && [ ! -e "${OUTBOUNDS_DIR}/relay-rolled.json" ] \
+    && [ ! -e "${CREDENTIALS_DIR}/relay-rolled.json" ]; then
+    ok "v2.8.3 改名失败回滚旧名无残留"
+else bad "v2.8.3 改名回滚: outbounds=$(ls "${OUTBOUNDS_DIR}" 2>/dev/null | tr '\n' ' ') credentials=$(ls "${CREDENTIALS_DIR}" 2>/dev/null | tr '\n' ' ') pw_same=$([ "$(cred_field relay-new anytls_password)" = "${V283_PW}" ] && printf yes || printf no) log=$(tail -n 5 "${TMP}/v283-roll.log" | tr '\n' '|') armed=${INSTALL_ARMED}/${INSTALL_OK} tmpdir=${TMP_DIR} backup=${CHANGE_BACKUP} snap=$(ls "${TMP_DIR}/change-backup/etc/outbounds" 2>/dev/null | tr '\n' ' ') etcld=$(ls -ld "${ETC_DIR}" "${OUTBOUNDS_DIR}" 2>/dev/null | tr '\n' '|')"; fi
+# 菜单改名：重名提示重输，改对后确认执行
+V283_MENU_OUT="$(printf '2\n5\nrelay-store-new\nrelay-taken\nrelay-store-renamed\n0\n' \
+    | menu_modify 2>&1)"
+if printf '%s' "${V283_MENU_OUT}" | grep -q '5) 改名（仅中转出站）' \
+    && printf '%s' "${V283_MENU_OUT}" | grep -q '出站名 relay-taken 已存在，请改名' \
+    && [ -f "${OUTBOUNDS_DIR}/relay-store-renamed.json" ] \
+    && [ ! -e "${OUTBOUNDS_DIR}/relay-store-new.json" ]; then
+    ok "v2.8.3 出站管理菜单改名重名重输"
+else bad "v2.8.3 菜单改名: ${V283_MENU_OUT}"; fi
+# CLI 接入：usage/dispatch/菜单文案，缺参 与无关参数拒绝
+if grep -q 'rename-outbound <旧名> <新名>' "${SCRIPT_DIR}/install.sh" \
+    && grep -q 'rename-outbound) cmd_rename_outbound' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '出站管理（添加多条/编辑/删除/改绑定/改名）' "${SCRIPT_DIR}/install.sh" \
+    && grep -q 'rename-outbound <旧名> <新名>' "${SCRIPT_DIR}/README.md" \
+    && ! (main rename-outbound relay-new) >/dev/null 2>&1 \
+    && ! (main rename-outbound relay-new relay-x --bind anytls) >/dev/null 2>&1; then
+    ok "v2.8.3 rename-outbound CLI/菜单/README接入"
+else bad "v2.8.3 CLI接入"; fi
+
+
+# ---- v2.8.3 删除协议多选 + 运行 singbox 自动检查更新 ----
+# 当前 reality,anytls,hy2,cdn,camo（改名段状态）；删光全部拒绝且不动
+if (ASSUME_YES=1 cmd_disable reality,anytls,hy2,cdn) >"${TMP}/v283-delall.log" 2>&1; then
+    bad "v2.8.3 删除全部协议应拒绝"
+elif grep -q '不能删除全部协议' "${TMP}/v283-delall.log" \
+    && feature_enabled hy2 && feature_enabled cdn; then
+    ok "v2.8.3 多选删除全部协议拒绝且不动"
+else bad "v2.8.3 删全部: $(cat "${TMP}/v283-delall.log")"; fi
+# 一次多选删 hy2+cdn：一个事务，凭据/绑定清，CDN 证书域名保留
+ASSUME_YES=1 cmd_disable hy2,cdn >"${TMP}/v283-del2.log" 2>&1
+read_env_file
+V283_DEL_INFO="$(print_client_info)"
+if [ "${CFG_FEATURES}" = "reality,anytls,camo" ] \
+    && [ -z "$(cred_field direct hy2_password)" ] \
+    && [ -z "$(cred_field direct cdn_uuid)" ] \
+    && [ "$(outbound_bindings relay-new)" = "reality,anytls" ] \
+    && [ "${CFG_CDN_RETAINED}" = "1" ] && [ -z "${CFG_CDN_PATH}" ] \
+    && ! printf '%s' "${V283_DEL_INFO}" | grep -q 'Hy2-relay-new\|CDN-relay-new'; then
+    ok "v2.8.3 多选删除hy2+cdn一次删完保留CDN证书域名"
+else bad "v2.8.3 多选删除: ${CFG_FEATURES} $(cat "${TMP}/v283-del2.log")"; fi
+# 菜单删除多选：非法编号重输、选满全部重选、最后单选删 anytls
+V283_MENU_DEL="$(printf '2\n9\n1 2\n2\n' | menu_add_remove_protocol 2>&1)"
+read_env_file
+if printf '%s' "${V283_MENU_DEL}" | grep -q '可多选' \
+    && printf '%s' "${V283_MENU_DEL}" | grep -q '输入不合法' \
+    && printf '%s' "${V283_MENU_DEL}" | grep -q '不能删除全部协议，至少保留一个' \
+    && [ "${CFG_FEATURES}" = "reality,camo" ] \
+    && [ -z "$(cred_field direct anytls_password)" ]; then
+    ok "v2.8.3 菜单删除多选非法/删光重选后删除"
+else bad "v2.8.3 菜单删除多选: ${CFG_FEATURES} ${V283_MENU_DEL}"; fi
+# 菜单无更新项、入口自动检查；跳过开关与 README/usage 同步
+if ! grep -q '^menu_update()' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '^auto_check_updates()' "${SCRIPT_DIR}/install.sh" \
+    && grep -A8 '^menu_installed()' "${SCRIPT_DIR}/install.sh" | grep -q 'auto_check_updates' \
+    && grep -q 'SINGBOX_LITE_NO_UPDATE_CHECK' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '每次运行 `singbox` 进入菜单前自动检查' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'disable <功能>\[,<功能>...\]' "${SCRIPT_DIR}/install.sh" \
+    && [ -z "$(SINGBOX_LITE_NO_UPDATE_CHECK=1 auto_check_updates)" ]; then
+    ok "v2.8.3 菜单删更新项改入口自动检查可跳过"
+else bad "v2.8.3 自动检查更新接入"; fi
+
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]

@@ -37,7 +37,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.8.2"
+SCRIPT_VERSION="2.8.3"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -12503,6 +12503,84 @@ cmd_edit_outbound() {
     print_client_info
 }
 
+outbound_rename_error() {
+    # $1 旧名 $2 新名。改名校验（菜单重输与 CLI 共用）：只输出
+    # 错误原因并返回 1，通过返回 0。重名含仅剩凭据文件的孤儿
+    # 名字，避免改名覆盖掉另一条出站的凭据/绑定。
+    local old_name="$1" new_name="$2"
+    if [ "${old_name}" = "direct" ]; then
+        printf 'direct 是内置出站，不能改名。'
+        return 1
+    fi
+    if ! validate_outbound_name "${old_name}"; then
+        printf '出站名字不合法: %s（1-32 位字母/数字/连字符/下划线，不能是 direct）。' "${old_name}"
+        return 1
+    fi
+    if [ ! -f "${OUTBOUNDS_DIR}/${old_name}.json" ]; then
+        printf '没有名为 %s 的中转出站。list-outbounds 查看。' "${old_name}"
+        return 1
+    fi
+    if [ "${new_name}" = "${old_name}" ]; then
+        printf '新出站名与当前相同: %s，请换一个名字。' "${new_name}"
+        return 1
+    fi
+    if ! validate_outbound_name "${new_name}"; then
+        printf '新出站名字不合法: %s（1-32 位字母/数字/连字符/下划线，不能是 direct/proxy/warp/reject）。' "${new_name}"
+        return 1
+    fi
+    if outbound_name_taken "${new_name}" \
+        || [ -f "${CREDENTIALS_DIR}/${new_name}.json" ]; then
+        printf '出站名 %s 已存在，请改名。' "${new_name}"
+        return 1
+    fi
+    return 0
+}
+
+cmd_rename_outbound() {
+    require_installed
+    local old_name="${1:-}" new_name="${2:-}" rename_err=""
+    [ -n "${old_name}" ] && [ -n "${new_name}" ] \
+        || die "用法: $0 rename-outbound <旧名> <新名>（仅中转出站；绑定与节点凭据保留，节点名同步更新）"
+    if ! rename_err="$(outbound_rename_error "${old_name}" "${new_name}")"; then
+        die "${rename_err}"
+    fi
+    # 先把改 tag 后的出站 JSON 备好并校验凭据文件可解析，
+    # 文件损坏在确认/事务前就报错，不动现有出站。
+    make_tmp
+    local renamed_json="${TMP_DIR}/rename-outbound.json"
+    jq --arg tag "${new_name}" '.tag = $tag' \
+        "${OUTBOUNDS_DIR}/${old_name}.json" > "${renamed_json}" \
+        || die "出站 ${old_name} 文件损坏（不是合法 JSON），已取消改名，未做改动。"
+    if [ -f "${CREDENTIALS_DIR}/${old_name}.json" ] \
+        && ! jq -e 'type == "object"' \
+            "${CREDENTIALS_DIR}/${old_name}.json" >/dev/null 2>&1; then
+        die "出站 ${old_name} 凭据文件损坏（不是合法 JSON 对象），已取消改名，未做改动。"
+    fi
+    log "将把中转出站 ${old_name} 改名为 ${new_name}（绑定 $(bindings_display "${old_name}")）"
+    confirm "确认改名？（绑定与节点凭据保留，只换出站名/节点名；已导入客户端的旧链接凭据不变仍可用，重新导入才更新显示名）" || return 1
+    begin_change
+    install_traps
+    mkdir -p "${OUTBOUNDS_DIR}" "${CREDENTIALS_DIR}"
+    # 出站文件换名并同步 tag（sing-box outbound/endpoint tag、
+    # 入站用户名 auth_user、路由与节点名都由名字生成，配置与
+    # nodes.txt 在 finish_change 里按新名重生成）；凭据文件
+    # 整体改名，绑定与各协议凭据原样保留。凭据文件缺失的
+    # 存量出站按零绑定补建，不凭空生成节点。
+    install -m 0600 "${renamed_json}" "${OUTBOUNDS_DIR}/${new_name}.json"
+    if [ -f "${CREDENTIALS_DIR}/${old_name}.json" ]; then
+        mv "${CREDENTIALS_DIR}/${old_name}.json" \
+            "${CREDENTIALS_DIR}/${new_name}.json"
+        chmod 600 "${CREDENTIALS_DIR}/${new_name}.json"
+    else
+        gen_credentials "${new_name}" none
+    fi
+    rm -f "${OUTBOUNDS_DIR}/${old_name}.json"
+    finish_change
+    log "中转出站已改名: ${old_name} -> ${new_name}，绑定: $(bindings_display "${new_name}")"
+    warn_if_node_pool_empty
+    print_client_info
+}
+
 cmd_set_binding() {
     require_installed
     local name="${1:-}" bindings="" bindings_given=0
@@ -13154,59 +13232,104 @@ cmd_disable() {
     # （全新凭据/新节点，客户端须重新导入）。伪装站是 TLS
     # 基础：删 anytls/hy2 等协议不连带删伪装站/证书/DNS，
     # 只在卸载或明确 disable camo 时才清。
+    # 多选：$1 可为逗号分隔列表（如 reality,anytls），一次
+    # 确认、一个事务删完；不能删光全部协议。
     require_installed
-    local feature="${1:-}"
-    [ -n "${feature}" ] || die "用法: $0 disable <reality|anytls|hy2|cdn|tunnel|ss2022|camo>（真删除，无反悔）"
-    feature="$(printf '%s' "${feature}" | tr 'A-Z' 'a-z')"
-    case "${feature}" in
-        reality|anytls|hy2|cdn|tunnel|ss2022|camo) ;;
-        *) die "未知功能: ${feature}（可选 reality/anytls/hy2/cdn/tunnel/ss2022/camo）。" ;;
-    esac
-    feature_enabled "${feature}" \
-        || die "功能 ${feature} 当前未启用（已删除或从未添加）。当前功能: ${CFG_FEATURES}"
-    if [ "${feature}" = "camo" ] \
-        && { feature_enabled anytls || feature_enabled hy2; }; then
-        die "anytls/hy2 的 TLS 用伪装域名，不能单独删除 camo。先删除 anytls 与 hy2，或用 uninstall。"
-    fi
-    local remaining
-    remaining="$(printf '%s' ",${CFG_FEATURES}," \
-        | sed "s/,${feature},/,/; s/^,//; s/,$//")"
-    local has_proto=0 f
+    local input="${1:-}"
+    [ -n "${input}" ] || die "用法: $0 disable <reality|anytls|hy2|cdn|tunnel|ss2022|camo>[,<功能>...]（真删除，无反悔；可多选逗号分隔）"
+    input="$(printf '%s' "${input}" | tr 'A-Z' 'a-z' | tr -d '[:space:]')"
+    local requested=() features=() feature f
+    local IFS=','
+    for f in ${input}; do
+        [ -n "${f}" ] || continue
+        case "${f}" in
+            reality|anytls|hy2|cdn|tunnel|ss2022|camo) ;;
+            *) die "未知功能: ${f}（可选 reality/anytls/hy2/cdn/tunnel/ss2022/camo）。" ;;
+        esac
+        case " ${requested[*]:-} " in
+            *" ${f} "*) ;;
+            *) requested+=("${f}") ;;
+        esac
+    done
+    unset IFS
+    [ "${#requested[@]}" -gt 0 ] \
+        || die "用法: $0 disable <功能>[,<功能>...]（真删除，无反悔；可多选逗号分隔）"
+    # 按固定顺序处理（cdn 在 camo 前：删 CDN 保留证书域名后
+    # 再清 camo，主域名才不会被误清）。
+    for f in reality anytls hy2 cdn tunnel ss2022 camo; do
+        case " ${requested[*]} " in
+            *" ${f} "*) features+=("${f}") ;;
+        esac
+    done
+    local deleted_display=""
+    for feature in "${features[@]}"; do
+        feature_enabled "${feature}" \
+            || die "功能 ${feature} 当前未启用（已删除或从未添加）。当前功能: ${CFG_FEATURES}"
+        deleted_display="${deleted_display:+${deleted_display},}${feature}"
+    done
+    local remaining="" has_proto=0
+    for f in reality anytls hy2 cdn tunnel ss2022 camo; do
+        if feature_enabled "${f}"; then
+            case ",${deleted_display}," in
+                *",${f},"*) ;;
+                *) remaining="${remaining:+${remaining},}${f}" ;;
+            esac
+        fi
+    done
     for f in ${PROTOCOL_FEATURES}; do
         case ",${remaining}," in *",${f},"*) has_proto=1 ;; esac
     done
     [ "${has_proto}" -eq 1 ] \
-        || die "不能删除最后一个协议（只剩伪装站不算）。要全部移除请用 uninstall。"
+        || die "不能删除全部协议（只剩伪装站不算，至少保留一个协议）。要全部移除请用 uninstall。"
+    case ",${deleted_display}," in
+        *",camo,"*)
+            case ",${remaining}," in
+                *",anytls,"*|*",hy2,"*)
+                    die "anytls/hy2 的 TLS 用伪装域名，不能单独删除 camo。先删除 anytls 与 hy2（可与 camo 一起多选删除），或用 uninstall。" ;;
+            esac
+            ;;
+    esac
     # 删除前捕获 Cloudflare 清理信息（域名/zone/SSL 恢复口径）：
-    # cdn 删其 DNS+Origin/Cache 规则；camo 删其 DNS；
-    # 删后该 zone 不再有橙云域名时恢复 SSL 原值。
-    local del_domain="" del_zone="" restore_main_ssl=0 restore_camo_ssl=0
-    case "${feature}" in
-        cdn)
-            # 删 CDN 节点同步删 CDN 域名 DNS + Origin/Cache
-            # 规则；证书与证书域名保留复用（见 purge_feature_state）。
-            # 主 zone 删后不再有橙云域名时恢复 SSL 原值：伪装
-            # 同 zone 且橙云时仍需要 Strict，不恢复。
-            del_domain="${CFG_CDN_DOMAIN}"
-            del_zone="${CFG_ZONE}"
-            if separate_camo_zone_retained; then
-                restore_main_ssl=1
-            elif ! feature_enabled camo \
-                || [ "$(domain_proxied)" != "true" ]; then
-                restore_main_ssl=1
+    # cdn 删其 DNS+Origin/Cache 规则；tunnel 删 CNAME+隧道；
+    # camo 删其 DNS；删后该 zone 不再有橙云域名时恢复 SSL 原值。
+    local del_features=() del_domains=() del_zones=()
+    for feature in "${features[@]}"; do
+        case "${feature}" in
+            cdn)
+                del_features+=(cdn); del_domains+=("${CFG_CDN_DOMAIN}")
+                del_zones+=("${CFG_ZONE}") ;;
+            tunnel)
+                del_features+=(tunnel); del_domains+=("${CFG_TUNNEL_DOMAIN}")
+                del_zones+=("${CFG_TUNNEL_ZONE:-${CFG_CAMO_ZONE:-${CFG_ZONE}}}") ;;
+            camo)
+                del_features+=(camo); del_domains+=("${CFG_CAMO_DOMAIN}")
+                if separate_camo_zone_retained; then
+                    del_zones+=("${CFG_CAMO_ZONE}")
+                else
+                    del_zones+=("${CFG_ZONE}")
+                fi
+                ;;
+        esac
+    done
+    local restore_main_ssl=0 restore_camo_ssl=0 main_proxied_remaining=0
+    case ",${remaining}," in *",cdn,"*) main_proxied_remaining=1 ;; esac
+    case ",${remaining}," in
+        *",camo,"*)
+            if ! separate_camo_zone_retained \
+                && [ "$(domain_proxied)" = "true" ]; then
+                main_proxied_remaining=1
             fi
             ;;
-        tunnel)
-            del_domain="${CFG_TUNNEL_DOMAIN}"
-            del_zone="${CFG_TUNNEL_ZONE:-${CFG_CAMO_ZONE:-${CFG_ZONE}}}"
-            ;;
-        camo)
-            del_domain="${CFG_CAMO_DOMAIN}"
+    esac
+    case ",${deleted_display}," in
+        *",cdn,"*) [ "${main_proxied_remaining}" -eq 0 ] && restore_main_ssl=1 ;;
+    esac
+    case ",${deleted_display}," in
+        *",camo,"*)
             if separate_camo_zone_retained; then
-                del_zone="${CFG_CAMO_ZONE}"; restore_camo_ssl=1
-            else
-                del_zone="${CFG_ZONE}"
-                feature_enabled cdn || restore_main_ssl=1
+                restore_camo_ssl=1
+            elif [ "${main_proxied_remaining}" -eq 0 ]; then
+                restore_main_ssl=1
             fi
             ;;
     esac
@@ -13216,41 +13339,69 @@ cmd_disable() {
     # 注册 acme；分主域名删其一时剩余组仍精确，只 cleanup
     # 并删被删组的证书文件；删到无证书功能时清理全部注册
     # 与证书文件（证书备份池保留，避免重复签发计 LE 限流）。
-    local old_groups new_groups saved_features need_cert_fix=0
+    # 删 CDN 时证书域名保留，证书组按保留口径算。
+    local old_groups new_groups saved_features saved_retained need_cert_fix=0
     old_groups="$(cert_groups)"
     saved_features="${CFG_FEATURES}"
+    saved_retained="${CFG_CDN_RETAINED:-0}"
     CFG_FEATURES="$(normalize_features "${remaining}")"
-    [ "${feature}" = "cdn" ] && CFG_CDN_RETAINED=1
+    case ",${deleted_display}," in *",cdn,"*) CFG_CDN_RETAINED=1 ;; esac
     new_groups="$(cert_groups)"
-    [ "${feature}" = "cdn" ] && CFG_CDN_RETAINED=0
     if [ "${old_groups}" != "${new_groups}" ] && needs_cf_cert \
         && { cert_reissue_needed || cert_acme_registration_stale; }; then
         need_cert_fix=1
     fi
     CFG_FEATURES="${saved_features}"
+    CFG_CDN_RETAINED="${saved_retained}"
     local cert_note="不涉及证书"
     if [ "${need_cert_fix}" -eq 1 ]; then
         cert_note="剩余域名证书将重签或复用备份精确证书并重新注册续期（可能计入 Let's Encrypt 限流）"
     elif [ "${old_groups}" != "${new_groups}" ]; then
         cert_note="被删功能的证书文件清理（证书备份池保留）"
     fi
-    local cf_note="" retain_note=""
-    [ -n "${del_domain}" ] && cf_note="；删除 DNS 记录 ${del_domain}$([ "${feature}" = "cdn" ] && printf ' 与 Origin/Cache 规则')$([ "${feature}" = "tunnel" ] && printf ' 与 Cloudflare Tunnel %s（cloudflared/token 一并删）' "${CFG_TUNNEL_NAME}")"
-    case "${feature}" in
-        anytls|hy2)
-            feature_enabled camo \
-                && retain_note="；伪装站/证书/DNS 保留不连带删除" ;;
-        cdn)
-            retain_note="；证书与证书域名 ${CFG_CDN_DOMAIN} 保留复用，下次添加 CDN 时提示直接使用" ;;
+    local cf_note="" retain_note="" i
+    for i in "${!del_features[@]}"; do
+        [ -n "${del_domains[${i}]}" ] || continue
+        cf_note="${cf_note}；删除 DNS 记录 ${del_domains[${i}]}"
+        [ "${del_features[${i}]}" = "cdn" ] \
+            && cf_note="${cf_note} 与 Origin/Cache 规则"
+        [ "${del_features[${i}]}" = "tunnel" ] \
+            && cf_note="${cf_note} 与 Cloudflare Tunnel ${CFG_TUNNEL_NAME}（cloudflared/token 一并删）"
+    done
+    case ",${deleted_display}," in
+        *",anytls,"*|*",hy2,"*)
+            case ",${remaining}," in
+                *",camo,"*) retain_note="${retain_note}；伪装站/证书/DNS 保留不连带删除" ;;
+            esac
+            ;;
     esac
-    confirm "确认彻底删除功能 ${feature}？（其配置/凭据/绑定/节点全部删除、无反悔，重新添加是全新凭据、客户端须重新导入${cf_note}${retain_note}；${cert_note}）" || return 1
+    case ",${deleted_display}," in
+        *",cdn,"*)
+            retain_note="${retain_note}；证书与证书域名 ${CFG_CDN_DOMAIN} 保留复用，下次添加 CDN 时提示直接使用" ;;
+    esac
+    confirm "确认彻底删除功能 ${deleted_display}？（其配置/凭据/绑定/节点全部删除、无反悔，重新添加是全新凭据、客户端须重新导入${cf_note}${retain_note}；${cert_note}）" || return 1
     begin_change
     install_traps
     CFG_FEATURES="$(normalize_features "${remaining}")"
-    delete_feature_cf_cleanup "${feature}" "${del_domain}" "${del_zone}" \
-        "${restore_main_ssl}" "${restore_camo_ssl}"
-    purge_feature_credentials "${feature}"
-    purge_feature_state "${feature}"
+    # SSL 恢复只随 cdn/camo 的清理做一次（成功后标记清零，
+    # 第二项自动跳过；失败才会在下一项重试）。
+    for i in "${!del_features[@]}"; do
+        case "${del_features[${i}]}" in
+            cdn|camo)
+                delete_feature_cf_cleanup "${del_features[${i}]}" \
+                    "${del_domains[${i}]}" "${del_zones[${i}]}" \
+                    "${restore_main_ssl}" "${restore_camo_ssl}" ;;
+            *)
+                delete_feature_cf_cleanup "${del_features[${i}]}" \
+                    "${del_domains[${i}]}" "${del_zones[${i}]}" 0 0 ;;
+        esac
+    done
+    for feature in "${features[@]}"; do
+        purge_feature_credentials "${feature}"
+    done
+    for feature in "${features[@]}"; do
+        purge_feature_state "${feature}"
+    done
     if [ "${need_cert_fix}" -eq 1 ]; then
         ensure_acme
         issue_certs
@@ -13268,7 +13419,7 @@ EOF_KEEP
     case "${keep_certs}" in *" ${CERT_PATH} "*) ;; *) rm -f "${CERT_PATH}" "${KEY_PATH}" ;; esac
     case "${keep_certs}" in *" ${CAMO_CERT_PATH} "*) ;; *) rm -f "${CAMO_CERT_PATH}" "${CAMO_KEY_PATH}" ;; esac
     finish_change
-    log "功能 ${feature} 已彻底删除。当前功能: ${CFG_FEATURES}（配置/凭据/绑定/节点已清；重新添加用 enable，将生成全新凭据）"
+    log "功能 ${deleted_display} 已彻底删除。当前功能: ${CFG_FEATURES}（配置/凭据/绑定/节点已清；重新添加用 enable，将生成全新凭据）"
     print_client_info
 }
 
@@ -14229,7 +14380,7 @@ cmd_check_update() {
     check_updates
     print_update_table
     if [ "${#UPD_SELECTABLE[@]}" -gt 0 ]; then
-        log "有可更新项。运行 singbox 选「更新」多选更新，或: $0 update --all --yes（全部）/ update（sing-box）/ update-nginx / update-acme / update-cloudflared / update-script"
+        log "有可更新项。运行 singbox 会自动检查并提示多选更新，或: $0 update --all --yes（全部）/ update（sing-box）/ update-nginx / update-acme / update-cloudflared / update-script"
     else
         log "没有可更新项（检查失败的项见上表，可稍后重试）。"
     fi
@@ -15340,16 +15491,30 @@ menu_run() {
     return 0
 }
 
-menu_update() {
-    # 只读检查与执行时持锁，选编号等待输入时释放。
-    acquire_lock return || return 0
-    check_updates
-    release_lock
-    print_update_table
-    if [ "${#UPD_SELECTABLE[@]}" -eq 0 ]; then
-        log "全部已最新（或检查失败，见上表），无需更新。"
+auto_check_updates() {
+    # 每次运行 singbox 进入已安装菜单前自动检查更新（菜单里
+    # 不再单设「更新」项）：只读检查与执行时持锁，选编号等待
+    # 输入时释放。全部已最新只报一行；有可更新项才出对照表
+    # 并多选确认更新；检查失败不阻断进菜单。
+    # SINGBOX_LITE_NO_UPDATE_CHECK=1 可跳过自动检查。
+    [ "${SINGBOX_LITE_NO_UPDATE_CHECK:-0}" = "1" ] && return 0
+    log "自动检查更新..."
+    if ! acquire_lock return; then
+        log "有其他操作进行中，跳过自动更新检查。"
         return 0
     fi
+    check_updates
+    release_lock
+    if [ "${#UPD_SELECTABLE[@]}" -eq 0 ]; then
+        case " ${UPD_SCRIPT_STATE} ${UPD_SINGBOX_STATE} ${UPD_NGINX_STATE} ${UPD_ACME_STATE} ${UPD_CLOUDFLARED_STATE} " in
+            *" failed "*)
+                warn "自动更新检查完成：没有可更新项（部分检查失败，可稍后运行 singbox check-update 重试）。" ;;
+            *)
+                log "自动检查更新：全部已最新。" ;;
+        esac
+        return 0
+    fi
+    print_update_table
     local answer="" selection="" num items="" names="" item
     while :; do
         printf '输入要更新的编号（空格/逗号分隔多选，a=全部，0/回车=取消）: '
@@ -15373,7 +15538,6 @@ menu_update() {
     release_lock
     read_env_file soft 2>/dev/null || true
 }
-
 
 menu_protocol_label() {
     case "$1" in
@@ -15430,23 +15594,66 @@ menu_add_remove_protocol() {
         printf '  %d) %s\n\n' "$((i + 1))" "$(menu_protocol_label "${listed[${i}]}")"
     done
     printf '  0) 返回\n\n'
-    printf '输入编号: '
-    prompt_read answer || return 0
-    answer="$(printf '%s' "${answer}" | tr -d '[:space:]')"
-    case "${answer}" in
-        0|'') return 0 ;;
-        *[!0-9]*) printf '请输入列表编号。\n\n'; return 0 ;;
-    esac
-    if [ "$((10#${answer}))" -lt 1 ] || [ "$((10#${answer}))" -gt "${#listed[@]}" ]; then
-        printf '编号超出范围（1-%d）。\n\n' "${#listed[@]}"
+    if [ "${mode}" = "1" ]; then
+        printf '输入编号: '
+        prompt_read answer || return 0
+        answer="$(printf '%s' "${answer}" | tr -d '[:space:]')"
+        case "${answer}" in
+            0|'') return 0 ;;
+            *[!0-9]*) printf '请输入列表编号。\n\n'; return 0 ;;
+        esac
+        if [ "$((10#${answer}))" -lt 1 ] || [ "$((10#${answer}))" -gt "${#listed[@]}" ]; then
+            printf '编号超出范围（1-%d）。\n\n' "${#listed[@]}"
+            return 0
+        fi
+        feat="${listed[$((10#${answer} - 1))]}"
+        menu_run cmd_enable "${feat}"
         return 0
     fi
-    feat="${listed[$((10#${answer} - 1))]}"
-    if [ "${mode}" = "1" ]; then
-        menu_run cmd_enable "${feat}"
-    else
-        menu_run cmd_disable "${feat}"
-    fi
+    # 删除可多选：空格/逗号分隔编号，整组校验（任一不合法
+    # 整组重输）；不能删光全部协议，至少保留一个。
+    local selected="" tok num valid
+    while :; do
+        printf '输入编号（可多选，空格/逗号分隔；0 返回）: '
+        prompt_read answer || return 0
+        answer="$(printf '%s' "${answer}" | tr ',' ' ')"
+        case "$(printf '%s' "${answer}" | tr -d '[:space:]')" in
+            0|'') return 0 ;;
+        esac
+        selected=""; valid=1
+        for tok in ${answer}; do
+            case "${tok}" in
+                ''|*[!0-9]*) valid=0; break ;;
+            esac
+            num="$((10#${tok}))"
+            if [ "${num}" -lt 1 ] || [ "${num}" -gt "${#listed[@]}" ]; then
+                valid=0; break
+            fi
+            case " ${selected} " in
+                *" ${num} "*) ;;
+                *) selected="${selected:+${selected} }${num}" ;;
+            esac
+        done
+        if [ "${valid}" -ne 1 ] || [ -z "${selected}" ]; then
+            printf '输入不合法，请输入列表编号（1-%d，可多选空格/逗号分隔）。\n\n' "${#listed[@]}"
+            continue
+        fi
+        # 选满全部已安装协议 = 删光，拒绝并重选
+        local sel_count=0
+        for tok in ${selected}; do sel_count=$((sel_count + 1)); done
+        if [ "${sel_count}" -ge "${#listed[@]}" ]; then
+            printf '不能删除全部协议，至少保留一个，请重选。\n\n'
+            continue
+        fi
+        break
+    done
+    local feats_csv=""
+    for i in "${!listed[@]}"; do
+        case " ${selected} " in
+            *" $((i + 1)) "*) feats_csv="${feats_csv:+${feats_csv},}${listed[${i}]}" ;;
+        esac
+    done
+    menu_run cmd_disable "${feats_csv}"
 }
 
 menu_modify() {
@@ -15460,7 +15667,7 @@ menu_modify() {
 
   1) 增删协议
 
-  2) 出站管理（添加多条/编辑/删除/改绑定）
+  2) 出站管理（添加多条/编辑/删除/改绑定/改名）
 
   3) 改主端口 / AnyTLS 端口
 
@@ -15509,6 +15716,8 @@ EOF
 
   4) 改绑定（仅中转出站）
 
+  5) 改名（仅中转出站）
+
   0) 返回
 
   添加/编辑可输入节点链接（ss/socks/http/vless/vmess/trojan/hy2/tuic/anytls）
@@ -15520,7 +15729,7 @@ EOF
 EOF
                 printf '选择: '
                 prompt_read answer || continue
-                local name="" file=""
+                local name="" file="" new_name="" rename_err=""
                 case "${answer}" in
                     1)
                         if prompt_one_outbound; then
@@ -15530,7 +15739,7 @@ EOF
                             printf '已跳过添加出站。\n\n'
                         fi
                         ;;
-                    2|3|4)
+                    2|3|4|5)
                         if [ "${#ob_names[@]}" -eq 0 ]; then
                             printf '还没有中转出站，先选 1 添加。\n\n'
                             continue
@@ -15555,10 +15764,22 @@ EOF
                                 fi ;;
                             3) menu_run cmd_remove_outbound "${name}" ;;
                             4) menu_run cmd_set_binding "${name}" ;;
+                            5)
+                                # 新名不合法/重名提示重输，0/回车取消
+                                while :; do
+                                    printf '新出站名（当前 %s，0 返回）: ' "${name}"
+                                    prompt_read new_name || { new_name=""; break; }
+                                    case "${new_name}" in ''|0) break ;; esac
+                                    if rename_err="$(outbound_rename_error "${name}" "${new_name}")"; then
+                                        menu_run cmd_rename_outbound "${name}" "${new_name}"
+                                        break
+                                    fi
+                                    printf '%s\n\n' "${rename_err}"
+                                done ;;
                         esac
                         ;;
                     0|'') ;;
-                    *) printf '输入不合法，请输入 1-4。\n\n' ;;
+                    *) printf '输入不合法，请输入 1-5。\n\n' ;;
                 esac
                 ;;
             3)
@@ -15674,6 +15895,14 @@ EOF
 
 menu_installed() {
     read_env_file
+    # 每次运行 singbox 自动检查更新（交互终端才查；菜单里
+    # 不再单设更新项）。脚本更新后退出，用新版重新运行。
+    if [ -t 0 ]; then
+        auto_check_updates || true
+        [ "${SCRIPT_UPDATED}" -eq 1 ] && return 0
+        [ -f "${ENV_PATH}" ] || return 0
+        read_env_file soft 2>/dev/null || return 0
+    fi
     while :; do
         # 空闲期间 DDNS/定时器可能已更新状态，每轮重读。
         if [ -f "${ENV_PATH}" ]; then
@@ -15687,19 +15916,17 @@ menu_installed() {
         cat <<'EOF'
   1) 查看现有节点
 
-  2) 更新
+  2) 修改
 
-  3) 修改
+  3) 卸载
 
-  4) 卸载
+  4) 健康自检（doctor）
 
-  5) 健康自检（doctor）
+  5) 节点连通性自测
 
-  6) 节点连通性自测
+  6) 查看日志
 
-  7) 查看日志
-
-  8) 查看脚本设置/状态
+  7) 查看脚本设置/状态
 
   0) 退出
 
@@ -15710,16 +15937,14 @@ EOF
         choice="$(normalize_number "${choice}")"
         case "${choice}" in
             1) menu_show_nodes || true ;;
-            2) menu_update || true
-               [ "${SCRIPT_UPDATED}" -eq 1 ] && return 0 ;;
-            3) menu_modify || true ;;
-            4) menu_run cmd_uninstall
+            2) menu_modify || true ;;
+            3) menu_run cmd_uninstall
                # 卸载取消（选 0/确认 N）回到主菜单；真卸载完才退出
                [ -f "${ENV_PATH}" ] || return 0 ;;
-            5) doctor_run || true ;;
-            6) test_nodes_run || true ;;
-            7) menu_logs || true ;;
-            8) status_summary ;;
+            4) doctor_run || true ;;
+            5) test_nodes_run || true ;;
+            6) menu_logs || true ;;
+            7) status_summary ;;
             0|'') return 0 ;;
             *) printf '输入不合法，请重选。\n\n' ;;
         esac
@@ -15761,7 +15986,7 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
 仓库: ${REPO_URL}（安装后快捷命令: singbox）
 
 用法:
-  singbox                               交互菜单（三态判断；已安装第一项查看现有节点）
+  singbox                               交互菜单（三态判断；已安装第一项查看现有节点，运行后自动检查更新）
   ./install.sh install [--with reality,anytls,hy2,cdn,tunnel,ss2022] [--port 主端口]
                        [--anytls-port 端口] [--cdn-origin-port 端口|random]
                        [--outbound name=file:reality,anytls]
@@ -15797,7 +16022,9 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
                                         --delete-dns 按保留域名标记清 DNS/规则/SSL（旧版本禁用保留的域名仍有效），
                                         Token 失效时降级只清本地并列手动清理清单
   ./install.sh enable <功能> [--bind 出站名列表|none] [--yes]
-  ./install.sh disable <功能> [--yes]   真删除：配置/凭据/绑定/节点全清、无反悔（delete 同效）
+  ./install.sh disable <功能>[,<功能>...] [--yes]
+                                        真删除：配置/凭据/绑定/节点全清、无反悔（delete 同效）；
+                                        可多选逗号分隔一次删多个，不能删光全部协议
   ./install.sh add-outbound <name> <文件|节点链接> [--bind reality,anytls|all|none] [--yes]
                                         新出站不带 --bind 时交互问绑定（回车不绑）、--yes 默认仅存储；覆盖已有不带 --bind 保留原绑定
   ./install.sh edit-outbound <name> <文件|节点链接> [--bind ...|none] [--yes]
@@ -15809,6 +16036,9 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
                                         outbound JSON 含 detour/tls.insecure/*_path/私网 server/未知字段时
                                         须确认：交互逐项问，非交互 --yes 视为确认，无 --yes 拒绝
   ./install.sh list-outbounds
+  ./install.sh rename-outbound <旧名> <新名> [--yes]
+                                        仅中转出站；绑定与节点凭据保留，
+                                        出站 tag/入站用户名/节点名同步新名；重名拒绝
   ./install.sh remove-outbound <name> [--yes]
   ./install.sh set-port <主端口> [--yes]
   ./install.sh set-anytls-port <端口> [--yes]   默认 ${DEFAULT_ANYTLS_PORT}
@@ -15903,7 +16133,7 @@ cli_validate_opts() {
         uninstall) allowed=" --yes --delete-dns --keep-cert --full " ;;
         enable) allowed=" --bind --anytls-port --cdn-origin-port --yes " ;;
         add-outbound|edit-outbound|set-binding) allowed=" --bind --yes " ;;
-        disable|delete|remove-outbound|set-port|set-anytls-port|\
+        disable|delete|remove-outbound|rename-outbound|set-port|set-anytls-port|\
         set-cdn-origin-port|set-cdn-preferred-domain|set-reality-domain|\
         set-domain|set-token|reset-credentials|set-node-name-prefix)
             allowed=" --yes " ;;
@@ -15959,6 +16189,13 @@ main() {
                 [ $# -ge 2 ] || die "用法: $0 ${cmd} <name> <outbound.json> [--bind reality,anytls|all|none]"
                 cli_check_positional "$0 ${cmd} <name> <outbound.json>" "$1"
                 cli_check_positional "$0 ${cmd} <name> <outbound.json>" "$2"
+                cmd_arg="$1"; cmd_arg2="$2"; shift ;;
+            rename-outbound)
+                cli_set_cmd "$1"
+                cmd="$1"; shift
+                [ $# -ge 2 ] || die "用法: $0 rename-outbound <旧名> <新名> [--yes]"
+                cli_check_positional "$0 rename-outbound <旧名> <新名>" "$1"
+                cli_check_positional "$0 rename-outbound <旧名> <新名>" "$2"
                 cmd_arg="$1"; cmd_arg2="$2"; shift ;;
             set-binding)
                 cli_set_cmd "$1"
@@ -16138,7 +16375,7 @@ main() {
         install_traps
         MENU_MODE=1
         # 菜单空闲不持运行锁（不挡 DDNS/续期定时器），
-        # menu_run/menu_update 动作时取锁；未安装直接进安装
+        # menu_run/自动更新检查动作时取锁；未安装直接进安装
         # 流程属动作，全程持锁。
         printf '\n'
         case "$(install_state)" in
@@ -16205,6 +16442,7 @@ main() {
                 cmd_set_binding "${cmd_arg}"
             fi ;;
         list-outbounds) cmd_list_outbounds ;;
+        rename-outbound) cmd_rename_outbound "${cmd_arg}" "${cmd_arg2}" ;;
         remove-outbound) cmd_remove_outbound "${cmd_arg}" ;;
         set-port) cmd_set_port "${cmd_arg}" ;;
         set-anytls-port) cmd_set_anytls_port "${cmd_arg}" ;;
