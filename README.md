@@ -14,7 +14,7 @@ Origin Rule 与 ACME DNS-01 证书。一台入口机可同时跑多个协议；
 
 本项目主要由 Muse AI 协助设计、编写与测试，需求与取舍由作者决定。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.8.1（稳定版）
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.8.2（稳定版）
 - 支持：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
 - **必须有域名**（Cloudflare 托管）：无域名无法使用本脚本，
   没有无域名中转入口；中转机同样全功能安装、任选协议作中转
@@ -88,7 +88,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
 0) 退出
 ```
 
-- 查看节点默认只出链接（每条空一行）；YAML 用 `singbox show yaml`，
+- 查看节点默认只出链接（按 IPv4 / IPv6 / CDN / Tunnel 分组
+  分开显示，组内每条空一行，空组不显示标题）；YAML 用 `singbox show yaml`，
   全量 `singbox show all`。中转 outbound JSON 在启用 SS2022 时显示。
 - 修改：增删协议（先选增加/删除，增加只列未安装并提示已安装、
   删除只列已安装；伪装站不是协议、不进增删列表，随 AnyTLS/Hy2
@@ -295,55 +296,6 @@ singbox warp status
   CDN 终端 IP 在 `CF-Connecting-IP` 头里。
 - 伪装站每台随机公司名/配色/公告并存状态沿用；登录框不收集凭据；
   页脚邮箱 `it-helpdesk@主域名`。
-
-## 验证状态
-
-v2.8.1 修节点链接输出：CDN 与 Tunnel 链接之间空一行
-（Tunnel 链接/YAML 此前误用字面 \n）。
-v2.8.0 新增可选 Tunnel 节点（VLESS+WS 经 Cloudflare Tunnel，
-安装/增删协议列表可选，不选不装 cloudflared/不建隧道；域名
-随机前缀+主域名可自定，隧道名默认国家+VPS 公司名可自定；
-合并更新含 cloudflared）。本地 mock/单元测试覆盖建隧道、
-ingress、DNS、节点池、删除/卸载清理与更新；真实 Cloudflare
-Tunnel 与 cloudflared 实机连通尚待验证。
-已实机测试，v2.7.8 稳定版：双机节点（入口全节点 + 中转 SS2022，
-AnyTLS 经中转出口正确）、客户端导入五协议可用、misub 导入可用、
-免费 WARP 分流出口正确（direct 走 WARP、中转不走）、
-doctor/test-nodes 正常、普通卸载+重装清理干净。
-v2.7.0 定版（必须有域名、删 install-relay、CDN 选了才建、
-删 CDN 同步删 DNS/规则留证书复用）已双机实机验证：两台更新
-v2.7.0 后 doctor/test-nodes 全过、增加 SS2022 成功、菜单增删
-拆分/出站列表/空行正常。
-v2.7.1 双机测试小修：更新架构警告只在旧架构迁移时提示、
-菜单/出站页/doctor 空行与文案统一、存量无域名安装状态注明。
-v2.7.2 状态机小修：改伪装主域名同步主域名、安装返回修改清旧
-CDN 残留、删 CDN 留证书后再删伪装不误清主域名、非交互
-enable cdn 随机前缀。
-v2.7.3 修 bash <(curl ...) 进程替换安装自拷贝失败（pipe 无法 stat，改重新下载），本地测试全过。
-v2.7.4 输出美观：提示/菜单/节点池空行统一，交互安装完成直达
-查看节点，自动前缀带国旗（链接 fragment 百分号编码、YAML 名称
-双引号转义），acme/下载详细输出收起、失败才显示；卸载 CF 清干净不提手动清理。
-v2.7.5 重装证书备份配合域名选择：选域名时明确提醒检测到的
-备份域名，有效备份自动设置伪装域名/主域名/公司名并同步 DNS、
-复用证书不重签，汇总返回改域名可改选新域名。
-v2.7.6 修两个假警报：doctor 对 DDNS/续期暂无记录（定时器
-尚未首跑）在定时器正常、证书 >30 天时显示 ✓，定时任务抢不到
-运行锁时跳过本轮正常退出、不记 failed；伪装/CDN 域名 DNS
-冲突统一提示改名/覆盖/取消；节点名前缀国旗后加空格
-（如 `🇺🇸 US-XTOM`，存量无空格前缀显示时自动补）。
-v2.7.7 可选权限提示收敛：Cache Rules / Zone Settings 等
-无法无副作用验证时不再警告，只在验证确认缺失或真设置
-失败时提示。
-v2.7.8 合并更新加入 acme.sh：统一检查四项、编号多选可选
-更新，官方 tag 下载 + SHA256 校验/记录 + 包内版本核对，
-失败恢复旧版，账户与证书注册保留；节点名 direct 不显示
-（如 `🇺🇸 US-XTOM-Reality-v4`），中转节点保留出站名
-（如 `🇺🇸 US-XTOM-AnyTLS-relay-vps2-v4`）。本地测试：`bash test/run-tests.sh`（单元/mock）、
-`bash test/integration-local.sh`（本地 nginx + sing-box 集成）。
-仍需验证：全量卸载、改 CF API、IPv6 实机、生产部署。
-
-旧版（≤v2.2.1）升级：运行 `singbox repair` 应用独立端口架构，
-节点域名废弃，AnyTLS/Hy2 须重新导入，防火墙放行 AnyTLS 端口。
 
 ## 关于 Muse
 

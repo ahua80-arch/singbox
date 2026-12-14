@@ -37,7 +37,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.8.1"
+SCRIPT_VERSION="2.8.2"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -8015,7 +8015,10 @@ print_client_info() {
         links|yaml|outbound|all) ;;
         *) die "未知显示模式: ${mode}（可选 links/yaml/outbound/all）。" ;;
     esac
-    local links="" yaml="" group_names=""
+    # 链接按 IPv4 / IPv6 / CDN / Tunnel 分桶收集，显示时
+    # 分组分开（见下方拼接）；YAML 顺序不变。
+    local links="" links_v4="" links_v6="" links_cdn="" links_tunnel=""
+    local yaml="" group_names=""
     local name proto addr suffix display
     # 直连协议：地址用本机 v4/v6，SNI/Host 仍为域名。
     for proto in reality anytls hy2 ss2022; do
@@ -8041,16 +8044,14 @@ print_client_info() {
                 # 链接 fragment 百分号编码（国旗 emoji 等非 ASCII
                 # 客户端解码还原；纯 ASCII 名不变）；YAML 名称双引号
                 # 转义（emoji 开头 plain scalar 兼容性不一）。
-                local nname_link nname_yaml
+                local nname_link nname_yaml link_url=""
                 nname_link="$(url_encode "${nname}")"
                 nname_yaml="\"$(yaml_dq_escape "${nname}")\"" 
                 case "${proto}" in
                     reality)
                         local uuid
                         uuid="$(cred_field "${name}" uuid)"
-                        links="${links}
-
-vless://${uuid}@${link_addr}:${CFG_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${CFG_REALITY_TARGET}&fp=chrome&pbk=${CFG_REALITY_PUBLIC_KEY}&sid=${CFG_REALITY_SHORT_ID}&type=tcp&headerType=none#${nname_link}"
+                        link_url="vless://${uuid}@${link_addr}:${CFG_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${CFG_REALITY_TARGET}&fp=chrome&pbk=${CFG_REALITY_PUBLIC_KEY}&sid=${CFG_REALITY_SHORT_ID}&type=tcp&headerType=none#${nname_link}"
                         yaml="${yaml}
   - name: ${nname_yaml}
     type: vless
@@ -8070,9 +8071,7 @@ vless://${uuid}@${link_addr}:${CFG_PORT}?encryption=none&flow=xtls-rprx-vision&s
                     anytls)
                         local pw
                         pw="$(cred_field "${name}" anytls_password)"
-                        links="${links}
-
-anytls://$(url_encode "${pw}")@${link_addr}:${CFG_ANYTLS_PORT}/?sni=${CFG_CAMO_DOMAIN}&fp=chrome#${nname_link}"
+                        link_url="anytls://$(url_encode "${pw}")@${link_addr}:${CFG_ANYTLS_PORT}/?sni=${CFG_CAMO_DOMAIN}&fp=chrome#${nname_link}"
                         yaml="${yaml}
   - name: ${nname_yaml}
     type: anytls
@@ -8087,13 +8086,9 @@ anytls://$(url_encode "${pw}")@${link_addr}:${CFG_ANYTLS_PORT}/?sni=${CFG_CAMO_D
                         local hpw
                         hpw="$(cred_field "${name}" hy2_password)"
                         if [ "${CFG_HY2_OBFS}" = "1" ] && [ -n "${CFG_HY2_OBFS_PASSWORD}" ]; then
-                            links="${links}
-
-hysteria2://$(url_encode "${hpw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_CAMO_DOMAIN}&obfs=salamander&obfs-password=$(url_encode "${CFG_HY2_OBFS_PASSWORD}")#${nname_link}"
+                            link_url="hysteria2://$(url_encode "${hpw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_CAMO_DOMAIN}&obfs=salamander&obfs-password=$(url_encode "${CFG_HY2_OBFS_PASSWORD}")#${nname_link}"
                         else
-                            links="${links}
-
-hysteria2://$(url_encode "${hpw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_CAMO_DOMAIN}#${nname_link}"
+                            link_url="hysteria2://$(url_encode "${hpw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_CAMO_DOMAIN}#${nname_link}"
                         fi
                         yaml="${yaml}
   - name: ${nname_yaml}
@@ -8114,9 +8109,7 @@ hysteria2://$(url_encode "${hpw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_CAMO_DOMA
                         ss_userinfo="$(printf '%s' \
                             "2022-blake3-aes-128-gcm:${CFG_SS_SERVER_PSK}:${ss_user}" \
                             | openssl base64 -A | tr '+/' '-_' | tr -d '=')"
-                        links="${links}
-
-ss://${ss_userinfo}@${link_addr}:${CFG_SS_PORT}#${nname_link}"
+                        link_url="ss://${ss_userinfo}@${link_addr}:${CFG_SS_PORT}#${nname_link}"
                         yaml="${yaml}
   - name: ${nname_yaml}
     type: ss
@@ -8127,6 +8120,16 @@ ss://${ss_userinfo}@${link_addr}:${CFG_SS_PORT}#${nname_link}"
     udp: true"
                         ;;
                 esac
+                # 直连链接按地址族入桶，显示时 v4/v6 分组分开。
+                if [ "${suffix}" = "v6" ]; then
+                    links_v6="${links_v6}
+
+${link_url}"
+                else
+                    links_v4="${links_v4}
+
+${link_url}"
+                fi
                 group_names="${group_names}
       - ${nname_yaml}"
             done
@@ -8142,7 +8145,7 @@ ss://${ss_userinfo}@${link_addr}:${CFG_SS_PORT}#${nname_link}"
             local nname_link nname_yaml
             nname_link="$(url_encode "${nname}")"
             nname_yaml="\"$(yaml_dq_escape "${nname}")\"" 
-            links="${links}
+            links_cdn="${links_cdn}
 
 vless://${cdn_uuid}@${CFG_CDN_PREFERRED_DOMAIN}:443?encryption=none&security=tls&sni=${CFG_CDN_DOMAIN}&fp=chrome&type=ws&host=${CFG_CDN_DOMAIN}&path=${enc_path}#${nname_link}"
             yaml="${yaml}
@@ -8176,7 +8179,7 @@ vless://${cdn_uuid}@${CFG_CDN_PREFERRED_DOMAIN}:443?encryption=none&security=tls
             local nname_link nname_yaml
             nname_link="$(url_encode "${nname}")"
             nname_yaml="\"$(yaml_dq_escape "${nname}")\""
-            links="${links}
+            links_tunnel="${links_tunnel}
 
 vless://${tunnel_uuid}@${CFG_CDN_PREFERRED_DOMAIN}:443?encryption=none&security=tls&sni=${CFG_TUNNEL_DOMAIN}&fp=chrome&type=ws&host=${CFG_TUNNEL_DOMAIN}&path=${enc_tpath}#${nname_link}"
             yaml="${yaml}
@@ -8199,6 +8202,22 @@ vless://${tunnel_uuid}@${CFG_CDN_PREFERRED_DOMAIN}:443?encryption=none&security=
         done
     fi
 
+    # 节点链接分组拼接：IPv4 / IPv6 / CDN / Tunnel 分开显示，
+    # 组内每条空一行，空组不显示标题（只有 v4 时只出 IPv4
+    # 组，只有 CDN/Tunnel 时不出 v4/v6 标题）。
+    [ -n "${links_v4}" ] && links="${links}
+
+IPv4 节点:${links_v4}"
+    [ -n "${links_v6}" ] && links="${links}
+
+IPv6 节点:${links_v6}"
+    [ -n "${links_cdn}" ] && links="${links}
+
+CDN 节点:${links_cdn}"
+    [ -n "${links_tunnel}" ] && links="${links}
+
+Tunnel 节点:${links_tunnel}"
+
     if [ "${mode}" = "links" ] || [ "${mode}" = "all" ]; then
         cat <<EOF
 ==================== 节点池 ====================
@@ -8211,7 +8230,7 @@ EOF
             printf '\n  %s -> %s\n' "${name}" "$(bindings_display "${name}")"
         done
         printf '\n只列实际绑定的组合；选哪个节点，流量就从哪个出站出去。\n'
-        printf '\n服务器地址为本机 IP（v4/v6 分开出节点），SNI/Host 为域名。\n'
+        printf '\n服务器地址为本机 IP（节点链接按 v4/v6 分组显示），SNI/Host 为域名。\n'
         feature_enabled camo && printf '\n伪装站: https://%s/\n' "${CFG_CAMO_DOMAIN}"
         feature_enabled reality && printf '\nReality SNI: %s（域名能不能用请导入节点实测）\n' "${CFG_REALITY_TARGET}"
         if feature_enabled cdn; then
@@ -8224,8 +8243,9 @@ EOF
         fi
     fi
     if [ "${mode}" = "links" ] || [ "${mode}" = "all" ]; then
-        # 每条链接之间空一行便于逐条分辨/复制（show links 与
-        # 安装/修改完成输出同走此处）；YAML 不受影响。
+        # 链接按 IPv4/IPv6/CDN/Tunnel 分组、组内每条空一行
+        # 便于逐条分辨/复制（show links 与安装/修改完成输出
+        # 同走此处）；YAML 不受影响。
         printf '\n--- 节点链接 ---%s\n\n' "${links}"
         if [ -z "${links}" ]; then
             printf '（节点池为空：没有任何出站绑定入站协议。用 singbox set-binding <出站名> <协议列表|all> 绑定后，这里会出现对应节点。）\n\n'

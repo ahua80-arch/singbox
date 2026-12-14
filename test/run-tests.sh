@@ -311,7 +311,8 @@ ALL_INFO="$(print_client_info all)"
 printf '%s' "${ALL_INFO}" | grep -q 'proxies:' \
     && printf '%s' "${ALL_INFO}" | grep -q 'vless://' \
     && ok "all 模式含链接与 YAML" || bad "all 模式含链接与 YAML"
-# v2.6.0 节点链接每条之间空一行（links/all），YAML 不受影响
+# v2.6.0 节点链接每条之间空一行（links/all），YAML 不受影响；
+# v2.8.2 起组间另有分组标题（空行+标题+空行）
 printf '%s' "${INFO}" > "${TMP}/v260-links.txt"
 printf '%s' "${YAML_INFO}" > "${TMP}/v260-yaml.txt"
 python3 - "${TMP}/v260-links.txt" "${TMP}/v260-yaml.txt" <<'PYEOF' && ok "v2.6.0 节点链接空行分隔且YAML不受影响" || bad "v2.6.0 节点链接空行分隔"
@@ -321,15 +322,55 @@ yaml_text = open(sys.argv[2]).read()
 idx = [i for i, l in enumerate(lines)
        if re.match(r'^(vless|anytls|hysteria2|ss)://', l)]
 assert len(idx) >= 2, lines
+heads = {'IPv4 节点:', 'IPv6 节点:', 'CDN 节点:', 'Tunnel 节点:'}
 for a, b in zip(idx, idx[1:]):
-    assert b == a + 2 and lines[a + 1] == '', (a, b, lines[a:b + 1])
+    same_group = b == a + 2 and lines[a + 1] == ''
+    next_group = (b == a + 4 and lines[a + 1] == ''
+                  and lines[a + 2] in heads and lines[a + 3] == '')
+    assert same_group or next_group, (a, b, lines[a:b + 1])
 assert chr(10) * 2 + '  - name:' not in yaml_text, yaml_text
 PYEOF
+# v2.8.2 查看节点链接按 IPv4/IPv6/CDN 分组分开（空组不显示标题）
+python3 - "${TMP}/v260-links.txt" <<'PYEOF' && ok "v2.8.2 节点链接v4/v6/CDN分组分开" || bad "v2.8.2 节点链接分组"
+import re, sys
+lines = open(sys.argv[1]).read().splitlines()
+def head(name):
+    pos = [i for i, l in enumerate(lines) if l == name]
+    assert len(pos) == 1, (name, pos, lines)
+    return pos[0]
+h4, h6, hc = head('IPv4 节点:'), head('IPv6 节点:'), head('CDN 节点:')
+assert h4 < h6 < hc, (h4, h6, hc)
+assert 'Tunnel 节点:' not in lines
+idx = [i for i, l in enumerate(lines)
+       if re.match(r'^(vless|anytls|hysteria2|ss)://', l)]
+v4 = [i for i in idx if lines[i].endswith('-v4')]
+v6 = [i for i in idx if lines[i].endswith('-v6')]
+cdn = [i for i in idx if lines[i].endswith('-CDN')]
+assert len(v4) == 5 and len(v6) == 5 and len(cdn) == 1, (v4, v6, cdn)
+assert all(h4 < i < h6 for i in v4), v4
+assert all(h6 < i < hc for i in v6), v6
+assert all(i > hc for i in cdn), cdn
+assert len(idx) == len(v4) + len(v6) + len(cdn)
+PYEOF
+V282_V4ONLY="$(CFG_PUBLIC_IPV6=""; print_client_info links)"
+if printf '%s' "${V282_V4ONLY}" | grep -q '^IPv4 节点:' \
+    && ! printf '%s' "${V282_V4ONLY}" | grep -q '^IPv6 节点:' \
+    && ! printf '%s' "${V282_V4ONLY}" | grep -q -- '-v6'; then
+    ok "v2.8.2 只有IPv4时不显示IPv6组"
+else bad "v2.8.2 只有IPv4分组"; fi
+V282_V6ONLY="$(CFG_PUBLIC_IPV4=""; print_client_info links)"
+if printf '%s' "${V282_V6ONLY}" | grep -q '^IPv6 节点:' \
+    && ! printf '%s' "${V282_V6ONLY}" | grep -q '^IPv4 节点:' \
+    && ! printf '%s' "${V282_V6ONLY}" | grep -q -- '-v4'; then
+    ok "v2.8.2 只有IPv6时不显示IPv4组"
+else bad "v2.8.2 只有IPv6分组"; fi
 save_client_info
 [ "$(stat -c '%a' "${NODES_PATH}")" = "600" ] \
     && ok "节点结果文件 600" || bad "节点结果文件 600"
 grep -q 'proxies:' "${NODES_PATH}" && grep -q 'vless://' "${NODES_PATH}" \
     && ok "nodes.txt 保存全量" || bad "nodes.txt 保存全量"
+grep -q '^IPv4 节点:' "${NODES_PATH}" && grep -q '^IPv6 节点:' "${NODES_PATH}" \
+    && ok "v2.8.2 nodes.txt 链接同样分组" || bad "v2.8.2 nodes.txt 分组"
 
 # ---- nginx 配置 + 伪装站 ----
 if ! nginx_stream_module_line >/dev/null 2>&1; then
@@ -4081,9 +4122,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.8.1"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.8.1' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.8.1" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.8.2"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.8.2' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.8.2" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -7187,7 +7228,8 @@ if printf '%s' "${V280_INFO}" | grep -q 'vless://.*@cf.877774.xyz:443?.*sni=tun.
     && printf '%s' "${V280_INFO}" | grep -q 'servername: tun.example.com'; then
     ok "v2.8.0 Tunnel节点链接/YAML/节点名"
 else bad "v2.8.0 Tunnel节点池: ${V280_INFO}"; fi
-# v2.8.1 CDN 与 Tunnel 链接每条空一行（Tunnel 曾误用字面 \n 挤在一起）
+# v2.8.1 CDN 与 Tunnel 链接每条空一行（Tunnel 曾误用字面 \n 挤在一起）；
+# v2.8.2 起 CDN/Tunnel 各自成组、组间有标题，无直连时不出 v4/v6 标题
 CFG_FEATURES="cdn,tunnel,camo" CFG_CDN_DOMAIN="cdn.example.com"
 CFG_CDN_PATH="/cdnsecret" CFG_CDN_ORIGIN_PORT="52434"
 gen_credentials direct all
@@ -7201,11 +7243,22 @@ lines = text.splitlines()
 idx = [i for i, l in enumerate(lines)
        if re.match(r'^(vless|anytls|hysteria2|ss)://', l)]
 assert len(idx) >= 3, lines
+heads = {'IPv4 节点:', 'IPv6 节点:', 'CDN 节点:', 'Tunnel 节点:'}
 for a, b in zip(idx, idx[1:]):
-    assert b == a + 2 and lines[a + 1] == '', (a, b, lines[a:b + 1])
+    same_group = b == a + 2 and lines[a + 1] == ''
+    next_group = (b == a + 4 and lines[a + 1] == ''
+                  and lines[a + 2] in heads and lines[a + 3] == '')
+    assert same_group or next_group, (a, b, lines[a:b + 1])
 assert any('sni=cdn.example.com' in lines[i] for i in idx)
 assert any('sni=tun.example.com' in lines[i] for i in idx)
 assert "\n  - name:" in text and "servername: tun.example.com" in text
+# v2.8.2 分组：CDN 组在 Tunnel 组前，无 v4/v6 空标题
+assert lines.count('CDN 节点:') == 1 and lines.count('Tunnel 节点:') == 1
+assert 'IPv4 节点:' not in lines and 'IPv6 节点:' not in lines
+hc, ht = lines.index('CDN 节点:'), lines.index('Tunnel 节点:')
+assert hc < ht
+assert all(hc < i < ht for i in idx if 'sni=cdn.example.com' in lines[i])
+assert all(i > ht for i in idx if 'sni=tun.example.com' in lines[i])
 PYEOF
 V280_CLIENT_JSON="$(node_client_outbound_json tunnel direct cf.877774.xyz)"
 printf '%s' "${V280_CLIENT_JSON}" | jq -e '.server == "cf.877774.xyz" and .tls.server_name == "tun.example.com" and .transport.path == "/tunnelsecret"' >/dev/null \
