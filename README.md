@@ -14,7 +14,7 @@ Origin Rule 与 ACME DNS-01 证书。一台入口机可同时跑多个协议；
 
 本项目主要由 Muse AI 协助设计、编写与测试，需求与取舍由作者决定。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.8.0（稳定版）
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.8.1（稳定版）
 - 支持：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
 - **必须有域名**（Cloudflare 托管）：无域名无法使用本脚本，
   没有无域名中转入口；中转机同样全功能安装、任选协议作中转
@@ -298,6 +298,8 @@ singbox warp status
 
 ## 验证状态
 
+v2.8.1 修节点链接输出：CDN 与 Tunnel 链接之间空一行
+（Tunnel 链接/YAML 此前误用字面 \n）。
 v2.8.0 新增可选 Tunnel 节点（VLESS+WS 经 Cloudflare Tunnel，
 安装/增删协议列表可选，不选不装 cloudflared/不建隧道；域名
 随机前缀+主域名可自定，隧道名默认国家+VPS 公司名可自定；

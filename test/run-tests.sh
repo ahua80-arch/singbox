@@ -4081,9 +4081,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.8.0"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.8.0' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.8.0" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.8.1"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.8.1' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.8.1" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -7187,6 +7187,26 @@ if printf '%s' "${V280_INFO}" | grep -q 'vless://.*@cf.877774.xyz:443?.*sni=tun.
     && printf '%s' "${V280_INFO}" | grep -q 'servername: tun.example.com'; then
     ok "v2.8.0 Tunnel节点链接/YAML/节点名"
 else bad "v2.8.0 Tunnel节点池: ${V280_INFO}"; fi
+# v2.8.1 CDN 与 Tunnel 链接每条空一行（Tunnel 曾误用字面 \n 挤在一起）
+CFG_FEATURES="cdn,tunnel,camo" CFG_CDN_DOMAIN="cdn.example.com"
+CFG_CDN_PATH="/cdnsecret" CFG_CDN_ORIGIN_PORT="52434"
+gen_credentials direct all
+print_client_info all > "${TMP}/v281-info.txt"
+CFG_FEATURES="tunnel,camo"
+python3 - "${TMP}/v281-info.txt" <<'PYEOF' && ok "v2.8.1 CDN/Tunnel链接空行分隔且YAML无字面换行" || bad "v2.8.1 CDN/Tunnel链接空行"
+import re, sys
+text = open(sys.argv[1]).read()
+assert "\\n" not in text, text
+lines = text.splitlines()
+idx = [i for i, l in enumerate(lines)
+       if re.match(r'^(vless|anytls|hysteria2|ss)://', l)]
+assert len(idx) >= 3, lines
+for a, b in zip(idx, idx[1:]):
+    assert b == a + 2 and lines[a + 1] == '', (a, b, lines[a:b + 1])
+assert any('sni=cdn.example.com' in lines[i] for i in idx)
+assert any('sni=tun.example.com' in lines[i] for i in idx)
+assert "\n  - name:" in text and "servername: tun.example.com" in text
+PYEOF
 V280_CLIENT_JSON="$(node_client_outbound_json tunnel direct cf.877774.xyz)"
 printf '%s' "${V280_CLIENT_JSON}" | jq -e '.server == "cf.877774.xyz" and .tls.server_name == "tun.example.com" and .transport.path == "/tunnelsecret"' >/dev/null \
     && ok "v2.8.0 test-nodes Tunnel客户端配置" || bad "v2.8.0 Tunnel客户端JSON"

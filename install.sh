@@ -37,7 +37,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.8.0"
+SCRIPT_VERSION="2.8.1"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -8176,9 +8176,26 @@ vless://${cdn_uuid}@${CFG_CDN_PREFERRED_DOMAIN}:443?encryption=none&security=tls
             local nname_link nname_yaml
             nname_link="$(url_encode "${nname}")"
             nname_yaml="\"$(yaml_dq_escape "${nname}")\""
-            links="${links}\n\nvless://${tunnel_uuid}@${CFG_CDN_PREFERRED_DOMAIN}:443?encryption=none&security=tls&sni=${CFG_TUNNEL_DOMAIN}&fp=chrome&type=ws&host=${CFG_TUNNEL_DOMAIN}&path=${enc_tpath}#${nname_link}"
-            yaml="${yaml}\n  - name: ${nname_yaml}\n    type: vless\n    server: ${CFG_CDN_PREFERRED_DOMAIN}\n    port: 443\n    uuid: ${tunnel_uuid}\n    network: ws\n    tls: true\n    udp: true\n    servername: ${CFG_TUNNEL_DOMAIN}\n    client-fingerprint: chrome\n    ws-opts:\n      path: \"$(yaml_dq_escape "${CFG_TUNNEL_PATH}")\"\n      headers:\n        Host: ${CFG_TUNNEL_DOMAIN}"
-            group_names="${group_names}\n      - ${nname_yaml}"
+            links="${links}
+
+vless://${tunnel_uuid}@${CFG_CDN_PREFERRED_DOMAIN}:443?encryption=none&security=tls&sni=${CFG_TUNNEL_DOMAIN}&fp=chrome&type=ws&host=${CFG_TUNNEL_DOMAIN}&path=${enc_tpath}#${nname_link}"
+            yaml="${yaml}
+  - name: ${nname_yaml}
+    type: vless
+    server: ${CFG_CDN_PREFERRED_DOMAIN}
+    port: 443
+    uuid: ${tunnel_uuid}
+    network: ws
+    tls: true
+    udp: true
+    servername: ${CFG_TUNNEL_DOMAIN}
+    client-fingerprint: chrome
+    ws-opts:
+      path: \"$(yaml_dq_escape "${CFG_TUNNEL_PATH}")\"
+      headers:
+        Host: ${CFG_TUNNEL_DOMAIN}"
+            group_names="${group_names}
+      - ${nname_yaml}"
         done
     fi
 
