@@ -8,14 +8,18 @@ Origin Rule 与 ACME DNS-01 证书。一台入口机可同时跑多个协议；
 
 能做的都尽量做，只为降低 VPS 被封的概率：默认 443 端口对外
 提供内容完整的伪装站，域名、证书与站内公司身份彼此一致，
-主动探测看到的只是一个正常的企业内部门户；AnyTLS 独立端口
-也用伪装域名证书（但无 fallback，见下「协议与端口」说明）；
+主动探测看到的只是一个正常的企业内部门户，且伪装站的
+标题/文案/配色/登录接口/页面结构每台机器随机生成并存状态
+沿用（像真站一样身份稳定，但各台互不相同，不会被同一套
+页面指纹批量标记）；AnyTLS 独立端口也用伪装域名证书
+（但无 fallback，见下「协议与端口」说明），其流量填充
+方案同样每台随机、由服务端下发给客户端，客户端零改动；
 即使 IP 被封，
 启用 CDN 或 Tunnel 节点还能兜底。
 
 本项目主要由 Muse AI 协助设计、编写与测试，需求与取舍由作者决定。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.8.4（稳定版）
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.8.5（稳定版）
 - 支持：Debian / Ubuntu + systemd，amd64 / arm64，需要 root
 - **必须有域名**（Cloudflare 托管）：无域名无法使用本脚本，
   没有无域名中转入口；中转机同样全功能安装、任选协议作中转
@@ -55,7 +59,11 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
    +隧道名称（回车默认「国家+VPS 公司名」如 `US-XTOM`，
    也可自定），并装 cloudflared；不选不装、不建隧道、
    不留垃圾数据。增删协议添加/删除 Tunnel 同理。
-5. Reality 域名完整输入；端口即时查占用/冲突。
+5. Reality 域名完整输入；端口即时查占用/冲突。选了 Hy2
+   还会编号选混淆类型：回车默认 gecko（握手包随机分片，
+   客户端需 sing-box 1.14+ / mihomo 1.19.26+ / 官方
+   hysteria 2.9.2+，老客户端可能丢节点），也可改选
+   salamander（兼容面最广）或关闭混淆。
 6. 节点名前缀选项式：`1` 自动「国旗+国家-公司首词」
    （如 `🇸🇬 SG-ZENIX`，国旗后带空格，查不到国家不加国旗；
    用公网 IP 查 ipapi.co / ipinfo.io，查不到回退 ASN/主机名）、
@@ -67,7 +75,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
    非交互安装用 env 文件传参，如 `CLOUDFLARE_TOKEN=<token>`、
    `ZONE_NAME=example.com`、`FEATURES=reality,tunnel`、
    `TUNNEL_PREFIX=tun`、`TUNNEL_NAME=US-XTOM`（Tunnel 名称/前缀
-   不给则默认国家+公司名/随机前缀）。
+   不给则默认国家+公司名/随机前缀）、
+   `HY2_OBFS_TYPE=gecko|salamander`（不给默认 gecko）。
    WARP 注册在二进制就位后，失败不阻断，`singbox warp rebuild` 重试。
    安装过程只显示关键步骤与结果（acme 签发详情、下载进度收起，
    失败时才显示错误详情）；交互安装完成后直接进入查看节点
@@ -96,7 +105,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
   伪装站不是协议、不进增删列表，随 AnyTLS/Hy2
   自动存在，协议行只注明「含伪装站」）、出站管理
   （添加/编辑/删除/改绑定/改名）与绑定、
-  改端口/域名/前缀/凭据、
+  改端口/域名/前缀/凭据、Hy2 混淆类型
+  （gecko/salamander/关，切换后链接变化须重新导入）、
   换 Token、WARP 管理。能编号就不打关键词；无效序号提示重输。
 - `singbox doctor` 只读自检服务/端口/证书/DDNS/黄云/时钟/伪装站/
   WARP/资源，逐项 ✓/⚠/✗（新装 DDNS/续期定时器尚未首跑、
@@ -130,12 +140,12 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
 | 协议 | 说明 | 对外端口 |
 |---|---|---|
 | Reality | VLESS + Reality，域名用户自备，脚本不扫描 | 主端口 TCP（默认 443） |
-| AnyTLS | 伪装域名正规证书，sing-box 直连 | AnyTLS 端口 TCP（默认 8443） |
-| Hysteria2 | UDP，Salamander 混淆默认开，masquerade 伪装站 | 主端口同号 UDP（默认 443） |
+| AnyTLS | 伪装域名正规证书，sing-box 直连，填充方案每台随机 | AnyTLS 端口 TCP（默认 8443） |
+| Hysteria2 | UDP，混淆默认 gecko（Salamander 可选），masquerade 伪装站 | 主端口同号 UDP（默认 443） |
 | CDN | VLESS + WS + TLS，经 Cloudflare 橙云回源 | 客户端 443，回源端口任意 |
 | Tunnel | VLESS + WS，经 Cloudflare Tunnel（可选） | 客户端 443，本机无对外端口 |
 | SS2022 | 入口机可启用；也可作中转入站 | 随机 20000–59999，可自定义 |
-| 伪装站 | 英文公司内部门户多页网站 | 主端口 TCP（SNI 分流） |
+| 伪装站 | 英文公司内部门户多页网站，每台随机身份/文案/结构 | 主端口 TCP（SNI 分流） |
 
 主端口(默认 443)由 nginx SNI 分流：Reality 域名 → Reality；
 CDN 域名 → 秘密 WS 路径反代 sing-box、其余路径伪装站/404；
@@ -150,10 +160,32 @@ nginx SNI 分流也挡不住主动探测：它只能挡无 SNI/错 SNI 的
 扫描，探测方从实际流量里知道端口与伪装域名，带正确 SNI
 连过来仍会进 AnyTLS 并被断开；换高位端口、fail2ban 同理
 只能减少扫描噪音。所以脚本不做这类假防护，AnyTLS 定位
-备用协议，抗主动探测以 Reality 为主力。
+备用协议，抗主动探测以 Reality 为主力。AnyTLS 的
+padding 填充方案在默认方案结构内每台随机扰动并存状态，
+repair/更新/重生成配置都沿用同一套；方案由服务端下发，
+节点链接与客户端配置不变、零改动，存量安装升级后首次
+生成一次并存下，之后稳定。
 端口默认/自定义都查占用，被占显示进程并拒绝，不强占系统 nginx。
 80 跳转伪装站。Reality 域名不能与伪装/CDN 重复、不能解析到本机 IP，
-能不能用由用户导入节点实测。
+能不能用由用户导入节点实测。Reality 也不能「偷自己」
+（拿自有伪装/CDN 域名当目标）：伪装/CDN 域名是黄云
+（Cloudflare 代理），域名公开可达、证书在 CT 日志中可见；
+目标若用自有域名，等于把自有域名与节点公开绑定，容易被
+扫描摸到并被当作 ProxyIP 中转偷流量。因此 Reality 目标
+必须用第三方大站、与自有域名解耦，脚本校验目标不能与
+自有域名冲突。
+
+Hy2 混淆新装默认 gecko（握手包按每台随机的
+min/max packet size 分片，参数存状态保持稳定，链接与
+YAML 同步输出），salamander 为可选项（安装时编号选择、
+修改菜单或 `singbox set-hy2-obfs <gecko|salamander|off>`
+切换，切换后节点链接变化、须重新导入）。gecko 客户端需
+sing-box 1.14+ / mihomo 1.19.26+ / 官方 hysteria 2.9.2+，
+老客户端导入可能丢节点或订阅报错；客户端较旧时改选
+salamander。存量安装保持现有混淆类型不强制迁移（无类型
+记录的按现有实际配置 salamander 处理，不会 silently
+变成 gecko 断老客户端），想换在修改菜单手动切换。
+masquerade 行为不变。
 
 Tunnel 为可选节点：cloudflared 主动连 Cloudflare，客户端连
 优选域名 `cf.877774.xyz:443`、SNI/Host 为 Tunnel 域名，边缘经
@@ -325,8 +357,11 @@ singbox warp status
   CDN 秘密路径不落访问日志。nginx 不发 PROXY protocol
   （会打断 Reality），日志来源 IP 显示 127.0.0.1，
   CDN 终端 IP 在 `CF-Connecting-IP` 头里。
-- 伪装站每台随机公司名/配色/公告并存状态沿用；登录框不收集凭据；
-  页脚邮箱 `it-helpdesk@主域名`。
+- 伪装站每台随机公司名/配色/公告/标题/文案/登录接口路径/
+  登录报错/页面结构（class 名、元素顺序等）并存状态沿用，
+  repair/更新/改域名不重刷；存量无随机参数时生成一次存下。
+  登录框不收集、不传输凭据（前端拦截提交，只显示随机报错
+  文案）；页脚邮箱为随机前缀（如 `it-helpdesk@主域名`）。
 
 ## 关于 Muse
 

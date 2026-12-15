@@ -6,14 +6,17 @@
 # CDN 选了才建其域名+证书，不选不建；无 install-relay 无域名入口，
 # 中转机同样全功能安装、任选协议作中转入站）：
 #   reality  VLESS+Reality，SNI 为用户输入的域名（不扫描、不验可用性）
-#   anytls   AnyTLS 独立 TCP 端口（默认 8443），TLS 用伪装域名+证书
-#   hy2      Hysteria2 UDP，TLS 用伪装域名+证书，Salamander 混淆默认开，
+#   anytls   AnyTLS 独立 TCP 端口（默认 8443），TLS 用伪装域名+证书，
+#            填充方案每台随机（服务端下发，客户端零改动）
+#   hy2      Hysteria2 UDP，TLS 用伪装域名+证书，混淆默认 gecko
+#            （Salamander 可选，存量保持原类型不迁移），
 #            masquerade 指向伪装站
 #   cdn      VLESS+WS 经 Cloudflare 橙云回源，任意回源端口 + Origin Rule，
 #            客户端统一显示优选域名 cf.877774.xyz:443
 #   tunnel   VLESS+WS 经 Cloudflare Tunnel（可选，选了才装 cloudflared/建隧道）
 #   ss2022   SS2022 多用户入站（也可作中转入站；随机端口 20000-59999）
-#   camo     公司内部门户伪装站（登录框不收集、不传输任何输入）
+#   camo     公司内部门户伪装站（每台随机身份/文案/结构；登录框
+#            不收集、不传输任何输入）
 #
 # WARP 可选（默认关）：direct 用户访问指定域名改走 Cloudflare WARP
 # （免费临时账号注册），中转用户不受影响。
@@ -37,7 +40,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.8.4"
+SCRIPT_VERSION="2.8.5"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -190,7 +193,8 @@ reset_cfg() {
     CFG_CDN_PATH="" CFG_CDN_RETAINED=0 CFG_TUNNEL_PATH="" CFG_TUNNEL_ID="" CFG_CF_ACCOUNT_ID="" CFG_TUNNEL_NAME="" CFG_REALITY_TARGET=""
     CFG_REALITY_UUID="" CFG_REALITY_PRIVATE_KEY="" CFG_REALITY_PUBLIC_KEY=""
     CFG_REALITY_SHORT_ID=""
-    CFG_HY2_OBFS=1 CFG_HY2_OBFS_PASSWORD=""
+    CFG_HY2_OBFS=1 CFG_HY2_OBFS_PASSWORD="" CFG_HY2_OBFS_TYPE=""
+    CFG_HY2_GECKO_MIN="" CFG_HY2_GECKO_MAX="" CFG_ANYTLS_PADDING=""
     CFG_SS_PORT="" CFG_SS_SERVER_PSK="" CFG_SS_ALLOW_IP=""
     CFG_PUBLIC_IPV4="" CFG_PUBLIC_IPV6="" CFG_NODE_NAME_PREFIX=""
     CFG_PUBLIC_IPV4_SOURCE="" CFG_PUBLIC_IPV6_SOURCE=""
@@ -201,7 +205,7 @@ reset_cfg() {
     CFG_SSL_ORIGINAL="" CFG_SSL_CHANGED=0 CFG_FIREWALL_RULES=""
     CFG_CAMO_SSL_ORIGINAL="" CFG_CAMO_SSL_CHANGED=0
     CFG_SEPARATE_CAMO_ZONE=0
-    CFG_CAMO_COMPANY="" CFG_CAMO_THEME=""
+    CFG_CAMO_COMPANY="" CFG_CAMO_THEME="" CFG_CAMO_PAGE_SEED=""
     CFG_WARP_ENABLED=0 CFG_WARP_MODE=""
     CFG_WARP_DOMAINS="" CFG_WARP_READY=0 CFG_WARP_CLIENT=""
     CFG_CAMO_NEWS_DAYS="" CFG_CAMO_UPTIME="" CFG_CAMO_EMPLOYEES=""
@@ -2706,9 +2710,31 @@ parse_outbound_link() {
                         printf 'hysteria2:// obfs=%s 缺少 obfs-password。\n' "${obfs}" >&2
                         return 1
                     fi
-                    if [ -n "${obfs}" ] && [ "${obfs}" != "salamander" ]; then
-                        printf 'hysteria2:// 不支持的 obfs: %s（仅 salamander）。\n' "${obfs}" >&2
+                    if [ -n "${obfs}" ] && [ "${obfs}" != "salamander" ] \
+                        && [ "${obfs}" != "gecko" ]; then
+                        printf 'hysteria2:// 不支持的 obfs: %s（仅 salamander/gecko）。\n' "${obfs}" >&2
                         return 1
+                    fi
+                    local obfs_min obfs_max
+                    obfs_min="$(query_param "${query}" minPacketSize obfs-min-packet-size min_packet_size)"
+                    obfs_max="$(query_param "${query}" maxPacketSize obfs-max-packet-size max_packet_size)"
+                    if [ "${obfs}" = "gecko" ]; then
+                        case "${obfs_min}${obfs_max}" in
+                            *[!0-9]*)
+                                printf 'hysteria2:// gecko 包大小不合法: min=%s max=%s。\n' "${obfs_min}" "${obfs_max}" >&2
+                                return 1 ;;
+                        esac
+                        if [ -n "${obfs_min}" ] || [ -n "${obfs_max}" ]; then
+                            if [ -z "${obfs_min}" ] || [ -z "${obfs_max}" ] \
+                                || [ "${obfs_min}" -lt 1 ] \
+                                || [ "${obfs_min}" -gt "${obfs_max}" ] \
+                                || [ "${obfs_max}" -gt 2048 ]; then
+                                printf 'hysteria2:// gecko 包大小范围不合法: min=%s max=%s（须 1<=min<=max<=2048）。\n' "${obfs_min}" "${obfs_max}" >&2
+                                return 1
+                            fi
+                        fi
+                    else
+                        obfs_min=""; obfs_max=""
                     fi
                     tls_json="$(build_tls_json "${q_sni}" "" "${q_alpn}" "${q_insecure}" "" "")"
                     LINK_OUTBOUND_TYPE="hysteria2"
@@ -2716,10 +2742,13 @@ parse_outbound_link() {
                     jq -n --arg tag "${tag}" --arg server "${host}" \
                         --argjson port "${port}" \
                         --arg obfs "${obfs}" \
+                        --arg obfs_min "${obfs_min}" --arg obfs_max "${obfs_max}" \
                         --argjson tls "${tls_json}" \
                         '{type: "hysteria2", tag: $tag, server: $server,
                           server_port: $port, password: $ENV.SB_LINK_PASSWORD, tls: $tls}
-                         + (if $obfs != "" then {obfs: {type: $obfs, password: $ENV.SB_LINK_OBFS_PW}} else {} end)' \
+                         + (if $obfs != "" then {obfs: ({type: $obfs, password: $ENV.SB_LINK_OBFS_PW}
+                             + (if $obfs_min != "" then {min_packet_size: ($obfs_min | tonumber),
+                                 max_packet_size: ($obfs_max | tonumber)} else {} end))} else {} end)' \
                         > "${outfile}" || return 1
                     ;;
                 tuic)
@@ -2833,7 +2862,7 @@ parse_env_file() {
             CDN_PREFIX|TUNNEL_PREFIX|TUNNEL_NAME|CAMO_DOMAIN|CDN_DOMAIN|TUNNEL_DOMAIN|TUNNEL_ZONE_NAME|FEATURES|SINGBOX_PORT|\
             NODE_PORT|ANYTLS_PORT|CDN_ORIGIN_PORT|CDN_PREFERRED_DOMAIN|REALITY_DOMAIN|\
             REALITY_TARGET|PUBLIC_IPV4|PUBLIC_IPV6|NODE_NAME_PREFIX|SS_PORT|\
-            SS_ALLOW_IP|HY2_OBFS|ACME_EMAIL|FIREWALL_AUTO|\
+            SS_ALLOW_IP|HY2_OBFS|HY2_OBFS_TYPE|ACME_EMAIL|FIREWALL_AUTO|\
             WARP_MODE|WARP_DOMAINS)
                 FILE_INPUT["${key}"]="${value}" ;;
         esac
@@ -2987,6 +3016,16 @@ load_input() {
     CFG_HY2_OBFS="$(input_value HY2_OBFS)"
     [ -n "${CFG_HY2_OBFS}" ] || CFG_HY2_OBFS=1
     case "${CFG_HY2_OBFS}" in 0|1) ;; *) die "HY2_OBFS 只能是 0 或 1（默认 1 开混淆）。" ;; esac
+    # 新装默认 gecko（Salamander 可选）；存量状态无类型记录时
+    # 由 ensure_hy2_obfs 按现有实际配置补 Salamander，不迁移。
+    CFG_HY2_OBFS_TYPE="$(printf '%s' "$(input_value HY2_OBFS_TYPE)" | tr 'A-Z' 'a-z')"
+    case "${CFG_HY2_OBFS_TYPE}" in
+        ''|gecko) CFG_HY2_OBFS_TYPE="gecko" ;;
+        salamander|off|none)
+            [ "${CFG_HY2_OBFS_TYPE}" = "salamander" ] || CFG_HY2_OBFS=0
+            CFG_HY2_OBFS_TYPE="salamander" ;;
+        *) die "HY2_OBFS_TYPE 不合法: ${CFG_HY2_OBFS_TYPE}（可选 gecko/salamander，默认 gecko；关混淆用 HY2_OBFS=0）。" ;;
+    esac
     CFG_SS_PORT="$(input_value SS_PORT)"
     if [ -n "${CFG_SS_PORT}" ]; then
         validate_port "${CFG_SS_PORT}" || die "SS_PORT 不合法: ${CFG_SS_PORT}"
@@ -3358,7 +3397,9 @@ write_env_file() {
         CFG_DDNS_MISS_IPV4 CFG_DDNS_MISS_IPV6 \
         CFG_ACME_EMAIL CFG_VERSION CFG_SSL_ORIGINAL CFG_CAMO_SSL_ORIGINAL \
         CFG_CAMO_COMPANY CFG_CAMO_THEME CFG_CAMO_NEWS_DAYS CFG_CAMO_UPTIME \
-        CFG_CAMO_EMPLOYEES CFG_CAMO_OFFICES CFG_CAMO_EXT CFG_FIREWALL_RULES \
+        CFG_CAMO_EMPLOYEES CFG_CAMO_OFFICES CFG_CAMO_EXT CFG_CAMO_PAGE_SEED \
+        CFG_ANYTLS_PADDING CFG_HY2_OBFS_TYPE CFG_HY2_GECKO_MIN \
+        CFG_HY2_GECKO_MAX CFG_FIREWALL_RULES \
         CFG_WARP_MODE CFG_WARP_DOMAINS CFG_WARP_CLIENT; do
         env_value_safe "${_f}" "${!_f:-}" || return 1
     done
@@ -3396,7 +3437,11 @@ REALITY_PRIVATE_KEY_B64=$(b64_encode "${CFG_REALITY_PRIVATE_KEY}")
 REALITY_PUBLIC_KEY=${CFG_REALITY_PUBLIC_KEY}
 REALITY_SHORT_ID=${CFG_REALITY_SHORT_ID}
 HY2_OBFS=${CFG_HY2_OBFS}
+HY2_OBFS_TYPE=${CFG_HY2_OBFS_TYPE}
+HY2_GECKO_MIN=${CFG_HY2_GECKO_MIN}
+HY2_GECKO_MAX=${CFG_HY2_GECKO_MAX}
 HY2_OBFS_PASSWORD_B64=$(b64_encode "${CFG_HY2_OBFS_PASSWORD}")
+ANYTLS_PADDING=${CFG_ANYTLS_PADDING}
 SS_PORT=${CFG_SS_PORT}
 SS_SERVER_PSK_B64=$(b64_encode "${CFG_SS_SERVER_PSK}")
 SS_ALLOW_IP=${CFG_SS_ALLOW_IP}
@@ -3422,6 +3467,7 @@ CAMO_UPTIME=${CFG_CAMO_UPTIME}
 CAMO_EMPLOYEES=${CFG_CAMO_EMPLOYEES}
 CAMO_OFFICES=${CFG_CAMO_OFFICES}
 CAMO_EXT=${CFG_CAMO_EXT}
+CAMO_PAGE_SEED=${CFG_CAMO_PAGE_SEED}
 FIREWALL_RULES=${CFG_FIREWALL_RULES}
 WARP_ENABLED=${CFG_WARP_ENABLED}
 WARP_MODE=${CFG_WARP_MODE}
@@ -3501,6 +3547,10 @@ read_env_file() {
             REALITY_PUBLIC_KEY) CFG_REALITY_PUBLIC_KEY="${value}" ;;
             REALITY_SHORT_ID) CFG_REALITY_SHORT_ID="${value}" ;;
             HY2_OBFS) CFG_HY2_OBFS="${value}" ;;
+            HY2_OBFS_TYPE) CFG_HY2_OBFS_TYPE="${value}" ;;
+            HY2_GECKO_MIN) CFG_HY2_GECKO_MIN="${value}" ;;
+            HY2_GECKO_MAX) CFG_HY2_GECKO_MAX="${value}" ;;
+            ANYTLS_PADDING) CFG_ANYTLS_PADDING="${value}" ;;
             HY2_OBFS_PASSWORD_B64) CFG_HY2_OBFS_PASSWORD="$(b64_decode "${value}")" ;;
             SS_PORT) CFG_SS_PORT="${value}" ;;
             SS_SERVER_PSK_B64) CFG_SS_SERVER_PSK="$(b64_decode "${value}")" ;;
@@ -3527,6 +3577,7 @@ read_env_file() {
             CAMO_EMPLOYEES) CFG_CAMO_EMPLOYEES="${value}" ;;
             CAMO_OFFICES) CFG_CAMO_OFFICES="${value}" ;;
             CAMO_EXT) CFG_CAMO_EXT="${value}" ;;
+            CAMO_PAGE_SEED) CFG_CAMO_PAGE_SEED="${value}" ;;
             FIREWALL_RULES) CFG_FIREWALL_RULES="${value}" ;;
             WARP_ENABLED) CFG_WARP_ENABLED="${value}" ;;
             WARP_MODE) CFG_WARP_MODE="${value}" ;;
@@ -3598,6 +3649,7 @@ read_env_file() {
             && printf -v "${_nv}" '%s' "$(normalize_domain "${!_nv}")"
     done
     for _nv in CFG_DDNS_MISS_IPV4 CFG_DDNS_MISS_IPV6 CFG_HY2_OBFS \
+        CFG_HY2_GECKO_MIN CFG_HY2_GECKO_MAX \
         CFG_SEPARATE_CAMO_ZONE CFG_USER_CREATED CFG_NGINX_BY_US \
         CFG_SSL_CHANGED CFG_CAMO_SSL_CHANGED CFG_WARP_ENABLED CFG_CDN_RETAINED \
         CFG_WARP_READY; do
@@ -3606,6 +3658,8 @@ read_env_file() {
             *) printf -v "${_nv}" '%s' "$(normalize_number "${!_nv}")" ;;
         esac
     done
+    CFG_HY2_OBFS_TYPE="$(printf '%s' "${CFG_HY2_OBFS_TYPE}" | tr 'A-Z' 'a-z')"
+    case "${CFG_HY2_OBFS_TYPE}" in gecko|salamander) ;; *) CFG_HY2_OBFS_TYPE="" ;; esac
     CFG_WARP_MODE="$(printf '%s' "${CFG_WARP_MODE}" | tr 'A-Z' 'a-z')"
     # 存量 Zero Trust 状态（v2.6.0 已取消该模式）：统一规范化为
     # zero-trust 保留在状态里，由 warp_ready_problem/status/doctor
@@ -6697,8 +6751,9 @@ write_singbox_config() {
     local obfs_block=""
     if feature_enabled hy2 && [ "${CFG_HY2_OBFS}" = "1" ] \
         && [ -n "${CFG_HY2_OBFS_PASSWORD}" ]; then
-        obfs_block="\"obfs\": { \"type\": \"salamander\", \"password\": \"$(json_escape "${CFG_HY2_OBFS_PASSWORD}")\" },"
+        obfs_block="$(hy2_obfs_json),"
     fi
+    ensure_anytls_padding
     # 路由顺序：SS2022 来源限制 -> direct resolve -> 私网拦截 ->
     # 中转 auth_user -> WARP 域名（仅 direct）-> direct -> 拒绝。
     # 来源限制排最前：非白名单来源在触发本机 DNS 解析前就被拒。
@@ -6808,6 +6863,7 @@ write_singbox_config() {
       \"listen_port\": ${CFG_ANYTLS_PORT},
       \"users\": [$(users_json_for anytls anytls_password)
       ],
+      \"padding_scheme\": $(anytls_padding_json),
       \"tls\": {
         \"enabled\": true,
         \"server_name\": \"$(json_escape "${CFG_CAMO_DOMAIN}")\",
@@ -7177,6 +7233,191 @@ random_camo_news_days() {
     printf '%s' "${out}"
 }
 
+
+# ---------- 每台随机：AnyTLS 填充 / Hy2 gecko 包大小 ----------
+# 随机参数安装时生成并存入状态，repair/更新/重生成配置复用
+# 同一套；存量无记录时生成一次并随下次落盘持久化，之后稳定。
+# 目的：避免所有安装同一套可统计指纹（填充包大小分布、gecko
+# 分片大小、伪装站页面特征）被批量标记。
+
+anytls_padding_valid() {
+    # $1 分号分隔的 scheme 行。结构须与官方默认同形：
+    # stop=N 后跟 0..N-1 行，每行逗号分隔的 数字-数字 或 c。
+    local scheme="$1" line idx=0 stop=""
+    [ -n "${scheme}" ] || return 1
+    local IFS=';'
+    for line in ${scheme}; do
+        if [ "${idx}" -eq 0 ]; then
+            case "${line}" in
+                stop=[0-9]*) stop="${line#stop=}" ;;
+                *) return 1 ;;
+            esac
+            case "${stop}" in ''|*[!0-9]*|0?*) return 1 ;; esac
+            [ "${stop}" -ge 1 ] && [ "${stop}" -le 16 ] || return 1
+        else
+            case "${line}" in
+                "$((idx - 1))="*) ;;
+                *) return 1 ;;
+            esac
+            local rest="${line#*=}" seg lo hi
+            local IFS=','
+            for seg in ${rest}; do
+                if [ "${seg}" = "c" ]; then continue; fi
+                case "${seg}" in
+                    [0-9]*-[0-9]*) ;;
+                    *) return 1 ;;
+                esac
+                lo="${seg%%-*}"; hi="${seg##*-}"
+                case "${lo}${hi}" in *[!0-9]*) return 1 ;; esac
+                case "${lo}" in 0?*) return 1 ;; esac
+                case "${hi}" in 0?*) return 1 ;; esac
+                [ "${lo}" -ge 1 ] && [ "${lo}" -le "${hi}" ] \
+                    && [ "${hi}" -le 4096 ] || return 1
+            done
+            IFS=';'
+        fi
+        idx=$((idx + 1))
+    done
+    unset IFS
+    [ "${idx}" -eq $((stop + 1)) ]
+}
+
+random_anytls_padding() {
+    # 在官方默认方案结构内扰动数值：stop 与行数不变，
+    # 各段范围量级与默认相近（前期填充总量不夸张）。
+    local a lo hi out i seg
+    a="$(random_range 24 40)"
+    lo="$(random_range 80 140)"; hi=$((lo + $(random_range 200 360)))
+    out="stop=8;0=${a}-${a};1=${lo}-${hi}"
+    # 第 2 行：首段 + 3 组 c,大段（同默认结构）
+    lo="$(random_range 320 480)"; hi=$((lo + $(random_range 80 160)))
+    seg="2=${lo}-${hi}"
+    for i in 1 2 3; do
+        lo="$(random_range 420 620)"; hi=$((lo + $(random_range 300 560)))
+        seg="${seg},c,${lo}-${hi}"
+    done
+    out="${out};${seg}"
+    a="$(random_range 8 12)"
+    lo="$(random_range 420 620)"; hi=$((lo + $(random_range 300 560)))
+    out="${out};3=${a}-${a},${lo}-${hi}"
+    for i in 4 5 6 7; do
+        lo="$(random_range 420 620)"; hi=$((lo + $(random_range 300 560)))
+        out="${out};${i}=${lo}-${hi}"
+    done
+    printf '%s' "${out}"
+}
+
+ensure_anytls_padding() {
+    feature_enabled anytls || return 0
+    anytls_padding_valid "${CFG_ANYTLS_PADDING:-}" && return 0
+    CFG_ANYTLS_PADDING="$(random_anytls_padding)"
+}
+
+anytls_padding_json() {
+    # 输出 JSON 数组字面量（scheme 字符集仅数字/字母/=,-,; 安全）
+    printf '["%s"]' "$(printf '%s' "${CFG_ANYTLS_PADDING}" | sed 's/;/","/g')"
+}
+
+hy2_obfs_display() {
+    # 当前混淆显示名：关 / gecko / salamander。类型无记录
+    # （存量）按现有实际配置 Salamander 显示，不自动迁移。
+    if [ "${CFG_HY2_OBFS:-1}" != "1" ]; then
+        printf '关'
+    elif [ "${CFG_HY2_OBFS_TYPE:-}" = "gecko" ]; then
+        printf 'gecko'
+    else
+        printf 'salamander'
+    fi
+}
+
+ensure_hy2_obfs() {
+    # 类型无记录补 Salamander（存量实际配置）；新装入口已显式
+    # 设 gecko/用户选择，不走这里改默认。gecko 包大小无记录
+    # 或不合法时随机生成一次（min<max<=1452），之后稳定。
+    case "${CFG_HY2_OBFS_TYPE:-}" in
+        gecko|salamander) ;;
+        *) CFG_HY2_OBFS_TYPE="salamander" ;;
+    esac
+    if [ "${CFG_HY2_OBFS_TYPE}" = "gecko" ]; then
+        case "${CFG_HY2_GECKO_MIN:-}" in ''|*[!0-9]*) CFG_HY2_GECKO_MIN="" ;; esac
+        case "${CFG_HY2_GECKO_MAX:-}" in ''|*[!0-9]*) CFG_HY2_GECKO_MAX="" ;; esac
+        if [ -z "${CFG_HY2_GECKO_MIN}" ] || [ -z "${CFG_HY2_GECKO_MAX}" ] \
+            || [ "${CFG_HY2_GECKO_MIN}" -lt 128 ] \
+            || [ "${CFG_HY2_GECKO_MIN}" -ge "${CFG_HY2_GECKO_MAX}" ] \
+            || [ "${CFG_HY2_GECKO_MAX}" -gt 1452 ]; then
+            CFG_HY2_GECKO_MIN="$(random_range 400 700)"
+            CFG_HY2_GECKO_MAX="$(random_range 1000 1452)"
+        fi
+    fi
+}
+
+hy2_obfs_json() {
+    # sing-box obfs 对象字面量（调用方已确认混淆开且密码非空）
+    ensure_hy2_obfs
+    if [ "${CFG_HY2_OBFS_TYPE}" = "gecko" ]; then
+        printf '"obfs": { "type": "gecko", "password": "%s", "min_packet_size": %s, "max_packet_size": %s }' \
+            "$(json_escape "${CFG_HY2_OBFS_PASSWORD}")" \
+            "${CFG_HY2_GECKO_MIN}" "${CFG_HY2_GECKO_MAX}"
+    else
+        printf '"obfs": { "type": "salamander", "password": "%s" }' \
+            "$(json_escape "${CFG_HY2_OBFS_PASSWORD}")"
+    fi
+}
+
+prompt_hy2_obfs_type() {
+    # 交互选 Hy2 混淆类型（编号，回车默认 gecko）。兼容要求
+    # 正常说明、让用户知情选择，不用警告语气。0/EOF 返回 1。
+    local answer=""
+    while :; do
+        cat <<'EOF'
+Hysteria2 混淆类型:
+
+  1) gecko（默认，握手包随机分片；客户端需 sing-box 1.14+ / mihomo 1.19.26+ / hysteria 2.9.2+，老客户端可能丢节点）
+
+  2) salamander（兼容面最广）
+
+  3) 关闭混淆
+
+  0) 返回
+
+EOF
+        printf '选择（回车=1）: '
+        prompt_read answer || return 1
+        case "$(normalize_number "${answer}")" in
+            ''|1) CFG_HY2_OBFS=1; CFG_HY2_OBFS_TYPE="gecko"; return 0 ;;
+            2) CFG_HY2_OBFS=1; CFG_HY2_OBFS_TYPE="salamander"; return 0 ;;
+            3) CFG_HY2_OBFS=0; CFG_HY2_OBFS_TYPE="salamander"; return 0 ;;
+            0) return 1 ;;
+            *) printf '输入不合法，请选 1/2/3/0。\n\n' ;;
+        esac
+    done
+}
+
+collect_hy2_obfs_interactive() {
+    # 选了 Hy2 时定混淆类型：环境变量已给则照用，否则编号
+    # 选择（回车默认 gecko，含兼容说明）。
+    feature_enabled hy2 || return 0
+    local preset
+    preset="$(printf '%s' "${HY2_OBFS_TYPE:-}" | tr 'A-Z' 'a-z')"
+    case "${preset}" in
+        gecko|salamander)
+            CFG_HY2_OBFS=1; CFG_HY2_OBFS_TYPE="${preset}"; return 0 ;;
+        off|none)
+            CFG_HY2_OBFS=0; CFG_HY2_OBFS_TYPE="salamander"; return 0 ;;
+        '') ;;
+        *) die "HY2_OBFS_TYPE 不合法: ${preset}（可选 gecko/salamander，默认 gecko）。" ;;
+    esac
+    prompt_hy2_obfs_type
+}
+
+camo_pick() {
+    # $1 种子整数 $2 盐 $3 选项数：确定性伪随机下标（同种子
+    # 同结果，保证同机页面身份稳定；不同种子组合各异）。
+    local x=$(( ($1 ^ ($2 * 2654435761)) & 2147483647 ))
+    x=$(( (x * 1103515245 + 12345) & 2147483647 ))
+    printf '%s' "$((x % $3))"
+}
+
 ensure_camo_identity() {
     # 已存身份/指标沿用不重抽；存量安装无此字段时在此抽取，
     # 随后的 write_env_file 会把新值持久化。
@@ -7202,6 +7443,12 @@ ensure_camo_identity() {
     esac
     if ! printf '%s' "${CFG_CAMO_EXT:-}" | grep -qE '^[0-9]{4}$'; then
         CFG_CAMO_EXT="$(random_range 1000 9999)"
+    fi
+    # 页面随机种子：标题/文案/登录接口/报错/结构变体由此派生，
+    # 存状态沿用（repair/更新/改域名不重刷，页面身份稳定）；
+    # 存量无种子时生成一次并随落盘持久化。
+    if ! printf '%s' "${CFG_CAMO_PAGE_SEED:-}" | grep -qE '^[0-9a-f]{8,16}$'; then
+        CFG_CAMO_PAGE_SEED="$(openssl rand -hex 6)"
     fi
 }
 
@@ -7282,101 +7529,202 @@ write_camo_site() {
         steel)  brand="#0369a1"; brand_dark="#075985"; tint="#e0f2fe"; hero_from="#0c3a54"; bg_from="#e0edf5" ;;
         *)      brand="#14539e"; brand_dark="#0d3f78"; tint="#e8f0f9"; hero_from="#0b2f5e"; bg_from="#e3ecf6" ;;
     esac
+
+    # 页面变体全部由状态里的种子派生：同机重生成完全一致，
+    # 不同机器标题/文案/配色细节/登录接口/报错/结构组合各异，
+    # 避免所有安装同一套页面指纹被批量标记。
+    local seed_num=$((16#${CFG_CAMO_PAGE_SEED:0:8}))
+    local cls="-${CFG_CAMO_PAGE_SEED:6:4}"
+    local portal_names=("Employee Portal" "Staff Portal" "Internal Portal" \
+        "Workplace Portal" "Company Intranet" "Employee Center")
+    local portal_name="${portal_names[$(camo_pick "${seed_num}" 11 6)]}"
+    local title_suffix home_title
+    case "$(camo_pick "${seed_num}" 12 4)" in
+        0) title_suffix="- ${company} Portal" ;;
+        1) title_suffix="| ${company} ${portal_name}" ;;
+        2) title_suffix="- ${company} ${portal_name}" ;;
+        *) title_suffix="| ${company} Internal" ;;
+    esac
+    local login_heads=("Employee Sign In" "Staff Sign In" "Portal Sign In" "Account Sign In")
+    local login_h2="${login_heads[$(camo_pick "${seed_num}" 13 4)]}"
+    case "$(camo_pick "${seed_num}" 14 4)" in
+        0) home_title="${login_h2} - ${company} Portal" ;;
+        1) home_title="${company} ${portal_name} - Sign In" ;;
+        2) home_title="Sign In | ${company} ${portal_name}" ;;
+        *) home_title="${company} ${portal_name}" ;;
+    esac
+    local hero_tags=("${company_short} Internal" "Internal Use Only" \
+        "${company_short} Workplace" "Staff Access")
+    local hero_tag="${hero_tags[$(camo_pick "${seed_num}" 15 4)]}"
+    local hero_h1 hero_p
+    case "$(camo_pick "${seed_num}" 16 4)" in
+        0) hero_h1="One portal for every<br>company system"
+           hero_p="Approvals, email, attendance, expenses and documents &mdash; sign in once with your company account and reach everything from here, on campus or on the road." ;;
+        1) hero_h1="Your workplace,<br>all in one place"
+           hero_p="Company announcements, internal systems and support resources in a single sign-in. Use your employee account to continue." ;;
+        2) hero_h1="Welcome to the<br>${company_short} intranet"
+           hero_p="Find the tools you use every day &mdash; workspace, webmail, attendance and expenses &mdash; behind one secure sign-in." ;;
+        *) hero_h1="Everything you need,<br>one sign-in away"
+           hero_p="Access internal applications, read the latest notices and get help from IT, whether you are in the office or working remotely." ;;
+    esac
+    local login_intros=(
+        "Sign in with your company account. New joiners: see the account setup guide in the Help Center before your first sign-in."
+        "Use your employee ID and password to continue. Accounts are provisioned by Human Resources on your first day."
+        "Authorized staff only. If this is your first sign-in, please read the account guide under Help first.")
+    local login_intro="${login_intros[$(camo_pick "${seed_num}" 17 3)]}"
+    local user_labels=("Employee ID / Username" "Username" "Employee ID" "Company Account")
+    local user_label="${user_labels[$(camo_pick "${seed_num}" 18 4)]}"
+    local login_btns=("Sign In" "Log In" "Sign in to Portal" "Continue")
+    local login_btn="${login_btns[$(camo_pick "${seed_num}" 19 4)]}"
+    local lock_mins=(10 15 20 30)
+    local lock_min="${lock_mins[$(camo_pick "${seed_num}" 20 4)]}"
+    local err_texts=(
+        "Incorrect username or password. Please check and try again. Five failed attempts will lock your account for ${lock_min} minutes."
+        "The account name or password you entered is incorrect. Repeated failures will lock the account for ${lock_min} minutes."
+        "Sign-in failed. Please verify your employee ID and password, then try again."
+        "We could not verify your credentials. Check Caps Lock and try again; contact the service desk if the problem persists.")
+    local err_text="${err_texts[$(camo_pick "${seed_num}" 21 4)]}"
+    local login_words=(auth signin login access sso account)
+    local login_path="/${login_words[$(camo_pick "${seed_num}" 22 6)]}-${CFG_CAMO_PAGE_SEED:8:4}"
+    local form_bases=(login-form signin-form auth-form portal-login)
+    local form_id="${form_bases[$(camo_pick "${seed_num}" 23 4)]}-${CFG_CAMO_PAGE_SEED:8:4}"
+    local user_bases=(username employee-id account user-id)
+    local user_id="${user_bases[$(camo_pick "${seed_num}" 24 4)]}-${CFG_CAMO_PAGE_SEED:8:4}"
+    local pw_id="password-${CFG_CAMO_PAGE_SEED:8:4}"
+    local err_bases=(login-error signin-error auth-error)
+    local err_id="${err_bases[$(camo_pick "${seed_num}" 25 3)]}-${CFG_CAMO_PAGE_SEED:8:4}"
+    local nav_notices=(Announcements Notices "Company News")
+    local nav_notice="${nav_notices[$(camo_pick "${seed_num}" 26 3)]}"
+    local nav_systems=(Systems Applications "Internal Systems")
+    local nav_system="${nav_systems[$(camo_pick "${seed_num}" 27 3)]}"
+    local nav_helps=("Help Center" "Help Desk" Support)
+    local nav_help="${nav_helps[$(camo_pick "${seed_num}" 28 3)]}"
+    local pill_texts=("All systems normal" "Systems operational" "All services available")
+    local pill_text="${pill_texts[$(camo_pick "${seed_num}" 29 3)]}"
+    local dept_names=("Information Technology Department" "IT Department" "Digital Workplace Team")
+    local dept_name="${dept_names[$(camo_pick "${seed_num}" 30 3)]}"
+    local mail_locals=(it-helpdesk helpdesk it-support servicedesk)
+    local mail_local="${mail_locals[$(camo_pick "${seed_num}" 31 4)]}"
+    local desk_hours_list=("weekdays 9:00&ndash;18:00" "Mon&ndash;Fri 08:30&ndash;17:30" "weekdays 9:00&ndash;17:30")
+    local desk_hours="${desk_hours_list[$(camo_pick "${seed_num}" 32 3)]}"
+    local forgot_texts=(
+        "Forgot your password? Contact the service desk to reset it, or see the"
+        "Locked out or forgot your password? The service desk can reset it; details in the"
+        "Need a password reset? Call the service desk, or check the")
+    local forgot_text="${forgot_texts[$(camo_pick "${seed_num}" 33 3)]}"
+    local radii=(6 8 10 12 14) gaps=(12 14 16 18 20) pads=(16 18 20 22 24)
+    local css_radius="${radii[$(camo_pick "${seed_num}" 34 5)]}"
+    local css_gap="${gaps[$(camo_pick "${seed_num}" 35 5)]}"
+    local css_pad="${pads[$(camo_pick "${seed_num}" 36 5)]}"
+    local font_sizes=(13.5 14 14.5 15) head_sizes=(15 16 17)
+    local css_fs="${font_sizes[$(camo_pick "${seed_num}" 37 4)]}"
+    local css_fsh="${head_sizes[$(camo_pick "${seed_num}" 38 3)]}"
+    local max_widths=(980 1024 1080 1120)
+    local css_maxw="${max_widths[$(camo_pick "${seed_num}" 39 4)]}"
+    local hero_angle=$((100 + $(camo_pick "${seed_num}" 40 41)))
+    local bg_angle=$((140 + $(camo_pick "${seed_num}" 41 41)))
+    local fav_rxs=(8 10 12 14 16)
+    local fav_rx="${fav_rxs[$(camo_pick "${seed_num}" 42 5)]}"
+    local icon_prefixes=(i ic icon glyph)
+    local icon_prefix="${icon_prefixes[$(camo_pick "${seed_num}" 43 4)]}"
+    local section_order="$(camo_pick "${seed_num}" 44 3)"
+    local login_first="$(camo_pick "${seed_num}" 45 2)"
+    local rotate_by="$(camo_pick "${seed_num}" 46 6)"
     mkdir -p "${root}/assets"
-    printf ':root{--ink:#1c2733;--muted:#5b6b7a;--brand:%s;--brand-dark:%s;--tint:%s;--hero-from:%s;--bg-from:%s;--line:#d9e2ec;--radius:10px;--gap:16px;--pad:20px;--fs:14px;--fs-sm:12.5px;--fs-h:16px}\n' \
+    printf ':root{--ink:#1c2733;--muted:#5b6b7a;--brand:%s;--brand-dark:%s;--tint:%s;--hero-from:%s;--bg-from:%s;--line:#d9e2ec;--radius:%spx;--gap:%spx;--pad:%spx;--fs:%spx;--fs-sm:12.5px;--fs-h:%spx;--maxw:%spx}\n' \
         "${brand}" "${brand_dark}" "${tint}" "${hero_from}" "${bg_from}" \
+        "${css_radius}" "${css_gap}" "${css_pad}" "${css_fs}" \
+        "${css_fsh}" "${css_maxw}" \
         > "${root}/assets/style.css"
-    cat >> "${root}/assets/style.css" <<'EOF'
+    cat >> "${root}/assets/style.css" <<EOF
 *{box-sizing:border-box}
-body{margin:0;font-family:"Segoe UI",system-ui,-apple-system,"Helvetica Neue",Arial,sans-serif;color:var(--ink);font-size:var(--fs);min-height:100vh;background:linear-gradient(160deg,var(--bg-from),#eef2f6 45%,var(--bg-from))}
+body{margin:0;font-family:"Segoe UI",system-ui,-apple-system,"Helvetica Neue",Arial,sans-serif;color:var(--ink);font-size:var(--fs);min-height:100vh;background:linear-gradient(${bg_angle}deg,var(--bg-from),#eef2f6 45%,var(--bg-from))}
 header{position:relative;background:rgba(255,255,255,.95);border-bottom:1px solid var(--line)}
-.nav{max-width:1080px;margin:0 auto;padding:10px 20px;display:flex;gap:24px;align-items:center;flex-wrap:wrap}
-.logo{display:flex;align-items:center;gap:10px;font-weight:700;font-size:17px;color:var(--brand)}
-.logo svg{width:32px;height:32px;flex:none}
-.logo small{display:block;font-weight:500;font-size:10px;color:var(--muted);letter-spacing:1.6px;text-transform:uppercase}
-.nav a{color:var(--ink);text-decoration:none;font-size:var(--fs)}
-.nav a:hover{color:var(--brand)}
-.nav .spacer{flex:1}
-.nav .pill{font-size:var(--fs-sm);color:#0b6e4f;background:#e2f4ec;border:1px solid #b7e2cf;border-radius:999px;padding:4px 11px;display:inline-flex;gap:6px;align-items:center}
-.dot{width:8px;height:8px;border-radius:50%;background:#17a673;flex:none}
-.wrap{position:relative;max-width:1080px;margin:24px auto;padding:0 20px}
-/* unified icon system: 24x24 viewBox, stroke 2, fixed display sizes */
-.ic{width:40px;height:40px;border-radius:var(--radius);display:inline-flex;align-items:center;justify-content:center;color:var(--brand);background:var(--tint);flex:none}
-.ic svg{width:20px;height:20px;flex:none;display:block}
-.ic-sm{width:32px;height:32px}
-.ic-sm svg{width:16px;height:16px}
-.hero{overflow:hidden;border-radius:var(--radius);color:#fff;margin-bottom:var(--gap);background:linear-gradient(115deg,var(--hero-from),var(--brand))}
-.hero-in{display:grid;grid-template-columns:1.2fr .8fr;gap:var(--gap);align-items:center;padding:24px 28px}
-.hero h1{margin:0 0 8px;font-size:26px;line-height:1.25}
-.hero p{margin:0;color:rgba(255,255,255,.85);line-height:1.6;font-size:var(--fs);max-width:500px}
-.hero .tag{display:inline-block;font-size:11px;letter-spacing:2px;text-transform:uppercase;color:rgba(255,255,255,.85);border:1px solid rgba(255,255,255,.45);border-radius:999px;padding:3px 10px;margin-bottom:12px}
-.hero-art{width:100%;max-width:300px;height:auto;display:block;margin:0 auto}
-@media(max-width:760px){.hero-in{grid-template-columns:1fr;padding:20px}.hero h1{font-size:22px}.hero-art{max-width:220px}}
-.grid{display:grid;grid-template-columns:340px 1fr;gap:var(--gap);align-items:stretch}
-@media(max-width:760px){.grid{grid-template-columns:1fr}}
-.card{background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:var(--pad);height:100%}
-.card h2{margin:0 0 14px;font-size:var(--fs-h);display:flex;align-items:center;gap:10px}
+.nav${cls}{max-width:var(--maxw);margin:0 auto;padding:10px 20px;display:flex;gap:24px;align-items:center;flex-wrap:wrap}
+.logo${cls}{display:flex;align-items:center;gap:10px;font-weight:700;font-size:17px;color:var(--brand)}
+.logo${cls} svg{width:32px;height:32px;flex:none}
+.logo${cls} small{display:block;font-weight:500;font-size:10px;color:var(--muted);letter-spacing:1.6px;text-transform:uppercase}
+.nav${cls} a{color:var(--ink);text-decoration:none;font-size:var(--fs)}
+.nav${cls} a:hover{color:var(--brand)}
+.nav${cls} .spacer${cls}{flex:1}
+.nav${cls} .pill${cls}{font-size:var(--fs-sm);color:#0b6e4f;background:#e2f4ec;border:1px solid #b7e2cf;border-radius:999px;padding:4px 11px;display:inline-flex;gap:6px;align-items:center}
+.dot${cls}{width:8px;height:8px;border-radius:50%;background:#17a673;flex:none}
+.wrap${cls}{position:relative;max-width:var(--maxw);margin:24px auto;padding:0 20px}
+.ic${cls}{width:40px;height:40px;border-radius:var(--radius);display:inline-flex;align-items:center;justify-content:center;color:var(--brand);background:var(--tint);flex:none}
+.ic${cls} svg{width:20px;height:20px;flex:none;display:block}
+.ic-sm${cls}{width:32px;height:32px}
+.ic-sm${cls} svg{width:16px;height:16px}
+.hero${cls}{overflow:hidden;border-radius:var(--radius);color:#fff;margin-bottom:var(--gap);background:linear-gradient(${hero_angle}deg,var(--hero-from),var(--brand))}
+.hero-in${cls}{display:grid;grid-template-columns:1.2fr .8fr;gap:var(--gap);align-items:center;padding:24px 28px}
+.hero${cls} h1{margin:0 0 8px;font-size:26px;line-height:1.25}
+.hero${cls} p{margin:0;color:rgba(255,255,255,.85);line-height:1.6;font-size:var(--fs);max-width:500px}
+.hero${cls} .tag${cls}{display:inline-block;font-size:11px;letter-spacing:2px;text-transform:uppercase;color:rgba(255,255,255,.85);border:1px solid rgba(255,255,255,.45);border-radius:999px;padding:3px 10px;margin-bottom:12px}
+.hero-art${cls}{width:100%;max-width:300px;height:auto;display:block;margin:0 auto}
+@media(max-width:760px){.hero-in${cls}{grid-template-columns:1fr;padding:20px}.hero${cls} h1{font-size:22px}.hero-art${cls}{max-width:220px}}
+.grid${cls}{display:grid;grid-template-columns:340px 1fr;gap:var(--gap);align-items:stretch}
+@media(max-width:760px){.grid${cls}{grid-template-columns:1fr}}
+.card${cls}{background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:var(--pad);height:100%}
+.card${cls} h2{margin:0 0 14px;font-size:var(--fs-h);display:flex;align-items:center;gap:10px}
 label{display:block;font-size:13px;color:var(--muted);margin:12px 0 5px}
 input{width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;font-size:15px;background:#fbfdff}
 input:focus{outline:2px solid color-mix(in srgb,var(--brand) 35%,transparent);border-color:var(--brand)}
 button{width:100%;margin-top:16px;padding:11px;border:0;border-radius:6px;background:var(--brand);color:#fff;font-size:15px;cursor:pointer}
 button:hover{background:var(--brand-dark)}
-.err{display:none;margin-top:12px;padding:9px 12px;background:#fdf0f0;border:1px solid #f0c9c9;border-radius:6px;color:#9c2b2b;font-size:13px}
+.err${cls}{display:none;margin-top:12px;padding:9px 12px;background:#fdf0f0;border:1px solid #f0c9c9;border-radius:6px;color:#9c2b2b;font-size:13px}
 ul{margin:0;padding-left:18px;line-height:2}
 a{color:var(--brand);text-decoration:none}a:hover{text-decoration:underline}
-.meta{color:var(--muted);font-size:13px}
-footer{position:relative;max-width:1080px;margin:10px auto 32px;padding:0 20px;color:var(--muted);font-size:13px;line-height:1.9}
+.meta${cls}{color:var(--muted);font-size:13px}
+footer{position:relative;max-width:var(--maxw);margin:10px auto 32px;padding:0 20px;color:var(--muted);font-size:13px;line-height:1.9}
 table{width:100%;border-collapse:collapse;font-size:var(--fs)}
 td,th{border-bottom:1px solid var(--line);padding:9px 6px;text-align:left;vertical-align:top}
-.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:var(--gap);margin:var(--gap) 0}
-@media(max-width:760px){.stats{grid-template-columns:repeat(2,1fr)}}
-.stat{background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:16px;height:100%}
-.stat .num{font-size:24px;font-weight:700;color:var(--brand-dark);line-height:1.15}
-.stat .num span{font-size:14px;color:var(--muted)}
-.stat .lbl{font-size:var(--fs-sm);color:var(--muted);margin-top:5px;display:flex;gap:6px;align-items:center}
-.stat .lbl svg{width:16px;height:16px;color:var(--brand);flex:none;display:block}
-.sysgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:var(--gap)}
-@media(max-width:760px){.sysgrid{grid-template-columns:repeat(2,1fr)}}
-@media(max-width:430px){.sysgrid{grid-template-columns:1fr}}
-.sys{display:block;border:1px solid var(--line);border-radius:var(--radius);padding:16px;background:#fff;color:var(--ink);height:100%}
-.sys:hover{border-color:var(--brand);text-decoration:none}
-.sys .ic{margin-bottom:10px}
-.sys b{display:block;font-size:15px;margin-bottom:3px}
-.sys span{font-size:var(--fs-sm);color:var(--muted);line-height:1.5;display:block}
-.badge{display:inline-block;font-size:11px;font-weight:600;letter-spacing:.4px;border-radius:999px;padding:2px 9px;vertical-align:1px;margin-right:7px;background:var(--tint);color:var(--brand-dark)}
-.news{list-style:none;padding:0;line-height:1.55}
-.news li{padding:10px 0;border-bottom:1px solid var(--line)}
-.news li:last-child{border-bottom:0}
-.news .meta{display:block;margin-top:3px}
-.statusbar{position:relative;max-width:1080px;margin:20px auto 0;padding:0 20px}
-.statusbar-in{display:flex;flex-wrap:wrap;gap:8px 24px;align-items:center;background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:12px 16px;font-size:13px;color:var(--muted)}
-.statusbar b{color:var(--ink);font-weight:600}
-.statusbar .item{display:inline-flex;gap:7px;align-items:center}
-.pagehead{display:flex;gap:14px;align-items:center;margin-bottom:var(--gap)}
-.pagehead h1{margin:0;font-size:22px}
-.pagehead p{margin:4px 0 0;color:var(--muted);font-size:var(--fs)}
-.helplist{list-style:none;padding:0;line-height:1.6}
-.helplist li{display:flex;gap:12px;padding:12px 0;border-bottom:1px solid var(--line);align-items:flex-start}
-.helplist li:last-child{border-bottom:0}
-.notfound{text-align:center;padding:20px 10px}
-.notfound svg{width:min(260px,75vw);height:auto}
-.notfound .code{font-size:48px;font-weight:800;letter-spacing:2px;color:var(--brand-dark);line-height:1.1}
+.stats${cls}{display:grid;grid-template-columns:repeat(4,1fr);gap:var(--gap);margin:var(--gap) 0}
+@media(max-width:760px){.stats${cls}{grid-template-columns:repeat(2,1fr)}}
+.stat${cls}{background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:16px;height:100%}
+.stat${cls} .num${cls}{font-size:24px;font-weight:700;color:var(--brand-dark);line-height:1.15}
+.stat${cls} .num${cls} span{font-size:14px;color:var(--muted)}
+.stat${cls} .lbl${cls}{font-size:var(--fs-sm);color:var(--muted);margin-top:5px;display:flex;gap:6px;align-items:center}
+.stat${cls} .lbl${cls} svg{width:16px;height:16px;color:var(--brand);flex:none;display:block}
+.sysgrid${cls}{display:grid;grid-template-columns:repeat(3,1fr);gap:var(--gap)}
+@media(max-width:760px){.sysgrid${cls}{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:430px){.sysgrid${cls}{grid-template-columns:1fr}}
+.sys${cls}{display:block;border:1px solid var(--line);border-radius:var(--radius);padding:16px;background:#fff;color:var(--ink);height:100%}
+.sys${cls}:hover{border-color:var(--brand);text-decoration:none}
+.sys${cls} .ic${cls}{margin-bottom:10px}
+.sys${cls} b{display:block;font-size:15px;margin-bottom:3px}
+.sys${cls} span{font-size:var(--fs-sm);color:var(--muted);line-height:1.5;display:block}
+.badge${cls}{display:inline-block;font-size:11px;font-weight:600;letter-spacing:.4px;border-radius:999px;padding:2px 9px;vertical-align:1px;margin-right:7px;background:var(--tint);color:var(--brand-dark)}
+.news${cls}{list-style:none;padding:0;line-height:1.55}
+.news${cls} li{padding:10px 0;border-bottom:1px solid var(--line)}
+.news${cls} li:last-child{border-bottom:0}
+.news${cls} .meta${cls}{display:block;margin-top:3px}
+.statusbar${cls}{position:relative;max-width:var(--maxw);margin:20px auto 0;padding:0 20px}
+.statusbar-in${cls}{display:flex;flex-wrap:wrap;gap:8px 24px;align-items:center;background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:12px 16px;font-size:13px;color:var(--muted)}
+.statusbar${cls} b{color:var(--ink);font-weight:600}
+.statusbar${cls} .item${cls}{display:inline-flex;gap:7px;align-items:center}
+.pagehead${cls}{display:flex;gap:14px;align-items:center;margin-bottom:var(--gap)}
+.pagehead${cls} h1{margin:0;font-size:22px}
+.pagehead${cls} p{margin:4px 0 0;color:var(--muted);font-size:var(--fs)}
+.helplist${cls}{list-style:none;padding:0;line-height:1.6}
+.helplist${cls} li{display:flex;gap:12px;padding:12px 0;border-bottom:1px solid var(--line);align-items:flex-start}
+.helplist${cls} li:last-child{border-bottom:0}
+.notfound${cls}{text-align:center;padding:20px 10px}
+.notfound${cls} svg{width:min(260px,75vw);height:auto}
+.notfound${cls} .code${cls}{font-size:48px;font-weight:800;letter-spacing:2px;color:var(--brand-dark);line-height:1.1}
 EOF
-    cat > "${root}/assets/app.js" <<'EOF'
-// Internal portal sign-in: client-side only, nothing is sent anywhere.
+    cat > "${root}/assets/app.js" <<EOF
 document.addEventListener('DOMContentLoaded', function () {
-  var form = document.getElementById('login-form');
+  var form = document.getElementById('${form_id}');
   if (form) {
     form.addEventListener('submit', function (ev) {
       ev.preventDefault();
-      var pw = document.getElementById('password');
-      var err = document.getElementById('login-error');
+      var pw = document.getElementById('${pw_id}');
+      var err = document.getElementById('${err_id}');
       if (pw) pw.value = '';
       if (err) err.style.display = 'block';
     });
   }
   var months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-  document.querySelectorAll('.rel-date').forEach(function (el) {
+  document.querySelectorAll('.rel-date${cls}').forEach(function (el) {
     var d = new Date(); d.setDate(d.getDate() - parseInt(el.getAttribute('data-days') || '0', 10));
     if (el.getAttribute('data-fmt') === 'iso') {
       el.textContent = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
@@ -7389,7 +7737,7 @@ document.addEventListener('DOMContentLoaded', function () {
 });
 EOF
     cat > "${root}/favicon.svg" <<EOF
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="${brand}"/><path d="M12 45 L32 15 L52 45 L41 45 L32 29 L23 45 Z" fill="#fff"/><circle cx="32" cy="49" r="3.4" fill="#fff"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="${fav_rx}" fill="${brand}"/><path d="M12 45 L32 15 L52 45 L41 45 L32 29 L23 45 Z" fill="#fff"/><circle cx="32" cy="49" r="3.4" fill="#fff"/></svg>
 EOF
     # 缓存标记用资产内容哈希前 8 位：内容变标记自动变（防旧缓存），
     # 每台机器因主题不同标记也不同，且不暴露脚本版本号。
@@ -7403,56 +7751,135 @@ EOF
 <link rel=\"stylesheet\" href=\"/assets/style.css?v=${asset_ver}\">"
     # SVG 图标库（内联 sprite，各页共用；无外部资源）
     local sprite="<svg width=\"0\" height=\"0\" style=\"position:absolute\" aria-hidden=\"true\"><defs>
-<symbol id=\"i-logo\" viewBox=\"0 0 64 64\"><rect width=\"64\" height=\"64\" rx=\"14\" fill=\"${brand}\"/><path d=\"M12 45 L32 15 L52 45 L41 45 L32 29 L23 45 Z\" fill=\"#fff\"/><circle cx=\"32\" cy=\"49\" r=\"3.4\" fill=\"#fff\"/></symbol>
-<symbol id=\"i-bell\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9\"/><path d=\"M13.7 21a2 2 0 0 1-3.4 0\"/></symbol>
-<symbol id=\"i-grid\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><rect x=\"3\" y=\"3\" width=\"7\" height=\"7\" rx=\"1.5\"/><rect x=\"14\" y=\"3\" width=\"7\" height=\"7\" rx=\"1.5\"/><rect x=\"3\" y=\"14\" width=\"7\" height=\"7\" rx=\"1.5\"/><rect x=\"14\" y=\"14\" width=\"7\" height=\"7\" rx=\"1.5\"/></symbol>
-<symbol id=\"i-mail\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"2\" y=\"4\" width=\"20\" height=\"16\" rx=\"2\"/><path d=\"m22 7-10 6L2 7\"/></symbol>
-<symbol id=\"i-clock\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M12 7v5l3 2\"/></symbol>
-<symbol id=\"i-receipt\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1z\"/><path d=\"M8 7h8M8 11h8M8 15h5\"/></symbol>
-<symbol id=\"i-kanban\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><rect x=\"3\" y=\"3\" width=\"5\" height=\"18\" rx=\"1\"/><rect x=\"10\" y=\"3\" width=\"5\" height=\"12\" rx=\"1\"/><rect x=\"17\" y=\"3\" width=\"5\" height=\"15\" rx=\"1\" transform=\"translate(-1 0)\"/></symbol>
-<symbol id=\"i-folder\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z\"/></symbol>
-<symbol id=\"i-shield\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5z\"/><path d=\"m9 12 2 2 4-4\"/></symbol>
-<symbol id=\"i-key\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"8\" cy=\"15\" r=\"4.5\"/><path d=\"m11.2 11.8 8.3-8.3M17 6l3 3M14 9l2.5 2.5\"/></symbol>
-<symbol id=\"i-user\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><circle cx=\"12\" cy=\"8\" r=\"4\"/><path d=\"M4 21c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5\"/></symbol>
-<symbol id=\"i-users\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><circle cx=\"9\" cy=\"8\" r=\"3.5\"/><path d=\"M2.5 20c0-3.4 2.9-5.5 6.5-5.5s6.5 2.1 6.5 5.5\"/><path d=\"M16 5.2a3.5 3.5 0 0 1 0 5.9M18.5 14.9c1.8.8 3 2.4 3 5.1\"/></symbol>
-<symbol id=\"i-globe\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M3 12h18M12 3c2.7 2.6 4 5.7 4 9s-1.3 6.4-4 9c-2.7-2.6-4-5.7-4-9s1.3-6.4 4-9z\"/></symbol>
-<symbol id=\"i-server\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><rect x=\"3\" y=\"4\" width=\"18\" height=\"7\" rx=\"2\"/><rect x=\"3\" y=\"13\" width=\"18\" height=\"7\" rx=\"2\"/><path d=\"M7 7.5h.01M7 16.5h.01\"/></symbol>
-<symbol id=\"i-building\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><path d=\"M4 21V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16\"/><path d=\"M16 9h3a1 1 0 0 1 1 1v11\"/><path d=\"M2 21h20M8 7h2M8 11h2M8 15h2M12 7h0M12 11h0\"/></symbol>
-<symbol id=\"i-help\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M9.5 9.3A2.6 2.6 0 1 1 12 12.5V14\"/><path d=\"M12 17.5h.01\"/></symbol>
-<symbol id=\"i-wifi\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><path d=\"M2.5 9a15 15 0 0 1 19 0M5.5 12.5a10.5 10.5 0 0 1 13 0M8.6 16a6 6 0 0 1 6.8 0\"/><path d=\"M12 19.5h.01\"/></symbol>
-<symbol id=\"i-check\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 12.5 9.5 18 20 6.5\"/></symbol>
+<symbol id=\"${icon_prefix}-logo\" viewBox=\"0 0 64 64\"><rect width=\"64\" height=\"64\" rx=\"${fav_rx}\" fill=\"${brand}\"/><path d=\"M12 45 L32 15 L52 45 L41 45 L32 29 L23 45 Z\" fill=\"#fff\"/><circle cx=\"32\" cy=\"49\" r=\"3.4\" fill=\"#fff\"/></symbol>
+<symbol id=\"${icon_prefix}-bell\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9\"/><path d=\"M13.7 21a2 2 0 0 1-3.4 0\"/></symbol>
+<symbol id=\"${icon_prefix}-grid\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><rect x=\"3\" y=\"3\" width=\"7\" height=\"7\" rx=\"1.5\"/><rect x=\"14\" y=\"3\" width=\"7\" height=\"7\" rx=\"1.5\"/><rect x=\"3\" y=\"14\" width=\"7\" height=\"7\" rx=\"1.5\"/><rect x=\"14\" y=\"14\" width=\"7\" height=\"7\" rx=\"1.5\"/></symbol>
+<symbol id=\"${icon_prefix}-mail\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"2\" y=\"4\" width=\"20\" height=\"16\" rx=\"2\"/><path d=\"m22 7-10 6L2 7\"/></symbol>
+<symbol id=\"${icon_prefix}-clock\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M12 7v5l3 2\"/></symbol>
+<symbol id=\"${icon_prefix}-receipt\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1z\"/><path d=\"M8 7h8M8 11h8M8 15h5\"/></symbol>
+<symbol id=\"${icon_prefix}-kanban\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><rect x=\"3\" y=\"3\" width=\"5\" height=\"18\" rx=\"1\"/><rect x=\"10\" y=\"3\" width=\"5\" height=\"12\" rx=\"1\"/><rect x=\"17\" y=\"3\" width=\"5\" height=\"15\" rx=\"1\" transform=\"translate(-1 0)\"/></symbol>
+<symbol id=\"${icon_prefix}-folder\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z\"/></symbol>
+<symbol id=\"${icon_prefix}-shield\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5z\"/><path d=\"m9 12 2 2 4-4\"/></symbol>
+<symbol id=\"${icon_prefix}-key\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"8\" cy=\"15\" r=\"4.5\"/><path d=\"m11.2 11.8 8.3-8.3M17 6l3 3M14 9l2.5 2.5\"/></symbol>
+<symbol id=\"${icon_prefix}-user\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><circle cx=\"12\" cy=\"8\" r=\"4\"/><path d=\"M4 21c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5\"/></symbol>
+<symbol id=\"${icon_prefix}-users\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><circle cx=\"9\" cy=\"8\" r=\"3.5\"/><path d=\"M2.5 20c0-3.4 2.9-5.5 6.5-5.5s6.5 2.1 6.5 5.5\"/><path d=\"M16 5.2a3.5 3.5 0 0 1 0 5.9M18.5 14.9c1.8.8 3 2.4 3 5.1\"/></symbol>
+<symbol id=\"${icon_prefix}-globe\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M3 12h18M12 3c2.7 2.6 4 5.7 4 9s-1.3 6.4-4 9c-2.7-2.6-4-5.7-4-9s1.3-6.4 4-9z\"/></symbol>
+<symbol id=\"${icon_prefix}-server\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><rect x=\"3\" y=\"4\" width=\"18\" height=\"7\" rx=\"2\"/><rect x=\"3\" y=\"13\" width=\"18\" height=\"7\" rx=\"2\"/><path d=\"M7 7.5h.01M7 16.5h.01\"/></symbol>
+<symbol id=\"${icon_prefix}-building\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><path d=\"M4 21V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16\"/><path d=\"M16 9h3a1 1 0 0 1 1 1v11\"/><path d=\"M2 21h20M8 7h2M8 11h2M8 15h2M12 7h0M12 11h0\"/></symbol>
+<symbol id=\"${icon_prefix}-help\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M9.5 9.3A2.6 2.6 0 1 1 12 12.5V14\"/><path d=\"M12 17.5h.01\"/></symbol>
+<symbol id=\"${icon_prefix}-wifi\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><path d=\"M2.5 9a15 15 0 0 1 19 0M5.5 12.5a10.5 10.5 0 0 1 13 0M8.6 16a6 6 0 0 1 6.8 0\"/><path d=\"M12 19.5h.01\"/></symbol>
+<symbol id=\"${icon_prefix}-check\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 12.5 9.5 18 20 6.5\"/></symbol>
 </defs></svg>"
-    local nav="<header><div class=\"nav\"><span class=\"logo\"><svg aria-hidden=\"true\"><use href=\"#i-logo\"/></svg><span>${company}<small>Employee Portal</small></span></span>
-<a href=\"/\">Home</a><a href=\"/notice.html\">Announcements</a><a href=\"/systems.html\">Systems</a><a href=\"/help.html\">Help Center</a><span class=\"spacer\"></span><span class=\"pill\"><span class=\"dot\"></span>All systems normal</span></div></header>"
-    local foot="<div class=\"statusbar\"><div class=\"statusbar-in\">
-<span class=\"item\"><span class=\"dot\"></span><b>Service status</b></span>
-<span class=\"item\">OA Workspace: Operational</span>
-<span class=\"item\">Webmail: Operational</span>
-<span class=\"item\">VPN Gateway: Operational</span>
-<span class=\"item\">Campus Wi-Fi: Operational</span>
+    local nav="<header><div class=\"nav${cls}\"><span class=\"logo${cls}\"><svg aria-hidden=\"true\"><use href=\"#${icon_prefix}-logo\"/></svg><span>${company}<small>${portal_name}</small></span></span>
+<a href=\"/\">Home</a><a href=\"/notice.html\">${nav_notice}</a><a href=\"/systems.html\">${nav_system}</a><a href=\"/help.html\">${nav_help}</a><span class=\"spacer${cls}\"></span><span class=\"pill${cls}\"><span class=\"dot${cls}\"></span>${pill_text}</span></div></header>"
+    local status_labels=("OA Workspace" "Webmail" "VPN Gateway" "Campus Wi-Fi")
+    local status_items="" _si
+    for _si in 0 1 2 3; do
+        status_items="${status_items}<span class=\"item${cls}\">${status_labels[$(( (_si + rotate_by) % 4 ))]}: Operational</span>
+"
+    done
+    local quick_heads=("Quick Links" "Shortcuts" "Common Systems")
+    local quick_head="${quick_heads[$(camo_pick "${seed_num}" 47 3)]}"
+    local foot="<div class=\"statusbar${cls}\"><div class=\"statusbar-in${cls}\">
+<span class=\"item${cls}\"><span class=\"dot${cls}\"></span><b>Service status</b></span>
+${status_items}
 </div></div>
-<footer>${company} &middot; Information Technology Department &middot; Internal system &mdash; authorized access only<br>
-Service desk: weekdays 9:00&ndash;18:00 &middot; ext. ${CFG_CAMO_EXT} &middot; <a href=\"mailto:it-helpdesk@${mail_domain}\">it-helpdesk@${mail_domain}</a><br>
+<footer>${company} &middot; ${dept_name} &middot; Internal system &mdash; authorized access only<br>
+Service desk: ${desk_hours} &middot; ext. ${CFG_CAMO_EXT} &middot; <a href=\"mailto:${mail_local}@${mail_domain}\">${mail_local}@${mail_domain}</a><br>
 &copy; <span id=\"year\">${year_now}</span> ${company}. All rights reserved.</footer>
 <script src=\"/assets/app.js?v=${asset_ver}\"></script>"
+    local login_card news_card stats_block quick_block grid_block index_body
+    login_card="$(cat <<EOF_CARD
+<section class="card${cls}">
+<h2><span class="ic${cls} ic-sm${cls}"><svg><use href="#${icon_prefix}-key"/></svg></span>${login_h2}</h2>
+<p class="meta${cls}">${login_intro}</p>
+<form id="${form_id}" method="post" action="${login_path}" autocomplete="off">
+<label for="${user_id}">${user_label}</label>
+<input id="${user_id}" name="${user_id}" type="text" autocomplete="username" placeholder="e.g. jsmith">
+<label for="${pw_id}">Password</label>
+<input id="${pw_id}" name="${pw_id}" type="password" autocomplete="current-password" placeholder="Enter your password">
+<button type="submit">${login_btn}</button>
+<div class="err${cls}" id="${err_id}">${err_text}</div>
+</form>
+<p class="meta${cls}">${forgot_text} <a href="/help.html">${nav_help}</a>.</p>
+</section>
+EOF_CARD
+)"
+    news_card="$(cat <<EOF_CARD
+<section class="card${cls}">
+<h2><span class="ic${cls} ic-sm${cls}"><svg><use href="#${icon_prefix}-bell"/></svg></span>${nav_notice}</h2>
+<ul class="news${cls}">
+<li><span class="badge${cls}">IT</span><a href="/notice.html">Office network upgrade and maintenance window</a><span class="meta${cls}">IT Department &middot; <span class="rel-date${cls}" data-days="${news1}">${date1}</span></span></li>
+<li><span class="badge${cls}">HR</span><a href="/notice.html">Updated onboarding account provisioning process</a><span class="meta${cls}">Human Resources &middot; <span class="rel-date${cls}" data-days="${news2}">${date2}</span></span></li>
+<li><span class="badge${cls}">Finance</span><a href="/notice.html">Travel expense submission policy (current edition)</a><span class="meta${cls}">Finance &middot; <span class="rel-date${cls}" data-days="${news3}">${date3}</span></span></li>
+<li><span class="badge${cls}">Admin</span><a href="/notice.html">Meeting room booking system user guide</a><span class="meta${cls}">Administration &middot; <span class="rel-date${cls}" data-days="${news4}">${date4}</span></span></li>
+<li><span class="badge${cls}">Security</span><a href="/notice.html">Security reminder: watch out for phishing email</a><span class="meta${cls}">IT Department &middot; <span class="rel-date${cls}" data-days="${news5}">${date5}</span></span></li>
+</ul>
+</section>
+EOF_CARD
+)"
+    stats_block="$(cat <<EOF_CARD
+<div class="stats${cls}">
+<div class="stat${cls}"><div class="num${cls}">${CFG_CAMO_UPTIME}<span>%</span></div><div class="lbl${cls}"><svg><use href="#${icon_prefix}-server"/></svg>Core systems uptime (90 days)</div></div>
+<div class="stat${cls}"><div class="num${cls}">${employees_fmt}<span>+</span></div><div class="lbl${cls}"><svg><use href="#${icon_prefix}-users"/></svg>Employees on the portal</div></div>
+<div class="stat${cls}"><div class="num${cls}">${CFG_CAMO_OFFICES}</div><div class="lbl${cls}"><svg><use href="#${icon_prefix}-building"/></svg>Offices connected worldwide</div></div>
+<div class="stat${cls}"><div class="num${cls}">24<span>/7</span></div><div class="lbl${cls}"><svg><use href="#${icon_prefix}-shield"/></svg>Security monitoring coverage</div></div>
+</div>
+EOF_CARD
+)"
+    quick_block="$(cat <<EOF_CARD
+<section class="card${cls}">
+<h2><span class="ic${cls} ic-sm${cls}"><svg><use href="#${icon_prefix}-grid"/></svg></span>${quick_head}</h2>
+<div class="sysgrid${cls}">
+<a class="sys${cls}" href="/systems.html"><span class="ic${cls}"><svg><use href="#${icon_prefix}-grid"/></svg></span><b>OA Workspace</b><span>Approvals, documents and workflows</span></a>
+<a class="sys${cls}" href="/systems.html"><span class="ic${cls}"><svg><use href="#${icon_prefix}-mail"/></svg></span><b>Webmail</b><span>Company email in your browser</span></a>
+<a class="sys${cls}" href="/systems.html"><span class="ic${cls}"><svg><use href="#${icon_prefix}-clock"/></svg></span><b>Attendance</b><span>Clock-in, leave and overtime</span></a>
+<a class="sys${cls}" href="/systems.html"><span class="ic${cls}"><svg><use href="#${icon_prefix}-receipt"/></svg></span><b>Expenses</b><span>Travel and daily expense claims</span></a>
+<a class="sys${cls}" href="/systems.html"><span class="ic${cls}"><svg><use href="#${icon_prefix}-kanban"/></svg></span><b>Project Management</b><span>Tasks, boards and milestones</span></a>
+<a class="sys${cls}" href="/systems.html"><span class="ic${cls}"><svg><use href="#${icon_prefix}-folder"/></svg></span><b>Document Center</b><span>Policies, templates and guides</span></a>
+</div>
+</section>
+EOF_CARD
+)"
+    # 元素顺序小扰动：登录/公告左右互换、统计/快捷上下互换
+    if [ "${login_first}" = "1" ]; then
+        grid_block="<div class=\"grid${cls}\">
+${news_card}
+${login_card}
+</div>"
+    else
+        grid_block="<div class=\"grid${cls}\">
+${login_card}
+${news_card}
+</div>"
+    fi
+    if [ "${section_order}" = "1" ]; then
+        index_body="${grid_block}
+${quick_block}
+${stats_block}"
+    else
+        index_body="${grid_block}
+${stats_block}
+${quick_block}"
+    fi
     cat > "${root}/index.html" <<EOF
 <!DOCTYPE html>
 <html lang="en">
 <head>
 ${head}
-<title>Employee Sign In - ${company} Portal</title>
+<title>${home_title}</title>
 </head>
 <body>
 ${sprite}
 ${nav}
-<div class="wrap">
-<section class="hero"><div class="hero-in">
+<div class="wrap${cls}">
+<section class="hero${cls}"><div class="hero-in${cls}">
 <div>
-<span class="tag">${company_short} Internal</span>
-<h1>One portal for every<br>company system</h1>
-<p>Approvals, email, attendance, expenses and documents &mdash; sign in once with your company account and reach everything from here, on campus or on the road.</p>
+<span class="tag${cls}">${hero_tag}</span>
+<h1>${hero_h1}</h1>
+<p>${hero_p}</p>
 </div>
-<svg class="hero-art" viewBox="0 0 420 260" role="img" aria-label="Global network illustration">
+<svg class="hero-art${cls}" viewBox="0 0 420 260" role="img" aria-label="Global network illustration">
 <circle cx="210" cy="130" r="86" fill="none" stroke="rgba(255,255,255,.55)" stroke-width="1.6"/>
 <ellipse cx="210" cy="130" rx="86" ry="34" fill="none" stroke="rgba(255,255,255,.35)" stroke-width="1.3"/>
 <ellipse cx="210" cy="130" rx="34" ry="86" fill="none" stroke="rgba(255,255,255,.35)" stroke-width="1.3"/>
@@ -7461,48 +7888,7 @@ ${nav}
 <g fill="#fff"><circle cx="60" cy="196" r="4.5"/><circle cx="360" cy="178" r="4.5"/><circle cx="210" cy="44" r="4"/></g>
 </svg>
 </div></section>
-<div class="grid">
-<section class="card">
-<h2><span class="ic ic-sm"><svg><use href="#i-key"/></svg></span>Employee Sign In</h2>
-<p class="meta">Sign in with your company account. New joiners: see the account setup guide in the Help Center before your first sign-in.</p>
-<form id="login-form" autocomplete="off">
-<label for="username">Employee ID / Username</label>
-<input id="username" name="username" type="text" autocomplete="username" placeholder="e.g. jsmith">
-<label for="password">Password</label>
-<input id="password" name="password" type="password" autocomplete="current-password" placeholder="Enter your password">
-<button type="submit">Sign In</button>
-<div class="err" id="login-error">Incorrect username or password. Please check and try again. Five failed attempts will lock your account for 15 minutes.</div>
-</form>
-<p class="meta">Forgot your password? Contact the service desk to reset it, or see the <a href="/help.html">Help Center</a>.</p>
-</section>
-<section class="card">
-<h2><span class="ic ic-sm"><svg><use href="#i-bell"/></svg></span>Announcements</h2>
-<ul class="news">
-<li><span class="badge">IT</span><a href="/notice.html">Office network upgrade and maintenance window</a><span class="meta">IT Department &middot; <span class="rel-date" data-days="${news1}">${date1}</span></span></li>
-<li><span class="badge">HR</span><a href="/notice.html">Updated onboarding account provisioning process</a><span class="meta">Human Resources &middot; <span class="rel-date" data-days="${news2}">${date2}</span></span></li>
-<li><span class="badge">Finance</span><a href="/notice.html">Travel expense submission policy (current edition)</a><span class="meta">Finance &middot; <span class="rel-date" data-days="${news3}">${date3}</span></span></li>
-<li><span class="badge">Admin</span><a href="/notice.html">Meeting room booking system user guide</a><span class="meta">Administration &middot; <span class="rel-date" data-days="${news4}">${date4}</span></span></li>
-<li><span class="badge">Security</span><a href="/notice.html">Security reminder: watch out for phishing email</a><span class="meta">IT Department &middot; <span class="rel-date" data-days="${news5}">${date5}</span></span></li>
-</ul>
-</section>
-</div>
-<div class="stats">
-<div class="stat"><div class="num">${CFG_CAMO_UPTIME}<span>%</span></div><div class="lbl"><svg><use href="#i-server"/></svg>Core systems uptime (90 days)</div></div>
-<div class="stat"><div class="num">${employees_fmt}<span>+</span></div><div class="lbl"><svg><use href="#i-users"/></svg>Employees on the portal</div></div>
-<div class="stat"><div class="num">${CFG_CAMO_OFFICES}</div><div class="lbl"><svg><use href="#i-building"/></svg>Offices connected worldwide</div></div>
-<div class="stat"><div class="num">24<span>/7</span></div><div class="lbl"><svg><use href="#i-shield"/></svg>Security monitoring coverage</div></div>
-</div>
-<section class="card">
-<h2><span class="ic ic-sm"><svg><use href="#i-grid"/></svg></span>Quick Links</h2>
-<div class="sysgrid">
-<a class="sys" href="/systems.html"><span class="ic"><svg><use href="#i-grid"/></svg></span><b>OA Workspace</b><span>Approvals, documents and workflows</span></a>
-<a class="sys" href="/systems.html"><span class="ic"><svg><use href="#i-mail"/></svg></span><b>Webmail</b><span>Company email in your browser</span></a>
-<a class="sys" href="/systems.html"><span class="ic"><svg><use href="#i-clock"/></svg></span><b>Attendance</b><span>Clock-in, leave and overtime</span></a>
-<a class="sys" href="/systems.html"><span class="ic"><svg><use href="#i-receipt"/></svg></span><b>Expenses</b><span>Travel and daily expense claims</span></a>
-<a class="sys" href="/systems.html"><span class="ic"><svg><use href="#i-kanban"/></svg></span><b>Project Management</b><span>Tasks, boards and milestones</span></a>
-<a class="sys" href="/systems.html"><span class="ic"><svg><use href="#i-folder"/></svg></span><b>Document Center</b><span>Policies, templates and guides</span></a>
-</div>
-</section>
+${index_body}
 </div>
 ${foot}
 </body>
@@ -7513,20 +7899,20 @@ EOF
 <html lang="en">
 <head>
 ${head}
-<title>Announcements - ${company} Portal</title>
+<title>${nav_notice} ${title_suffix}</title>
 </head>
 <body>
 ${sprite}
 ${nav}
-<div class="wrap"><section class="card">
-<div class="pagehead"><span class="ic"><svg><use href="#i-bell"/></svg></span><div><h1>Announcements</h1><p>Company notices from IT, HR, Finance and Administration.</p></div></div>
+<div class="wrap${cls}"><section class="card${cls}">
+<div class="pagehead${cls}"><span class="ic${cls}"><svg><use href="#${icon_prefix}-bell"/></svg></span><div><h1>${nav_notice}</h1><p>Company notices from IT, HR, Finance and Administration.</p></div></div>
 <table>
 <tr><th>Title</th><th>Department</th><th>Date</th></tr>
-<tr><td><span class="badge">IT</span>Office network upgrade and maintenance window</td><td>IT Department</td><td><span class="rel-date" data-days="${news1}" data-fmt="iso">${iso1}</span></td></tr>
-<tr><td><span class="badge">HR</span>Updated onboarding account provisioning process</td><td>Human Resources</td><td><span class="rel-date" data-days="${news2}" data-fmt="iso">${iso2}</span></td></tr>
-<tr><td><span class="badge">Finance</span>Travel expense submission policy (current edition)</td><td>Finance</td><td><span class="rel-date" data-days="${news3}" data-fmt="iso">${iso3}</span></td></tr>
-<tr><td><span class="badge">Admin</span>Meeting room booking system user guide</td><td>Administration</td><td><span class="rel-date" data-days="${news4}" data-fmt="iso">${iso4}</span></td></tr>
-<tr><td><span class="badge">Security</span>Security reminder: watch out for phishing email</td><td>IT Department</td><td><span class="rel-date" data-days="${news5}" data-fmt="iso">${iso5}</span></td></tr>
+<tr><td><span class="badge${cls}">IT</span>Office network upgrade and maintenance window</td><td>IT Department</td><td><span class="rel-date${cls}" data-days="${news1}" data-fmt="iso">${iso1}</span></td></tr>
+<tr><td><span class="badge${cls}">HR</span>Updated onboarding account provisioning process</td><td>Human Resources</td><td><span class="rel-date${cls}" data-days="${news2}" data-fmt="iso">${iso2}</span></td></tr>
+<tr><td><span class="badge${cls}">Finance</span>Travel expense submission policy (current edition)</td><td>Finance</td><td><span class="rel-date${cls}" data-days="${news3}" data-fmt="iso">${iso3}</span></td></tr>
+<tr><td><span class="badge${cls}">Admin</span>Meeting room booking system user guide</td><td>Administration</td><td><span class="rel-date${cls}" data-days="${news4}" data-fmt="iso">${iso4}</span></td></tr>
+<tr><td><span class="badge${cls}">Security</span>Security reminder: watch out for phishing email</td><td>IT Department</td><td><span class="rel-date${cls}" data-days="${news5}" data-fmt="iso">${iso5}</span></td></tr>
 </table>
 <p style="line-height:1.9">To improve office network stability, the IT Department will upgrade the core switching equipment in the coming days. Wired and wireless connectivity on campus may drop briefly during the maintenance window, so please save your work in advance and avoid scheduling important online meetings then. If you run into network problems, contact the service desk at ext. ${CFG_CAMO_EXT}.</p>
 </section></div>
@@ -7539,22 +7925,22 @@ EOF
 <html lang="en">
 <head>
 ${head}
-<title>Systems - ${company} Portal</title>
+<title>${nav_system} ${title_suffix}</title>
 </head>
 <body>
 ${sprite}
 ${nav}
-<div class="wrap"><section class="card">
-<div class="pagehead"><span class="ic"><svg><use href="#i-grid"/></svg></span><div><h1>Company Systems</h1><p>Every internal system, one sign-in. All entries require your company account.</p></div></div>
-<div class="sysgrid">
-<a class="sys" href="/systems.html"><span class="ic"><svg><use href="#i-grid"/></svg></span><b>OA Workspace</b><span>Approvals, documents, workflows<br>Owner: IT Department</span></a>
-<a class="sys" href="/systems.html"><span class="ic"><svg><use href="#i-mail"/></svg></span><b>Webmail</b><span>Company email<br>Owner: IT Department</span></a>
-<a class="sys" href="/systems.html"><span class="ic"><svg><use href="#i-clock"/></svg></span><b>Attendance</b><span>Clock-in, leave, overtime<br>Owner: Human Resources</span></a>
-<a class="sys" href="/systems.html"><span class="ic"><svg><use href="#i-receipt"/></svg></span><b>Expenses</b><span>Travel and daily expense claims<br>Owner: Finance</span></a>
-<a class="sys" href="/systems.html"><span class="ic"><svg><use href="#i-kanban"/></svg></span><b>Project Management</b><span>Tasks and milestones<br>Owner: Engineering Operations</span></a>
-<a class="sys" href="/systems.html"><span class="ic"><svg><use href="#i-folder"/></svg></span><b>Document Center</b><span>Policies and templates<br>Owner: Administration</span></a>
+<div class="wrap${cls}"><section class="card${cls}">
+<div class="pagehead${cls}"><span class="ic${cls}"><svg><use href="#${icon_prefix}-grid"/></svg></span><div><h1>${nav_system}</h1><p>Every internal system, one sign-in. All entries require your company account.</p></div></div>
+<div class="sysgrid${cls}">
+<a class="sys${cls}" href="/systems.html"><span class="ic${cls}"><svg><use href="#${icon_prefix}-grid"/></svg></span><b>OA Workspace</b><span>Approvals, documents, workflows<br>Owner: IT Department</span></a>
+<a class="sys${cls}" href="/systems.html"><span class="ic${cls}"><svg><use href="#${icon_prefix}-mail"/></svg></span><b>Webmail</b><span>Company email<br>Owner: IT Department</span></a>
+<a class="sys${cls}" href="/systems.html"><span class="ic${cls}"><svg><use href="#${icon_prefix}-clock"/></svg></span><b>Attendance</b><span>Clock-in, leave, overtime<br>Owner: Human Resources</span></a>
+<a class="sys${cls}" href="/systems.html"><span class="ic${cls}"><svg><use href="#${icon_prefix}-receipt"/></svg></span><b>Expenses</b><span>Travel and daily expense claims<br>Owner: Finance</span></a>
+<a class="sys${cls}" href="/systems.html"><span class="ic${cls}"><svg><use href="#${icon_prefix}-kanban"/></svg></span><b>Project Management</b><span>Tasks and milestones<br>Owner: Engineering Operations</span></a>
+<a class="sys${cls}" href="/systems.html"><span class="ic${cls}"><svg><use href="#${icon_prefix}-folder"/></svg></span><b>Document Center</b><span>Policies and templates<br>Owner: Administration</span></a>
 </div>
-<p class="meta" style="margin-top:16px">All systems above require sign-in. For access requests, contact the owning department.</p>
+<p class="meta${cls}" style="margin-top:16px">All systems above require sign-in. For access requests, contact the owning department.</p>
 </section></div>
 ${foot}
 </body>
@@ -7565,19 +7951,19 @@ EOF
 <html lang="en">
 <head>
 ${head}
-<title>Help Center - ${company} Portal</title>
+<title>${nav_help} ${title_suffix}</title>
 </head>
 <body>
 ${sprite}
 ${nav}
-<div class="wrap"><section class="card">
-<div class="pagehead"><span class="ic"><svg><use href="#i-help"/></svg></span><div><h1>Help Center</h1><p>Account, access and network questions &mdash; start here before calling the service desk.</p></div></div>
-<ul class="helplist">
-<li><span class="ic"><svg><use href="#i-user"/></svg></span><div><b>Account setup</b><br>New joiner accounts are provisioned by Human Resources; the initial password is sent by SMS.</div></li>
-<li><span class="ic"><svg><use href="#i-key"/></svg></span><div><b>Forgot your password</b><br>Bring your employee badge to the IT service desk, or call ext. ${CFG_CAMO_EXT} for identity verification and reset.</div></li>
-<li><span class="ic"><svg><use href="#i-shield"/></svg></span><div><b>Account lockout</b><br>Five incorrect password attempts lock the account for 15 minutes. Please do not keep retrying while locked.</div></li>
-<li><span class="ic"><svg><use href="#i-check"/></svg></span><div><b>Access requests</b><br>System access is granted after line-manager approval; submit the request in the OA Workspace.</div></li>
-<li><span class="ic"><svg><use href="#i-wifi"/></svg></span><div><b>Network issues</b><br>Restart your computer and check the cable connection first. If the problem persists, take a screenshot of the error and contact the service desk.</div></li>
+<div class="wrap${cls}"><section class="card${cls}">
+<div class="pagehead${cls}"><span class="ic${cls}"><svg><use href="#${icon_prefix}-help"/></svg></span><div><h1>${nav_help}</h1><p>Account, access and network questions &mdash; start here before calling the service desk.</p></div></div>
+<ul class="helplist${cls}">
+<li><span class="ic${cls}"><svg><use href="#${icon_prefix}-user"/></svg></span><div><b>Account setup</b><br>New joiner accounts are provisioned by Human Resources; the initial password is sent by SMS.</div></li>
+<li><span class="ic${cls}"><svg><use href="#${icon_prefix}-key"/></svg></span><div><b>Forgot your password</b><br>Bring your employee badge to the IT service desk, or call ext. ${CFG_CAMO_EXT} for identity verification and reset.</div></li>
+<li><span class="ic${cls}"><svg><use href="#${icon_prefix}-shield"/></svg></span><div><b>Account lockout</b><br>Five incorrect password attempts lock the account for 15 minutes. Please do not keep retrying while locked.</div></li>
+<li><span class="ic${cls}"><svg><use href="#${icon_prefix}-check"/></svg></span><div><b>Access requests</b><br>System access is granted after line-manager approval; submit the request in the OA Workspace.</div></li>
+<li><span class="ic${cls}"><svg><use href="#${icon_prefix}-wifi"/></svg></span><div><b>Network issues</b><br>Restart your computer and check the cable connection first. If the problem persists, take a screenshot of the error and contact the service desk.</div></li>
 </ul>
 </section></div>
 ${foot}
@@ -7589,12 +7975,12 @@ EOF
 <html lang="en">
 <head>
 ${head}
-<title>Page Not Found - ${company} Portal</title>
+<title>Page Not Found ${title_suffix}</title>
 </head>
 <body>
 ${sprite}
 ${nav}
-<div class="wrap"><section class="card"><div class="notfound">
+<div class="wrap${cls}"><section class="card${cls}"><div class="notfound${cls}">
 <svg viewBox="0 0 340 190" role="img" aria-label="Lost satellite illustration">
 <defs><linearGradient id="ng1" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="${brand}"/><stop offset="1" stop-color="${brand_dark}"/></linearGradient></defs>
 <circle cx="170" cy="150" r="58" fill="none" stroke="${tint}" stroke-width="2"/>
@@ -7604,7 +7990,7 @@ ${nav}
 <g fill="${brand}"><circle cx="52" cy="120" r="3"/><circle cx="292" cy="112" r="3.4"/><circle cx="262" cy="34" r="2.6"/><circle cx="76" cy="30" r="2.6"/></g>
 <g fill="${brand_dark}"><path d="M96 92l2.4 5.6L104 100l-5.6 2.4L96 108l-2.4-5.6L88 100l5.6-2.4z"/><path d="M248 140l2 4.6 4.6 2-4.6 2-2 4.6-2-4.6-4.6-2 4.6-2z"/></g>
 </svg>
-<div class="code">404</div>
+<div class="code${cls}">404</div>
 <h2 style="justify-content:center">Page Not Found</h2>
 <p>The page you requested may have been retired or the address may be incorrect.<br>Please return to the <a href="/">home page</a> and try again.</p>
 </div></section></div>
@@ -8042,6 +8428,7 @@ node_name() {
 print_client_info() {
     # $1: links（默认，只链接）| yaml（只 Clash YAML）|
     #     outbound（只中转 JSON）| all（全部，存 nodes.txt 用）
+    feature_enabled hy2 && ensure_hy2_obfs
     local mode
     mode="$(printf '%s' "${1:-links}" | tr 'A-Z' 'a-z')"
     case "${mode}" in
@@ -8119,7 +8506,12 @@ print_client_info() {
                         local hpw
                         hpw="$(cred_field "${name}" hy2_password)"
                         if [ "${CFG_HY2_OBFS}" = "1" ] && [ -n "${CFG_HY2_OBFS_PASSWORD}" ]; then
-                            link_url="hysteria2://$(url_encode "${hpw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_CAMO_DOMAIN}&obfs=salamander&obfs-password=$(url_encode "${CFG_HY2_OBFS_PASSWORD}")#${nname_link}"
+                            ensure_hy2_obfs
+                            if [ "${CFG_HY2_OBFS_TYPE}" = "gecko" ]; then
+                                link_url="hysteria2://$(url_encode "${hpw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_CAMO_DOMAIN}&obfs=gecko&obfs-password=$(url_encode "${CFG_HY2_OBFS_PASSWORD}")&minPacketSize=${CFG_HY2_GECKO_MIN}&maxPacketSize=${CFG_HY2_GECKO_MAX}#${nname_link}"
+                            else
+                                link_url="hysteria2://$(url_encode "${hpw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_CAMO_DOMAIN}&obfs=salamander&obfs-password=$(url_encode "${CFG_HY2_OBFS_PASSWORD}")#${nname_link}"
+                            fi
                         else
                             link_url="hysteria2://$(url_encode "${hpw}")@${link_addr}:${CFG_PORT}/?sni=${CFG_CAMO_DOMAIN}#${nname_link}"
                         fi
@@ -8131,9 +8523,18 @@ print_client_info() {
     password: \"$(yaml_dq_escape "${hpw}")\"
     sni: ${CFG_CAMO_DOMAIN}"
                         if [ "${CFG_HY2_OBFS}" = "1" ] && [ -n "${CFG_HY2_OBFS_PASSWORD}" ]; then
-                            yaml="${yaml}
+                            ensure_hy2_obfs
+                            if [ "${CFG_HY2_OBFS_TYPE}" = "gecko" ]; then
+                                yaml="${yaml}
+    obfs: gecko
+    obfs-password: \"$(yaml_dq_escape "${CFG_HY2_OBFS_PASSWORD}")\"
+    obfs-min-packet-size: ${CFG_HY2_GECKO_MIN}
+    obfs-max-packet-size: ${CFG_HY2_GECKO_MAX}"
+                            else
+                                yaml="${yaml}
     obfs: salamander
     obfs-password: \"$(yaml_dq_escape "${CFG_HY2_OBFS_PASSWORD}")\""
+                            fi
                         fi
                         ;;
                     ss2022)
@@ -8433,6 +8834,7 @@ status_summary_lines() {
             "${CFG_PUBLIC_IPV4:-无}" "${CFG_PUBLIC_IPV6:-无}"
     fi
     feature_enabled anytls && printf 'AnyTLS 端口: %s（TLS SNI 为伪装域名）\n' "${CFG_ANYTLS_PORT}"
+    feature_enabled hy2 && printf 'Hysteria2: %s/UDP（混淆 %s）\n' "${CFG_PORT}" "$(hy2_obfs_display)"
     feature_enabled ss2022 && printf 'SS2022 端口: %s/TCP+UDP\n' "${CFG_SS_PORT}"
     # 未启用功能的域名不显示（删除即清，旧版本残留也不误导）。
     if feature_enabled camo && [ -n "${CFG_CAMO_DOMAIN}" ]; then
@@ -9783,6 +10185,8 @@ check_install_ports() {
 
 prepare_secrets() {
     # $1: sing-box 二进制路径（生成 Reality 密钥用）
+    ensure_anytls_padding
+    feature_enabled hy2 && ensure_hy2_obfs
     if feature_enabled hy2 && [ "${CFG_HY2_OBFS}" = "1" ] \
         && [ -z "${CFG_HY2_OBFS_PASSWORD}" ]; then
         CFG_HY2_OBFS_PASSWORD="$(gen_password)"
@@ -10077,7 +10481,7 @@ prompt_features_interactive() {
 
   2) anytls   AnyTLS（正规证书）
 
-  3) hy2      Hysteria2（UDP，正规证书，混淆默认开）
+  3) hy2      Hysteria2（UDP，正规证书，混淆默认 gecko）
 
   4) cdn      VLESS+WS 套 Cloudflare CDN 回源
 
@@ -10810,6 +11214,7 @@ interactive_install_input() {
     if [ "${INSTALL_FEATURES_PRESET}" -ne 1 ]; then
         prompt_features_interactive || return 1
     fi
+    collect_hy2_obfs_interactive || return 1
     # 3) 选了 CDN 才建 CDN 域名+证书，不选不建；Reality 按需问
     collect_selected_domains || return 1
     collect_install_ports || return 1
@@ -10837,7 +11242,7 @@ print_install_summary() {
     log "  节点名前缀: ${CFG_NODE_NAME_PREFIX:-（无）}"
     feature_enabled reality && log "  Reality: ${CFG_PORT}/TCP，SNI=${CFG_REALITY_TARGET}（用户输入）"
     feature_enabled anytls && log "  AnyTLS: TCP ${CFG_ANYTLS_PORT} 独立端口，TLS SNI=${CFG_CAMO_DOMAIN}（伪装域名证书）"
-    feature_enabled hy2 && log "  Hysteria2: UDP ${CFG_PORT}（正规证书，混淆 $([ "${CFG_HY2_OBFS}" = "1" ] && printf '开' || printf '关')）"
+    feature_enabled hy2 && log "  Hysteria2: UDP ${CFG_PORT}（正规证书，混淆 $(hy2_obfs_display)）"
     feature_enabled cdn && log "  CDN: ${CFG_CDN_DOMAIN} 橙云回源端口 ${CFG_CDN_ORIGIN_PORT}，客户端 ${CFG_CDN_PREFERRED_DOMAIN}:443"
     feature_enabled tunnel && log "  Tunnel: ${CFG_TUNNEL_DOMAIN}（隧道名 ${CFG_TUNNEL_NAME:-国家+公司名}，将装 cloudflared 并建隧道，客户端 ${CFG_CDN_PREFERRED_DOMAIN}:443）"
     feature_enabled ss2022 && log "  SS2022: TCP+UDP ${CFG_SS_PORT:-随机}（也可作中转入站）"
@@ -10895,6 +11300,7 @@ EOF
         case "${choice}" in
             1)
                 prompt_features_interactive || continue
+                collect_hy2_obfs_interactive || continue
                 collect_selected_domains || continue
                 collect_install_ports || continue
                 install_probe_and_dns_check || continue
@@ -11071,6 +11477,10 @@ install_prevalidate_noninteractive() {
     case "$(input_value HY2_OBFS)" in
         ''|0|1) ;;
         *) problems+=("HY2_OBFS 只能是 0 或 1（默认 1 开混淆）") ;;
+    esac
+    case "$(printf '%s' "$(input_value HY2_OBFS_TYPE)" | tr 'A-Z' 'a-z')" in
+        ''|gecko|salamander|off|none) ;;
+        *) problems+=("HY2_OBFS_TYPE 不合法: $(input_value HY2_OBFS_TYPE)（可选 gecko/salamander，默认 gecko）") ;;
     esac
     if [ -n "$(input_value SS_PORT)" ] \
         && ! validate_port "$(input_value SS_PORT)"; then
@@ -12154,7 +12564,7 @@ EOF
         hy2)
             local obfs=""
             if [ "${CFG_HY2_OBFS}" = "1" ] && [ -n "${CFG_HY2_OBFS_PASSWORD}" ]; then
-                obfs="\"obfs\": { \"type\": \"salamander\", \"password\": \"$(json_escape "${CFG_HY2_OBFS_PASSWORD}")\" },"
+                obfs="$(hy2_obfs_json),"
             fi
             cat <<EOF
 {
@@ -12903,9 +13313,11 @@ purge_feature_state() {
             CFG_REALITY_PRIVATE_KEY=""; CFG_REALITY_PUBLIC_KEY=""
             CFG_REALITY_SHORT_ID="" ;;
         anytls)
-            CFG_ANYTLS_PORT="${DEFAULT_ANYTLS_PORT}" ;;
+            CFG_ANYTLS_PORT="${DEFAULT_ANYTLS_PORT}"
+            CFG_ANYTLS_PADDING="" ;;
         hy2)
-            CFG_HY2_OBFS=1; CFG_HY2_OBFS_PASSWORD="" ;;
+            CFG_HY2_OBFS=1; CFG_HY2_OBFS_PASSWORD=""
+            CFG_HY2_OBFS_TYPE=""; CFG_HY2_GECKO_MIN=""; CFG_HY2_GECKO_MAX="" ;;
         cdn)
             # 只清节点秘密路径；证书域名/前缀/回源端口/优选
             # 域名保留复用（DNS/Origin/Cache 规则已同步删除，
@@ -12925,6 +13337,7 @@ purge_feature_state() {
             CFG_CAMO_COMPANY=""; CFG_CAMO_THEME=""
             CFG_CAMO_NEWS_DAYS=""; CFG_CAMO_UPTIME=""
             CFG_CAMO_EMPLOYEES=""; CFG_CAMO_OFFICES=""; CFG_CAMO_EXT=""
+            CFG_CAMO_PAGE_SEED=""
             if ! feature_enabled cdn && ! cdn_domain_retained; then
                 # 无 CDN 且无保留 CDN 证书时主域名只是为伪装站
                 # 选的，一并清；有 CDN / 保留证书时主域名归
@@ -13184,6 +13597,22 @@ cmd_enable() {
                 || die "随机 SS2022 端口多次冲突，请用 SS_PORT 手动指定。"
         fi
     fi
+    if [ "${feature}" = "hy2" ]; then
+        # 新加 Hy2 混淆默认 gecko；环境变量可指定，交互编号选。
+        local hy2_preset
+        hy2_preset="$(printf '%s' "$(input_value HY2_OBFS_TYPE)" | tr 'A-Z' 'a-z')"
+        case "${hy2_preset}" in
+            gecko|salamander) CFG_HY2_OBFS=1; CFG_HY2_OBFS_TYPE="${hy2_preset}" ;;
+            off|none) CFG_HY2_OBFS=0; CFG_HY2_OBFS_TYPE="salamander" ;;
+            '')
+                if [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ]; then
+                    prompt_hy2_obfs_type || return 1
+                else
+                    CFG_HY2_OBFS=1; CFG_HY2_OBFS_TYPE="gecko"
+                fi ;;
+            *) die "HY2_OBFS_TYPE 不合法: ${hy2_preset}（可选 gecko/salamander，默认 gecko）。" ;;
+        esac
+    fi
     derive_domains
     validate_cfg_domains
     # 确认前完成全部校验：端口模型（validate_cfg_domains 内）、
@@ -13215,7 +13644,7 @@ cmd_enable() {
     case "${feature}" in
         reality) detail="Reality ${CFG_PORT}/TCP，SNI=${CFG_REALITY_TARGET}" ;;
         anytls) detail="AnyTLS ${CFG_ANYTLS_PORT}/TCP，TLS SNI=${CFG_CAMO_DOMAIN}" ;;
-        hy2) detail="Hysteria2 ${CFG_PORT}/UDP，TLS SNI=${CFG_CAMO_DOMAIN}，混淆默认开" ;;
+        hy2) detail="Hysteria2 ${CFG_PORT}/UDP，TLS SNI=${CFG_CAMO_DOMAIN}，混淆 $(hy2_obfs_display)$( [ "$(hy2_obfs_display)" = "gecko" ] && printf '（客户端需 sing-box 1.14+/mihomo 1.19.26+/hysteria 2.9.2+）' )" ;;
         cdn) detail="CDN ${CFG_CDN_DOMAIN} 橙云回源 ${CFG_CDN_ORIGIN_PORT}/TCP，客户端 ${CFG_CDN_PREFERRED_DOMAIN}:443，zone SSL 确保 Full Strict" ;;
         tunnel) detail="Tunnel ${CFG_TUNNEL_DOMAIN}（隧道名 ${CFG_TUNNEL_NAME}，装 cloudflared 并建隧道，客户端 ${CFG_CDN_PREFERRED_DOMAIN}:443）" ;;
         ss2022) detail="SS2022 ${CFG_SS_PORT}/TCP+UDP" ;;
@@ -13551,6 +13980,45 @@ cmd_set_anytls_port() {
     log "AnyTLS 端口已改为 ${CFG_ANYTLS_PORT}。"
     print_client_info
     firewall_reminder
+}
+
+
+cmd_set_hy2_obfs() {
+    require_installed
+    feature_enabled hy2 || die "hy2 功能未启用。先 $0 enable hy2。"
+    local target
+    target="$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')"
+    case "${target}" in
+        gecko|salamander|off|none) ;;
+        *) die "用法: $0 set-hy2-obfs <gecko|salamander|off>（当前 $(hy2_obfs_display)；新装默认 gecko，存量保持原类型不自动迁移）" ;;
+    esac
+    [ "${target}" = "none" ] && target="off"
+    local cur
+    cur="$(hy2_obfs_display)"
+    if [ "${target}" = "${cur}" ] || { [ "${target}" = "off" ] && [ "${cur}" = "关" ]; }; then
+        log "Hy2 混淆已经是 ${cur}。"
+        return 0
+    fi
+    local note="切换混淆类型后 Hy2 节点链接变化，客户端须重新导入。"
+    if [ "${target}" = "gecko" ]; then
+        note="${note} gecko 客户端需 sing-box 1.14+ / mihomo 1.19.26+ / hysteria 2.9.2+，老客户端可能丢节点。"
+    fi
+    confirm "确认把 Hy2 混淆从 ${cur} 改为 ${target}？（${note}）" || return 1
+    begin_change
+    install_traps
+    if [ "${target}" = "off" ]; then
+        CFG_HY2_OBFS=0
+    else
+        CFG_HY2_OBFS=1
+        CFG_HY2_OBFS_TYPE="${target}"
+        ensure_hy2_obfs
+        # 从关切回开时旧密码已被清，补生成（prepare_secrets 同口径）
+        [ -n "${CFG_HY2_OBFS_PASSWORD}" ] \
+            || CFG_HY2_OBFS_PASSWORD="$(openssl rand -base64 24 | tr -d '\n')"
+    fi
+    finish_change
+    log "Hy2 混淆已改为 $(hy2_obfs_display)，请重新导入 Hy2 节点。"
+    print_client_info
 }
 
 cmd_set_cdn_origin_port() {
@@ -15889,6 +16357,8 @@ menu_modify() {
 
  10) WARP 域名分流（开关/改域名/重新注册）
 
+ 11) Hy2 混淆类型（gecko / salamander / 关）
+
   0) 返回
 
 EOF
@@ -16089,6 +16559,22 @@ EOF
                 ;;
             9) menu_set_node_name_prefix || true ;;
             10) menu_warp || true ;;
+            11)
+                if ! feature_enabled hy2; then
+                    printf 'Hy2 未启用，先在增删协议里添加。\n\n'
+                    continue
+                fi
+                printf 'Hy2 混淆类型（当前 %s）:\n\n  1) gecko（客户端需 sing-box 1.14+ / mihomo 1.19.26+ / hysteria 2.9.2+，老客户端可能丢节点）\n\n  2) salamander（兼容面最广）\n\n  3) 关闭混淆\n\n  0) 返回\n\n选择: ' \
+                    "$(hy2_obfs_display)"
+                prompt_read answer || continue
+                case "$(normalize_number "${answer}")" in
+                    1) menu_run cmd_set_hy2_obfs gecko ;;
+                    2) menu_run cmd_set_hy2_obfs salamander ;;
+                    3) menu_run cmd_set_hy2_obfs off ;;
+                    0|'') ;;
+                    *) printf '输入不合法，请选 1/2/3/0。\n\n' ;;
+                esac
+                ;;
             0|'') return 0 ;;
             *) printf '输入不合法，请重选。\n\n' ;;
         esac
@@ -16246,6 +16732,9 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
   ./install.sh remove-outbound <name> [--yes]
   ./install.sh set-port <主端口> [--yes]
   ./install.sh set-anytls-port <端口> [--yes]   默认 ${DEFAULT_ANYTLS_PORT}
+  ./install.sh set-hy2-obfs <gecko|salamander|off> [--yes]
+                                        Hy2 混淆类型（新装默认 gecko，存量保持
+                                        原类型不迁移；切换后链接变化须重新导入）
   ./install.sh set-cdn-origin-port <端口|random> [--yes]
   ./install.sh set-cdn-preferred-domain <域名> [--yes]   默认 ${DEFAULT_CDN_PREFERRED_DOMAIN}
   ./install.sh set-reality-domain <完整域名> [--yes]
@@ -16274,7 +16763,7 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
   FEATURES / SINGBOX_PORT / ANYTLS_PORT / CDN_ORIGIN_PORT / CDN_PREFERRED_DOMAIN
   REALITY_DOMAIN / PUBLIC_IPV4 / PUBLIC_IPV6
   NODE_NAME_PREFIX（未给则安装时自动生成国家-公司名首词；none = 无前缀）
-  SS_PORT / SS_ALLOW_IP / HY2_OBFS（默认 1）/ ACME_EMAIL / FIREWALL_AUTO
+  SS_PORT / SS_ALLOW_IP / HY2_OBFS（默认 1）/ HY2_OBFS_TYPE（gecko 默认/salamander）/ ACME_EMAIL / FIREWALL_AUTO
   WARP_MODE（free|off，默认 off）/ WARP_DOMAINS
 EOF
 }
@@ -16339,7 +16828,7 @@ cli_validate_opts() {
         add-outbound|edit-outbound|set-binding) allowed=" --bind --yes " ;;
         disable|delete|remove-outbound|rename-outbound|set-port|set-anytls-port|\
         set-cdn-origin-port|set-cdn-preferred-domain|set-reality-domain|\
-        set-domain|set-token|reset-credentials|set-node-name-prefix)
+        set-hy2-obfs|set-domain|set-token|reset-credentials|set-node-name-prefix)
             allowed=" --yes " ;;
         warp)
             case "${sub}" in
@@ -16430,7 +16919,7 @@ main() {
                     case "$2" in --*) ;; *) shift; cmd_arg2="$1" ;; esac
                 fi ;;
             remove-outbound|enable|disable|delete|set-port|set-anytls-port|set-cdn-origin-port|\
-            set-cdn-preferred-domain|set-reality-domain)
+            set-cdn-preferred-domain|set-reality-domain|set-hy2-obfs)
                 cli_set_cmd "$1"
                 cmd="$1"; shift
                 [ $# -gt 0 ] || die "用法: $0 ${cmd} <参数>"
@@ -16650,6 +17139,7 @@ main() {
         remove-outbound) cmd_remove_outbound "${cmd_arg}" ;;
         set-port) cmd_set_port "${cmd_arg}" ;;
         set-anytls-port) cmd_set_anytls_port "${cmd_arg}" ;;
+        set-hy2-obfs) cmd_set_hy2_obfs "${cmd_arg}" ;;
         set-cdn-origin-port) cmd_set_cdn_origin_port "${cmd_arg}" ;;
         set-cdn-preferred-domain) cmd_set_cdn_preferred_domain "${cmd_arg}" ;;
         set-reality-domain) cmd_set_reality_domain "${cmd_arg}" ;;

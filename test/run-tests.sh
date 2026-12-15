@@ -128,7 +128,8 @@ SINGBOX_ENV_FILE="${TMP}/.env" load_input
     && ok "load_input CDN 任意回源端口" || bad "load_input CDN 任意回源端口"
 [ "${CFG_CDN_PREFERRED_DOMAIN}" = "cf.877774.xyz" ] \
     && ok "CDN 优选域名默认 cf.877774.xyz" || bad "CDN 优选域名默认"
-[ "${CFG_HY2_OBFS}" = "1" ] && ok "Hy2 混淆默认开" || bad "Hy2 混淆默认开"
+[ "${CFG_HY2_OBFS}" = "1" ] && [ "${CFG_HY2_OBFS_TYPE}" = "gecko" ] \
+    && ok "Hy2 混淆默认开且新装默认 gecko" || bad "Hy2 混淆默认 gecko: type=${CFG_HY2_OBFS_TYPE}"
 # 分主域名
 cat > "${TMP}/sep.env" <<'EOF'
 CLOUDFLARE_TOKEN=testtoken123
@@ -237,7 +238,9 @@ assert [u["name"] for u in inb["vless-reality-in"]["users"]] == ["direct"]
 assert [u["name"] for u in inb["anytls-in"]["users"]] == ["direct", "relay-hk"]
 assert [u["name"] for u in inb["hysteria2-in"]["users"]] == ["direct", "relay-hk"]
 assert [u["name"] for u in inb["vless-cdn-in"]["users"]] == ["direct"]
-assert inb["hysteria2-in"]["obfs"]["type"] == "salamander"
+assert inb["hysteria2-in"]["obfs"]["type"] == "gecko", inb["hysteria2-in"]["obfs"]
+assert 128 <= inb["hysteria2-in"]["obfs"]["min_packet_size"] < inb["hysteria2-in"]["obfs"]["max_packet_size"] <= 1452
+assert inb["anytls-in"]["padding_scheme"][0] == "stop=8" and len(inb["anytls-in"]["padding_scheme"]) == 9
 assert inb["anytls-in"]["listen"] == "::" and inb["anytls-in"]["listen_port"] == 8443, inb["anytls-in"]
 assert inb["anytls-in"]["tls"]["server_name"] == "www.example.com"
 assert inb["hysteria2-in"]["tls"]["server_name"] == "www.example.com"
@@ -420,18 +423,18 @@ write_camo_site "${TMP}/www"
 for page in index.html notice.html systems.html help.html 404.html robots.txt; do
     [ -f "${TMP}/www/${page}" ] && ok "伪装站页面 ${page}" || bad "伪装站页面 ${page}"
 done
-grep -q 'Employee Sign In' "${TMP}/www/index.html" \
-    && grep -q 'Announcements' "${TMP}/www/index.html" \
+grep -qE 'Sign In|Log In' "${TMP}/www/index.html" \
+    && grep -qE 'Announcements|Notices|Company News' "${TMP}/www/index.html" \
     && grep -q 'lang="en"' "${TMP}/www/index.html" \
     && ok "伪装站内部门户内容" || bad "伪装站内部门户内容"
-grep -q 'it-helpdesk@example.com' "${TMP}/www/index.html" \
+grep -qE '(it-helpdesk|helpdesk|it-support|servicedesk)@example\.com' "${TMP}/www/index.html" \
     && ok "伪装站页脚邮箱用主域名后缀" || bad "伪装站页脚邮箱用主域名后缀"
 grep -q 'noindex' "${TMP}/www/index.html" \
     && ok "伪装站 noindex" || bad "伪装站 noindex"
 grep -q '<svg' "${TMP}/www/index.html" \
-    && grep -q 'hero-art' "${TMP}/www/index.html" \
+    && grep -qE 'hero-art-[0-9a-f]{4}' "${TMP}/www/index.html" \
     && grep -q '<svg' "${TMP}/www/404.html" \
-    && grep -q 'sysgrid' "${TMP}/www/systems.html" \
+    && grep -qE 'sysgrid-[0-9a-f]{4}' "${TMP}/www/systems.html" \
     && ok "伪装站内联 SVG 插画与图标" || bad "伪装站内联 SVG 插画与图标"
 if grep -qE 'src="http|href="http|url\(http|@import' \
         "${TMP}/www/index.html" "${TMP}/www/assets/style.css"; then
@@ -439,11 +442,14 @@ if grep -qE 'src="http|href="http|url\(http|@import' \
 else
     ok "伪装站无外部资源"
 fi
-if grep -qE 'action=|fetch\(|XMLHttpRequest|sendBeacon' \
+if grep -qE 'fetch\(|XMLHttpRequest|sendBeacon' \
         "${TMP}/www/index.html" "${TMP}/www/assets/app.js"; then
     bad "登录框不应收集/传输凭据"
+elif grep -qE 'action="/(auth|signin|login|access|sso|account)-[0-9a-f]{4}"' \
+        "${TMP}/www/index.html"; then
+    ok "登录框不收集/不传输凭据（随机接口路径+前端拦截）"
 else
-    ok "登录框不收集/不传输凭据"
+    bad "登录接口路径应为每台随机路径"
 fi
 grep -q 'preventDefault' "${TMP}/www/assets/app.js" \
     && ok "登录框前端拦截提交" || bad "登录框前端拦截提交"
@@ -464,8 +470,8 @@ done
     && ok "随机公司名/主题均在内置列表" || bad "随机公司名/主题均在内置列表"
 CFG_CAMO_COMPANY="Testpeak Systems"; CFG_CAMO_THEME="teal"
 write_camo_site "${TMP}/www-id"
-grep -q 'Testpeak Systems Portal</title>' "${TMP}/www-id/index.html" \
-    && grep -q 'Testpeak Internal' "${TMP}/www-id/index.html" \
+grep -q 'Testpeak Systems' "${TMP}/www-id/index.html" \
+    && grep -q '<title>[^<]*Testpeak Systems' "${TMP}/www-id/index.html" \
     && grep -q -- '--brand:#0f766e' "${TMP}/www-id/assets/style.css" \
     && [ "${CFG_CAMO_COMPANY}" = "Testpeak Systems" ] \
     && [ "${CFG_CAMO_THEME}" = "teal" ] \
@@ -502,7 +508,7 @@ grep -q "style.css?v=${exp_ver}" "${TMP}/www-fp/index.html" \
     && ok "资产缓存标记为内容哈希不暴露版本" || bad "资产缓存标记为内容哈希不暴露版本"
 grep -q '99.87<span>%</span>' "${TMP}/www-fp/index.html" \
     && grep -q '3,600<span>+</span>' "${TMP}/www-fp/index.html" \
-    && grep -q '<div class="num">9</div>' "${TMP}/www-fp/index.html" \
+    && grep -qE '<div class="num-[0-9a-f]{4}">9</div>' "${TMP}/www-fp/index.html" \
     && grep -q 'ext. 7420' "${TMP}/www-fp/index.html" \
     && grep -q 'ext. 7420' "${TMP}/www-fp/help.html" \
     && [ "${CFG_CAMO_NEWS_DAYS}" = "2,7,13,20,28" ] \
@@ -4123,9 +4129,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.8.4"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.8.4' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.8.4" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.8.5"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.8.5' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.8.5" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -7786,6 +7792,178 @@ if grep -q 'AnyTLS 入站没有 fallback' "${SCRIPT_DIR}/README.md" \
     && grep -q 'AnyTLS 定位' "${SCRIPT_DIR}/README.md"; then
     ok "v2.8.4 README AnyTLS无fallback与SNI前置说明"
 else bad "v2.8.4 README AnyTLS fallback说明"; fi
+
+# ---- v2.8.5 AnyTLS 填充随机 / 伪装站随机 / Hy2 gecko 默认 ----
+# AnyTLS padding：生成合法、不同安装不同、ensure 稳定、存量补生成
+V285_PAD_OK=1; V285_PADS=""
+for _ in $(seq 1 20); do
+    V285_P="$(random_anytls_padding)"
+    anytls_padding_valid "${V285_P}" || V285_PAD_OK=0
+    V285_PADS="${V285_PADS}
+${V285_P}"
+done
+V285_PAD_UNIQ="$(printf '%s\n' "${V285_PADS}" | sort -u | grep -c .)"
+if [ "${V285_PAD_OK}" = "1" ] && [ "${V285_PAD_UNIQ}" -ge 15 ]; then
+    ok "v2.8.5 AnyTLS填充方案随机生成且语法合法（20次${V285_PAD_UNIQ}种）"
+else bad "v2.8.5 padding生成: ok=${V285_PAD_OK} uniq=${V285_PAD_UNIQ}"; fi
+if anytls_padding_valid "stop=8;0=30-30" || anytls_padding_valid "bogus" \
+    || anytls_padding_valid "stop=2;0=500-100;1=1-2"; then
+    bad "v2.8.5 padding校验应拒绝残缺/非法方案"
+else ok "v2.8.5 padding校验拒绝残缺/非法方案"; fi
+CFG_FEATURES="anytls,hy2,camo"
+CFG_CAMO_DOMAIN="www.example.com"; CFG_CAMO_ZONE="example.com"; CFG_ZONE="example.com"
+CFG_SEPARATE_CAMO_ZONE=0; CFG_PORT=443; CFG_ANYTLS_PORT=8443
+CFG_PUBLIC_IPV4="203.0.113.10"; CFG_PUBLIC_IPV6=""; CFG_NODE_NAME_PREFIX="hk1"
+CFG_ANYTLS_PADDING=""
+ensure_anytls_padding
+V285_PAD1="${CFG_ANYTLS_PADDING}"
+ensure_anytls_padding
+gen_credentials direct all
+write_singbox_config "${TMP}/v285-config.json"
+V285_PAD_CFG_OK=0
+python3 - "${TMP}/v285-config.json" "${V285_PAD1}" <<'PYEOF' && V285_PAD_CFG_OK=1
+import json, sys
+cfg=json.load(open(sys.argv[1]))
+inb={i["tag"]:i for i in cfg["inbounds"]}
+assert inb["anytls-in"]["padding_scheme"]==sys.argv[2].split(";"), inb["anytls-in"]
+PYEOF
+if [ -n "${V285_PAD1}" ] && [ "${CFG_ANYTLS_PADDING}" = "${V285_PAD1}" ] \
+    && [ "${V285_PAD_CFG_OK}" = "1" ]; then
+    ok "v2.8.5 存量无填充记录补生成一次并稳定写入配置"
+else bad "v2.8.5 padding存量补生成/配置"; fi
+# 链接不变（padding 纯服务端）
+gen_credentials direct all
+CFG_HY2_OBFS=1; CFG_HY2_OBFS_TYPE="gecko"; CFG_HY2_OBFS_PASSWORD="v285-obfs-pw"
+CFG_HY2_GECKO_MIN=""; CFG_HY2_GECKO_MAX=""
+ensure_hy2_obfs
+V285_INFO="$(print_client_info all)"
+if printf '%s' "${V285_INFO}" | grep -q 'anytls://' \
+    && ! printf '%s' "${V285_INFO}" | grep -qi 'padding'; then
+    ok "v2.8.5 AnyTLS链接/YAML不含padding（客户端零改动）"
+else bad "v2.8.5 AnyTLS链接含padding"; fi
+# gecko 包大小随机/稳定/链接/YAML/配置同步
+V285_GMIN="${CFG_HY2_GECKO_MIN}"; V285_GMAX="${CFG_HY2_GECKO_MAX}"
+ensure_hy2_obfs
+write_singbox_config "${TMP}/v285-config2.json"
+V285_GECKO_CFG_OK=0
+python3 - "${TMP}/v285-config2.json" "${V285_GMIN}" "${V285_GMAX}" <<'PYEOF' && V285_GECKO_CFG_OK=1
+import json, sys
+cfg=json.load(open(sys.argv[1]))
+inb={i["tag"]:i for i in cfg["inbounds"]}
+obfs=inb["hysteria2-in"]["obfs"]
+assert obfs["type"]=="gecko" and obfs["min_packet_size"]==int(sys.argv[2]) \
+    and obfs["max_packet_size"]==int(sys.argv[3]), obfs
+PYEOF
+if [ -n "${V285_GMIN}" ] && [ "${CFG_HY2_GECKO_MIN}" = "${V285_GMIN}" ] \
+    && [ "${V285_GMIN}" -ge 128 ] && [ "${V285_GMIN}" -lt "${V285_GMAX}" ] \
+    && [ "${V285_GMAX}" -le 1452 ] && [ "${V285_GECKO_CFG_OK}" = "1" ] \
+    && printf '%s' "${V285_INFO}" | grep -q "obfs=gecko&obfs-password=v285-obfs-pw&minPacketSize=${V285_GMIN}&maxPacketSize=${V285_GMAX}" \
+    && printf '%s' "${V285_INFO}" | grep -q 'obfs: gecko' \
+    && printf '%s' "${V285_INFO}" | grep -q "obfs-min-packet-size: ${V285_GMIN}" \
+    && printf '%s' "${V285_INFO}" | grep -q "obfs-max-packet-size: ${V285_GMAX}"; then
+    ok "v2.8.5 gecko包大小随机稳定且配置/链接/YAML同步"
+else bad "v2.8.5 gecko输出: min=${V285_GMIN} max=${V285_GMAX}"; fi
+# salamander 可选：链接/YAML 回到旧格式
+CFG_HY2_OBFS_TYPE="salamander"
+V285_INFO_SAL="$(print_client_info all)"
+if printf '%s' "${V285_INFO_SAL}" | grep -q 'obfs=salamander&obfs-password=v285-obfs-pw#' \
+    && printf '%s' "${V285_INFO_SAL}" | grep -q 'obfs: salamander' \
+    && ! printf '%s' "${V285_INFO_SAL}" | grep -q 'minPacketSize'; then
+    ok "v2.8.5 salamander可选且链接/YAML旧格式"
+else bad "v2.8.5 salamander输出"; fi
+# 存量无类型记录保持 salamander 不迁移；状态往返
+CFG_HY2_OBFS_TYPE=""; CFG_HY2_GECKO_MIN=""; CFG_HY2_GECKO_MAX=""
+ensure_hy2_obfs
+[ "${CFG_HY2_OBFS_TYPE}" = "salamander" ] \
+    && ok "v2.8.5 存量无混淆类型记录保持salamander不迁移" \
+    || bad "v2.8.5 存量迁移: type=${CFG_HY2_OBFS_TYPE}"
+CFG_HY2_OBFS_TYPE="gecko"; CFG_HY2_GECKO_MIN="${V285_GMIN}"; CFG_HY2_GECKO_MAX="${V285_GMAX}"
+CFG_CAMO_PAGE_SEED="0123456789ab"
+write_env_file
+CFG_HY2_OBFS_TYPE=""; CFG_HY2_GECKO_MIN=""; CFG_HY2_GECKO_MAX=""
+CFG_ANYTLS_PADDING=""; CFG_CAMO_PAGE_SEED=""
+read_env_file
+if [ "${CFG_HY2_OBFS_TYPE}" = "gecko" ] \
+    && [ "${CFG_HY2_GECKO_MIN}" = "${V285_GMIN}" ] \
+    && [ "${CFG_HY2_GECKO_MAX}" = "${V285_GMAX}" ] \
+    && [ "${CFG_ANYTLS_PADDING}" = "${V285_PAD1}" ] \
+    && [ "${CFG_CAMO_PAGE_SEED}" = "0123456789ab" ]; then
+    ok "v2.8.5 填充/gecko/伪装种子状态往返"
+else bad "v2.8.5 状态往返: type=${CFG_HY2_OBFS_TYPE} pad=${CFG_ANYTLS_PADDING} seed=${CFG_CAMO_PAGE_SEED}"; fi
+# 非交互 HY2_OBFS_TYPE=salamander 与非法值
+printf 'CLOUDFLARE_TOKEN=test-token-123\nZONE_NAME=example.com\nCAMO_PREFIX=www\nFEATURES=hy2\nHY2_OBFS_TYPE=salamander\n' > "${TMP}/v285-sal.env"
+( SINGBOX_ENV_FILE="${TMP}/v285-sal.env" load_input \
+    && [ "${CFG_HY2_OBFS_TYPE}" = "salamander" ] ) \
+    && ok "v2.8.5 HY2_OBFS_TYPE=salamander可选" || bad "v2.8.5 HY2_OBFS_TYPE=salamander"
+printf 'CLOUDFLARE_TOKEN=test-token-123\nZONE_NAME=example.com\nCAMO_PREFIX=www\nFEATURES=hy2\nHY2_OBFS_TYPE=bogus\n' > "${TMP}/v285-bogus.env"
+if (SINGBOX_ENV_FILE="${TMP}/v285-bogus.env" load_input) >/dev/null 2>&1; then
+    bad "v2.8.5 HY2_OBFS_TYPE非法应拒绝"
+else ok "v2.8.5 HY2_OBFS_TYPE非法拒绝"; fi
+# 切换混淆：提示重新导入，类型真切换（stub 事务）
+CFG_FEATURES="anytls,hy2,camo"; CFG_HY2_OBFS=1; CFG_HY2_OBFS_TYPE="salamander"
+V285_SWITCH_OUT="$(
+    require_installed() { :; }
+    begin_change() { :; }
+    install_traps() { :; }
+    finish_change() { :; }
+    print_client_info() { :; }
+    ASSUME_YES=1 cmd_set_hy2_obfs gecko 2>&1
+    printf 'TYPE=%s MIN=%s MAX=%s\n' "${CFG_HY2_OBFS_TYPE}" "${CFG_HY2_GECKO_MIN}" "${CFG_HY2_GECKO_MAX}"
+)"
+if printf '%s' "${V285_SWITCH_OUT}" | grep -q 'TYPE=gecko' \
+    && printf '%s' "${V285_SWITCH_OUT}" | grep -q '重新导入'; then
+    ok "v2.8.5 切换gecko提示重新导入"
+else bad "v2.8.5 切换gecko: ${V285_SWITCH_OUT}"; fi
+grep -q '老客户端可能丢节点' "${SCRIPT_DIR}/install.sh" \
+    && grep -q 'sing-box 1.14+ / mihomo 1.19.26+ / hysteria 2.9.2+' "${SCRIPT_DIR}/install.sh" \
+    && ok "v2.8.5 选择/切换界面含gecko兼容说明" || bad "v2.8.5 兼容说明缺失"
+# 第三方 gecko 链接解析（出站兼容）
+parse_outbound_link "hysteria2://pw@203.0.113.8:443?sni=e.com&obfs=gecko&obfs-password=ob&minPacketSize=512&maxPacketSize=1200#HY2" "${TMP}/link-hy2-gecko.json" \
+    && [ "$(jq -r '.obfs.type + " " + (.obfs.min_packet_size|tostring) + " " + (.obfs.max_packet_size|tostring)' "${TMP}/link-hy2-gecko.json")" = "gecko 512 1200" ] \
+    && ok "v2.8.5 第三方gecko链接可解析为出站" || bad "v2.8.5 gecko链接解析"
+if parse_outbound_link "hysteria2://pw@203.0.113.8:443?sni=e.com&obfs=gecko&obfs-password=ob&minPacketSize=1300&maxPacketSize=1200#HY2" "${TMP}/link-hy2-bad.json" 2>/dev/null; then
+    bad "v2.8.5 gecko包大小min>max应拒绝"
+else ok "v2.8.5 gecko包大小范围校验"; fi
+# 伪装站：不同种子页面不同（标题/接口/class），同种子一致，存量补种子
+CFG_CAMO_COMPANY="Harborlight Systems"; CFG_CAMO_THEME="blue"
+CFG_CAMO_PAGE_SEED="0123456789ab"; write_camo_site "${TMP}/v285-camo-a"
+CFG_CAMO_PAGE_SEED="fedcba987654"; write_camo_site "${TMP}/v285-camo-b"
+write_camo_site "${TMP}/v285-camo-b2"
+V285_TITLE_A="$(sed -n 's/.*<title>\([^<]*\)<\/title>.*/\1/p' "${TMP}/v285-camo-a/index.html")"
+V285_TITLE_B="$(sed -n 's/.*<title>\([^<]*\)<\/title>.*/\1/p' "${TMP}/v285-camo-b/index.html")"
+V285_ACT_A="$(sed -n 's/.*action="\([^"]*\)".*/\1/p' "${TMP}/v285-camo-a/index.html")"
+V285_ACT_B="$(sed -n 's/.*action="\([^"]*\)".*/\1/p' "${TMP}/v285-camo-b/index.html")"
+if [ "${V285_TITLE_A}" != "${V285_TITLE_B}" ] && [ "${V285_ACT_A}" != "${V285_ACT_B}" ] \
+    && ! diff -q "${TMP}/v285-camo-a/assets/style.css" "${TMP}/v285-camo-b/assets/style.css" >/dev/null \
+    && diff -r "${TMP}/v285-camo-b" "${TMP}/v285-camo-b2" >/dev/null; then
+    ok "v2.8.5 伪装站不同安装标题/接口/配色不同同机重生成一致"
+else bad "v2.8.5 伪装随机: title ${V285_TITLE_A} vs ${V285_TITLE_B}; action ${V285_ACT_A} vs ${V285_ACT_B}"; fi
+CFG_CAMO_PAGE_SEED=""
+ensure_camo_identity
+V285_SEED1="${CFG_CAMO_PAGE_SEED}"
+ensure_camo_identity
+if printf '%s' "${V285_SEED1}" | grep -qE '^[0-9a-f]{12}$' \
+    && [ "${CFG_CAMO_PAGE_SEED}" = "${V285_SEED1}" ]; then
+    ok "v2.8.5 存量无伪装种子补生成一次并稳定"
+else bad "v2.8.5 伪装种子补生成: ${V285_SEED1}"; fi
+if grep -rq 'singbox-lite\|sing-box' "${TMP}/v285-camo-a" ; then
+    bad "v2.8.5 伪装站不应留脚本指纹"
+else ok "v2.8.5 伪装站无脚本指纹字符串"; fi
+# README 同步断言
+if grep -q '混淆默认 gecko' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'salamander 为可选项' "${SCRIPT_DIR}/README.md" \
+    && grep -q '存量安装保持现有混淆类型不强制迁移' "${SCRIPT_DIR}/README.md" \
+    && grep -q '老客户端导入可能丢节点' "${SCRIPT_DIR}/README.md" \
+    && grep -q '填充方案每台随机' "${SCRIPT_DIR}/README.md" \
+    && grep -q '服务端下发' "${SCRIPT_DIR}/README.md" \
+    && grep -q '每台机器随机生成' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'Reality 也不能「偷自己」' "${SCRIPT_DIR}/README.md" \
+    && grep -q '黄云' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'CT 日志中可见' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'ProxyIP 中转偷流量' "${SCRIPT_DIR}/README.md" \
+    && grep -q '必须用第三方大站、与自有域名解耦' "${SCRIPT_DIR}/README.md"; then
+    ok "v2.8.5 README三项功能与Reality不能偷自己说明"
+else bad "v2.8.5 README同步"; fi
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]
