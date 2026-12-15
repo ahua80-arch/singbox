@@ -4137,9 +4137,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.8.9"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.8.9' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.8.9" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.8.10"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.8.10' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.8.10" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -8249,7 +8249,7 @@ else bad "v2.8.6 实际端口显示: summary=${V286_SUMMARY} status=${V286_STATU
 # README：精简后保留必备内容，新增抗封锁设计；
 # 正常说明默认随机/自定/存量不迁移/改端口重新导入，
 # 不写默认随机高位的原因解释
-if grep -q '当前版本 v2.8.9' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.10' "${SCRIPT_DIR}/README.md" \
     && grep -q 'AnyTLS 端口 TCP（默认随机 20000–59999，可自定）' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量安装保持现有 AnyTLS' "${SCRIPT_DIR}/README.md" \
     && grep -q '端口不迁移，更新/`repair` 不改端口' "${SCRIPT_DIR}/README.md" \
@@ -8487,7 +8487,7 @@ CFG_CDN_DOMAIN="${V287_SAVED_CDN_DOMAIN}"
 CFG_CDN_ORIGIN_PORT="${V287_SAVED_CDN_ORIGIN}"
 CFG_FEATURES="reality,anytls,hy2,cdn,camo"; write_env_file
 # README 同步两项新功能且保持精简/抗封锁节不动
-if grep -q '当前版本 v2.8.9' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.10' "${SCRIPT_DIR}/README.md" \
     && grep -q '裸格式代理' "${SCRIPT_DIR}/README.md" \
     && grep -q 'IP:端口:用户:密码' "${SCRIPT_DIR}/README.md" \
     && grep -q '自动真连探测 socks5/http' "${SCRIPT_DIR}/README.md" \
@@ -8644,6 +8644,10 @@ case "$1" in
         ASSUME_YES=0
         confirm_numbered '确认执行修复？'
         printf 'RESULT:%s\n' "$?" ;;
+    longmenu)
+        menu_choose '测试菜单:' '0' '退出' '选择: ' \
+            "1) $(printf '长%.0s' {1..30})" '2) 乙' '0) 退出'
+        printf 'RESULT:%s\n' "${MENU_CHOICE}" ;;
 esac
 EOF
 export SCRIPT_DIR TMP
@@ -8651,11 +8655,15 @@ export SCRIPT_DIR TMP
 # 转成 SIGINT，测不了 raw 模式 Ctrl-C 取消）。TERM 非 dumb
 # 才启用上下键。
 cat > "${TMP}/v289-pty.py" <<'PYEOF'
-import os, pty, select, sys, time
+import fcntl, os, pty, select, struct, sys, termios, time
 mode, keys = sys.argv[1], sys.argv[2]
 key_bytes = keys.encode().decode("unicode_escape").encode("latin1")
 pid, fd = pty.fork()
 if pid == 0:
+    cols = int(os.environ.get("V2810_COLS", "0"))
+    if cols:
+        fcntl.ioctl(0, termios.TIOCSWINSZ,
+                    struct.pack("HHHH", 24, cols, 0, 0))
     os.environ["TERM"] = "xterm"
     os.execvp("bash", ["bash", os.environ["TMP"] + "/v289-inner.sh", mode])
 out = b""
@@ -8805,6 +8813,36 @@ else bad "v2.8.9 粘贴空格: [${V289_TRIM}]"; fi
 if grep -q '交互选择均为上下键' "${SCRIPT_DIR}/README.md"; then
     ok "v2.8.9 README上下键说明"
 else bad "v2.8.9 README上下键说明"; fi
+
+# ---- v2.8.10 application cursor 方向键 / 窄终端重绘 ----
+# Esc O A/B（application cursor 模式）与 Esc [ A/B 等价：
+# 打勾 ↓↓ 到丙空格勾选（预勾乙保留）-> 2 3；单选 ↑ 回车 -> 11
+V2810_OUT="$(run_v289_pty checkbox '\033OB\033OB \r')"
+V2810_MENU="$(run_v289_pty menu '\033OA\r')"
+if grep -q 'RESULT:2 3$' <<< "${V2810_OUT}" \
+    && grep -q 'RESULT:11$' <<< "${V2810_MENU}"; then
+    ok "v2.8.10 Esc O A/B方向键移动"
+else bad "v2.8.10 OA/OB: ${V2810_OUT} | ${V2810_MENU}"; fi
+# 显示宽度：中文双宽、国旗合计双宽、箭头一宽
+display_width '中文a🇯🇵↑'
+V2810_W="${DISPLAY_WIDTH}"
+line_rows "$(printf '长%.0s' {1..30})" 40
+if [ "${V2810_W}" -eq 8 ] && [ "${LINE_ROWS}" -eq 2 ]; then
+    ok "v2.8.10 显示宽度与占行数估算"
+else bad "v2.8.10 宽度: w=${V2810_W} rows=${LINE_ROWS}"; fi
+# 窄终端（40 列）长标签换行：帧占 8 行（标题1+空1+长标签2
+# +乙1+退出1+空1+提示1），重绘上移 7 行不叠层；
+# 80 列长标签不换行，上移 6 行与原行为一致
+V2810_NARROW="$(V2810_COLS=40 run_v289_pty longmenu '\033[B\033[B\r')"
+V2810_WIDE="$(V2810_COLS=80 run_v289_pty longmenu '\033[B\033[B\r')"
+V2810_NARROW_OK=0; V2810_WIDE_OK=0
+case "${V2810_NARROW}" in *$'\033[7A'*) V2810_NARROW_OK=1 ;; esac
+case "${V2810_WIDE}" in *$'\033[6A'*) V2810_WIDE_OK=1 ;; esac
+if [ "${V2810_NARROW_OK}" -eq 1 ] && [ "${V2810_WIDE_OK}" -eq 1 ] \
+    && grep -q 'RESULT:2$' <<< "${V2810_NARROW}" \
+    && grep -q 'RESULT:2$' <<< "${V2810_WIDE}"; then
+    ok "v2.8.10 窄终端重绘上移行数正确"
+else bad "v2.8.10 窄终端: narrow_ok=${V2810_NARROW_OK} wide_ok=${V2810_WIDE_OK}"; fi
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]

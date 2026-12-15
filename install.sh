@@ -41,7 +41,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.8.9"
+SCRIPT_VERSION="2.8.10"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -948,6 +948,80 @@ normalize_selection_separators() {
     v="${v//　/ }"
     printf '%s' "${v}"
 }
+term_cols() {
+    # 当前终端列数：stty size（stdin）优先，tput 兜底，
+    # 都取不到回退 80。窄终端重绘算行数用。
+    local size cols=""
+    size="$(stty size 2>/dev/null)" && cols="${size##* }"
+    case "${cols}" in
+        ''|*[!0-9]*|0) cols="$(tput cols 2>/dev/null)" ;;
+    esac
+    case "${cols}" in
+        ''|*[!0-9]*|0) cols=80 ;;
+    esac
+    printf '%s' "${cols}"
+}
+DISPLAY_WIDTH=0
+display_width() {
+    # 估算字符串终端显示宽度，结果放 DISPLAY_WIDTH：
+    # 中文/全角/常见 emoji 按双宽，组合符/变体选择符/ZWJ
+    # 按零宽，国旗的两个区域指示符各按一宽（合计双宽），
+    # 其余按一宽。逐字节解 UTF-8，不依赖 locale。
+    local LC_ALL=C
+    local s="$1" i=0 n=${#1} b cp len w
+    DISPLAY_WIDTH=0
+    while [ "${i}" -lt "${n}" ]; do
+        printf -v b '%d' "'${s:${i}:1}"
+        if [ "${b}" -lt 128 ]; then
+            cp="${b}"; len=1
+        elif [ "${b}" -ge 240 ]; then
+            cp=$((b & 7)); len=4
+        elif [ "${b}" -ge 224 ]; then
+            cp=$((b & 15)); len=3
+        elif [ "${b}" -ge 192 ]; then
+            cp=$((b & 31)); len=2
+        else
+            # 孤立续字节：按一宽跳过，不死循环
+            DISPLAY_WIDTH=$((DISPLAY_WIDTH + 1))
+            i=$((i + 1))
+            continue
+        fi
+        local j=1
+        while [ "${j}" -lt "${len}" ] && [ $((i + j)) -lt "${n}" ]; do
+            printf -v b '%d' "'${s:$((i + j)):1}"
+            cp=$(((cp << 6) | (b & 63)))
+            j=$((j + 1))
+        done
+        i=$((i + len))
+        w=1
+        if [ "${cp}" -lt 32 ] \
+            || { [ "${cp}" -ge 768 ] && [ "${cp}" -le 879 ]; } \
+            || [ "${cp}" -eq 8205 ] \
+            || { [ "${cp}" -ge 65024 ] && [ "${cp}" -le 65039 ]; }; then
+            w=0
+        elif { [ "${cp}" -ge 4352 ] && [ "${cp}" -le 4447 ]; } \
+            || { [ "${cp}" -ge 11904 ] && [ "${cp}" -le 42191 ]; } \
+            || { [ "${cp}" -ge 44032 ] && [ "${cp}" -le 55215 ]; } \
+            || { [ "${cp}" -ge 63744 ] && [ "${cp}" -le 64255 ]; } \
+            || { [ "${cp}" -ge 65072 ] && [ "${cp}" -le 65103 ]; } \
+            || { [ "${cp}" -ge 65280 ] && [ "${cp}" -le 65376 ]; } \
+            || { [ "${cp}" -ge 65504 ] && [ "${cp}" -le 65510 ]; } \
+            || { [ "${cp}" -ge 127744 ] && [ "${cp}" -le 128591 ]; } \
+            || { [ "${cp}" -ge 129280 ] && [ "${cp}" -le 129791 ]; } \
+            || [ "${cp}" -ge 131072 ]; then
+            w=2
+        fi
+        DISPLAY_WIDTH=$((DISPLAY_WIDTH + w))
+    done
+}
+line_rows() {
+    # $1 字符串 $2 列数：该行在终端实际占的行数（至少 1），
+    # 结果放 LINE_ROWS。恰好占满整行不额外算一行。
+    display_width "$1"
+    LINE_ROWS=$(((DISPLAY_WIDTH + $2 - 1) / $2))
+    [ "${LINE_ROWS}" -lt 1 ] && LINE_ROWS=1
+}
+LINE_ROWS=1
 _KEY_INT=0
 KEY_CHAR=""
 read_one_key() {
@@ -994,26 +1068,36 @@ _checkbox_select_inner() {
         esac
     done
     CHECKBOX_RESULT=""
-    printf '%s\n\n' "${title}" >&2
     old_stty="$(stty -g 2>/dev/null)" || old_stty=""
     # -isig：Ctrl-C 读成字节自行处理为取消，不靠信号打断；
     # 退出各路径统一恢复原终端状态。
     stty -echo -icanon -isig min 1 time 0 2>/dev/null || true
-    local drawn=0
+    local drawn=0 redraw_up=0 cols rows hint
+    hint="↑↓ 移动，空格勾选/取消，a 全选，回车确认，q ${cancel_word}"
     while :; do
-        if [ "${drawn}" -eq 1 ]; then
-            printf '\033[%dA' "$((count + 1))" >&2
+        # 重绘上移按上一帧实际占行数（含标题/提示行换行），
+        # 窄终端长标签换行时不叠层。
+        if [ "${drawn}" -eq 1 ] && [ "${redraw_up}" -gt 0 ]; then
+            printf '\033[%dA' "${redraw_up}" >&2
         fi
+        cols="$(term_cols)"
+        rows=0
+        printf '\r\033[K%s\n\n' "${title}" >&2
+        line_rows "${title}" "${cols}"; rows=$((rows + LINE_ROWS + 1))
         for i in "${!labels[@]}"; do
             local mark=' ' pointer='  '
             [ "${checked[${i}]}" -eq 1 ] && mark='x'
             [ "${i}" -eq "${cur}" ] && pointer='> '
             printf '\r\033[K%s[%s] %s\n' \
                 "${pointer}" "${mark}" "${labels[${i}]}" >&2
+            line_rows "${pointer}[${mark}] ${labels[${i}]}" "${cols}"
+            rows=$((rows + LINE_ROWS))
         done
         printf '\r\033[K\n' >&2
-        printf '\r\033[K↑↓ 移动，空格勾选/取消，a 全选，回车确认，q %s' \
-            "${cancel_word}" >&2
+        rows=$((rows + 1))
+        printf '\r\033[K%s' "${hint}" >&2
+        line_rows "${hint}" "${cols}"; rows=$((rows + LINE_ROWS))
+        redraw_up=$((rows - 1))
         drawn=1
         if ! read_one_key; then
             # EOF/Ctrl-C：按取消处理，恢复终端
@@ -1052,12 +1136,13 @@ _checkbox_select_inner() {
                 printf '\n\n' >&2
                 return 1 ;;
             $'\033')
-                # 方向键是 Esc [ A/B 三字节；裸 Esc 为取消。
+                # 方向键是 Esc [ A/B 或 application cursor 模式的
+                # Esc O A/B 三字节；裸 Esc 为取消。
                 rest=""
                 IFS= read -rsn2 -t 0.05 rest || rest=""
                 case "${rest}" in
-                    '[A') cur=$(((cur - 1 + count) % count)) ;;
-                    '[B') cur=$(((cur + 1) % count)) ;;
+                    '[A'|'OA') cur=$(((cur - 1 + count) % count)) ;;
+                    '[B'|'OB') cur=$(((cur + 1) % count)) ;;
                     '')
                         [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
                         printf '\n\n' >&2
@@ -1089,21 +1174,33 @@ _menu_select_inner() {
         [ "${keys[${i}]}" = "${default_key}" ] && cur="${i}"
     done
     MENU_SELECT_RESULT=""
-    [ -n "${title}" ] && printf '%s\n\n' "${title}" >&2
     old_stty="$(stty -g 2>/dev/null)" || old_stty=""
     stty -echo -icanon -isig min 1 time 0 2>/dev/null || true
-    local drawn=0 pending=""
+    local drawn=0 pending="" redraw_up=0 cols rows
     while :; do
-        if [ "${drawn}" -eq 1 ]; then
-            printf '\033[%dA' "$((count + 1))" >&2
+        # 重绘上移按上一帧实际占行数（含标题/提示行换行），
+        # 窄终端长标签换行时不叠层。
+        if [ "${drawn}" -eq 1 ] && [ "${redraw_up}" -gt 0 ]; then
+            printf '\033[%dA' "${redraw_up}" >&2
+        fi
+        cols="$(term_cols)"
+        rows=0
+        if [ -n "${title}" ]; then
+            printf '\r\033[K%s\n\n' "${title}" >&2
+            line_rows "${title}" "${cols}"; rows=$((rows + LINE_ROWS + 1))
         fi
         for i in "${!labels[@]}"; do
             local pointer='  '
             [ "${i}" -eq "${cur}" ] && pointer='> '
             printf '\r\033[K%s%s\n' "${pointer}" "${labels[${i}]}" >&2
+            line_rows "${pointer}${labels[${i}]}" "${cols}"
+            rows=$((rows + LINE_ROWS))
         done
         printf '\r\033[K\n' >&2
+        rows=$((rows + 1))
         printf '\r\033[K%s' "${hint}" >&2
+        line_rows "${hint}" "${cols}"; rows=$((rows + LINE_ROWS))
+        redraw_up=$((rows - 1))
         drawn=1
         if [ -n "${pending}" ]; then
             # 两位编号第一位已按，等第二位（超时按一位选定）
@@ -1184,8 +1281,8 @@ _menu_select_inner() {
                 rest=""
                 IFS= read -rsn2 -t 0.05 rest || rest=""
                 case "${rest}" in
-                    '[A') cur=$(((cur - 1 + count) % count)) ;;
-                    '[B') cur=$(((cur + 1) % count)) ;;
+                    '[A'|'OA') cur=$(((cur - 1 + count) % count)) ;;
+                    '[B'|'OB') cur=$(((cur + 1) % count)) ;;
                     '')
                         [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
                         printf '\n\n' >&2
