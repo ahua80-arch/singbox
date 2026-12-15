@@ -1098,10 +1098,10 @@ export SINGBOX_LITE_GITHUB_API="file://${TMP}/release.json"
 export SINGBOX_LITE_ACME_GITHUB_API="file://${TMP}/acme-release.json"
 [ "$(check_script_latest)" = "9.9.9" ] \
     && ok "check_script_latest 头部解析" || bad "check_script_latest"
-[ "$(check_singbox_latest)" = "1.99.0" ] \
-    && ok "check_singbox_latest 解析" || bad "check_singbox_latest"
-[ "$(check_acme_latest)" = "3.1.9" ] && [ "$(acme_current_version)" = "3.1.8" ] \
-    && ok "v2.7.8 check_acme_latest与当前版本解析" || bad "v2.7.8 acme版本解析"
+[ "$(github_latest_tag singbox)" = "1.99.0" ] \
+    && ok "github_latest_tag singbox 解析" || bad "github_latest_tag singbox"
+[ "$(github_latest_tag acme)" = "3.1.9" ] && [ "$(acme_current_version)" = "3.1.8" ] \
+    && ok "v2.7.8 github_latest_tag acme与当前版本解析" || bad "v2.7.8 acme版本解析"
 CFG_FEATURES="reality,camo" CFG_VERSION="1.14.9"
 rm -f "${BIN_PATH}"
 check_updates >"${TMP}/check.log" 2>&1
@@ -1764,7 +1764,7 @@ else bad "help 命令补齐"; fi
 CFG_VERSION="1.14.9"; UPD_SINGBOX_LATEST=""
 rm -f "${TMP}/download-called"
 UPDATE_OUT="$(
-    check_singbox_latest() { printf '1.14.9'; }
+    github_latest_tag() { printf '1.14.9'; }
     download_singbox() { touch "${TMP}/download-called"; }
     cmd_update_singbox 2>&1
 )"
@@ -3626,7 +3626,7 @@ CFG_REALITY_PRIVATE_KEY="p2-priv"; CFG_REALITY_PUBLIC_KEY="p2-pub"; write_env_fi
     && ok "update_state_for ahead不降级" || bad "update_state_for ahead"
 UPD_SINGBOX_LATEST=""
 P2_UPD_OUT="$(
-    check_singbox_latest() { printf '1.0.0'; }
+    github_latest_tag() { printf '1.0.0'; }
     download_singbox() { touch "${TMP}/p2-download-called"; }
     cmd_update_singbox 2>&1
 )"
@@ -3637,7 +3637,7 @@ else
     bad "sing-box降级: ${P2_UPD_OUT}"
 fi
 P2_UPD_OUT="$(
-    check_singbox_latest() { printf '9.9.9'; }
+    github_latest_tag() { printf '9.9.9'; }
     download_singbox() { DOWNLOADED_VERSION="1.0.0"; printf 'x' > "$2"; }
     cmd_update_singbox 2>&1
 )"
@@ -4137,9 +4137,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.8.10"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.8.10' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.8.10" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.8.11"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.8.11' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.8.11" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -5406,7 +5406,7 @@ else bad "v2.5.3 remove-outbound标记: fail=${V253_RM_FAIL} ok=${V253_RM_OK}"; 
 V253_ASSET="$(printf '%s' '{"assets":[{"digest":"sha256:abc123","browser_download_url":"https://example.com/a.tgz","name":"sing-box-1.0-linux-amd64.tar.gz"}]}' \
     | parse_release_asset "sing-box-1.0-linux-amd64.tar.gz")"
 printf '%s' '{"assets":[],"tag_name":"v2.0.1"}' > "${TMP}/v253-release.json"
-V253_LATEST="$(unset -f curl; SINGBOX_LITE_GITHUB_API="file://${TMP}/v253-release.json" check_singbox_latest)"
+V253_LATEST="$(unset -f curl; SINGBOX_LITE_GITHUB_API="file://${TMP}/v253-release.json" github_latest_tag singbox)"
 if [ "${V253_ASSET}" = "https://example.com/a.tgz abc123" ] \
     && [ "${V253_LATEST}" = "2.0.1" ]; then
     ok "v2.5.3 GitHub JSON jq解析单行/字段序"
@@ -6559,7 +6559,7 @@ menu = s[s.index("menu_warp()"):s.index("cert_groups()")]
 assert 'header = "CF-Client-Version: %s"\\n' in warp
 assert 'header = "Content-Type: application/json"\\n' in warp
 assert "tr '\\n' ';'" in warp
-assert "输入不合法，请重选。\\n\\n" in menu
+assert "invalid_input '请重选。'" in menu
 assert "printf '\n'" not in warp + menu
 assert "tr '\n'" not in warp
 PYEOF
@@ -7398,7 +7398,7 @@ printf '#!/bin/sh\necho "cloudflared version 2026.1.0 (built test)"\n' > "${CLOU
 chmod +x "${CLOUDFLARED_BIN}"
 printf '{"tag_name":"2026.2.0"}' > "${TMP}/cloudflared-release.json"
 export SINGBOX_LITE_CLOUDFLARED_GITHUB_API="file://${TMP}/cloudflared-release.json"
-[ "$(check_cloudflared_latest)" = "2026.2.0" ] && [ "$(cloudflared_current_version)" = "2026.1.0" ] \
+[ "$(github_latest_tag cloudflared)" = "2026.2.0" ] && [ "$(cloudflared_current_version)" = "2026.1.0" ] \
     && ok "v2.8.0 cloudflared版本解析" || bad "v2.8.0 cloudflared版本"
 CFG_FEATURES="tunnel,camo" CFG_VERSION="1.14.9"
 check_updates >"${TMP}/v280-check.log" 2>&1
@@ -7429,7 +7429,7 @@ if (require_installed() { :; }; CFG_FEATURES="tunnel,camo" ASSUME_YES=1 \
     ok "v2.8.0 cloudflared已最新不下载"
 else bad "v2.8.0 cloudflared已最新: $(cat "${TMP}/v280-upd2.log")"; fi
 if grep -q '5) tunnel' "${SCRIPT_DIR}/install.sh" \
-    && grep -q 'all_feats=(reality anytls hy2 cdn tunnel ss2022)' "${SCRIPT_DIR}/install.sh" \
+    && grep -qF 'all_feats=("${PROTOCOL_FEATURE_LIST[@]}")' "${SCRIPT_DIR}/install.sh" \
     && grep -q 'update-cloudflared) cmd_update_cloudflared' "${SCRIPT_DIR}/install.sh" \
     && grep -q 'cloudflared) ( cmd_update_cloudflared )' "${SCRIPT_DIR}/install.sh" \
     && grep -q 'logs \[singbox|nginx|cloudflared|timers\]' "${SCRIPT_DIR}/install.sh" \
@@ -7625,10 +7625,8 @@ else bad "v2.8.3 自动检查更新接入"; fi
 # 计数型夹具：各 latest 查询实查必留痕，缓存命中应零调用。
 V284_CALLS="${TMP}/v284-calls.log"; : > "${V284_CALLS}"
 check_script_latest() { echo script >> "${V284_CALLS}"; printf '%s' "${SCRIPT_VERSION}"; }
-check_singbox_latest() { echo singbox >> "${V284_CALLS}"; printf '1.14.9'; }
+github_latest_tag() { echo "$1" >> "${V284_CALLS}"; case "$1" in singbox) printf '1.14.9' ;; acme) printf '3.1.8' ;; cloudflared) printf '2025.1.0' ;; esac; }
 check_nginx_latest() { echo nginx >> "${V284_CALLS}"; printf '1.26.3-3ubuntu1'; }
-check_acme_latest() { echo acme >> "${V284_CALLS}"; printf '3.1.8'; }
-check_cloudflared_latest() { echo cloudflared >> "${V284_CALLS}"; printf '2025.1.0'; }
 singbox_current_version() { printf '1.14.9'; }
 nginx_current_version() { printf '1.26.3-3ubuntu1'; }
 acme_current_version() { printf '3.1.8'; }
@@ -7678,7 +7676,7 @@ if grep -q '全部已最新' <<< "${V284_OUT}" \
     ok "v2.8.4 缓存过期实查并刷新"
 else bad "v2.8.4 缓存过期: out=${V284_OUT} calls=$(cat "${V284_CALLS}") new=${V284_NEW}"; fi
 # 自动模式检查失败静默：实查失败不 warn，缓存命中失败零输出
-check_singbox_latest() { echo singbox >> "${V284_CALLS}"; return 1; }
+github_latest_tag() { echo "$1" >> "${V284_CALLS}"; case "$1" in singbox) return 1 ;; acme) printf '3.1.8' ;; cloudflared) printf '2025.1.0' ;; esac; }
 update_cache_clear
 V284_OUT="$(auto_check_updates 2>&1)"
 V284_OUT2="$(auto_check_updates 2>&1)"
@@ -8249,7 +8247,7 @@ else bad "v2.8.6 实际端口显示: summary=${V286_SUMMARY} status=${V286_STATU
 # README：精简后保留必备内容，新增抗封锁设计；
 # 正常说明默认随机/自定/存量不迁移/改端口重新导入，
 # 不写默认随机高位的原因解释
-if grep -q '当前版本 v2.8.10' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.11' "${SCRIPT_DIR}/README.md" \
     && grep -q 'AnyTLS 端口 TCP（默认随机 20000–59999，可自定）' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量安装保持现有 AnyTLS' "${SCRIPT_DIR}/README.md" \
     && grep -q '端口不迁移，更新/`repair` 不改端口' "${SCRIPT_DIR}/README.md" \
@@ -8487,7 +8485,7 @@ CFG_CDN_DOMAIN="${V287_SAVED_CDN_DOMAIN}"
 CFG_CDN_ORIGIN_PORT="${V287_SAVED_CDN_ORIGIN}"
 CFG_FEATURES="reality,anytls,hy2,cdn,camo"; write_env_file
 # README 同步两项新功能且保持精简/抗封锁节不动
-if grep -q '当前版本 v2.8.10' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.11' "${SCRIPT_DIR}/README.md" \
     && grep -q '裸格式代理' "${SCRIPT_DIR}/README.md" \
     && grep -q 'IP:端口:用户:密码' "${SCRIPT_DIR}/README.md" \
     && grep -q '自动真连探测 socks5/http' "${SCRIPT_DIR}/README.md" \
@@ -8843,6 +8841,45 @@ if [ "${V2810_NARROW_OK}" -eq 1 ] && [ "${V2810_WIDE_OK}" -eq 1 ] \
     && grep -q 'RESULT:2$' <<< "${V2810_WIDE}"; then
     ok "v2.8.10 窄终端重绘上移行数正确"
 else bad "v2.8.10 窄终端: narrow_ok=${V2810_NARROW_OK} wide_ok=${V2810_WIDE_OK}"; fi
+
+# ---- v2.8.11 重构：版本查询合并 / 常量单一来源 / 菜单提示收拢 ----
+# 常量值与派生关系（行为零变化的锚点）
+if [ "${PROTOCOL_FEATURES}" = "reality anytls hy2 cdn tunnel ss2022" ] \
+    && [ "${ALL_FEATURES}" = "${PROTOCOL_FEATURES} camo" ] \
+    && [ "${DIRECT_PROTOCOLS}" = "reality anytls hy2 ss2022" ] \
+    && [ "${RANDOM_PORT_MIN}" = "20000" ] && [ "${RANDOM_PORT_MAX}" = "59999" ] \
+    && [ "${UNIT_SINGBOX}" = "singbox-lite.service" ] \
+    && [ "${UNIT_NGINX}" = "singbox-lite-nginx.service" ] \
+    && [ "${UNIT_CLOUDFLARED}" = "singbox-lite-cloudflared.service" ] \
+    && [ "${KNOWN_UNITS}" = "singbox-lite.service singbox-lite-nginx.service singbox-lite-cloudflared.service singbox-lite-ddns.service singbox-lite-ddns.timer singbox-lite-renew.service singbox-lite-renew.timer" ]; then
+    ok "v2.8.11 协议/端口/unit常量值不变"
+else bad "v2.8.11 常量: ${ALL_FEATURES}|${DIRECT_PROTOCOLS}|${RANDOM_PORT_MIN}-${RANDOM_PORT_MAX}|${KNOWN_UNITS}"; fi
+# unit 字面量只剩常量定义处（代码全走常量）
+V2811_UNIT_LITERALS="$(grep -E 'singbox-lite(-[a-z]+)?\.(service|timer)' "${SCRIPT_DIR}/install.sh" \
+    | grep -vcE '^UNIT_[A-Z_]+="')"
+if [ "${V2811_UNIT_LITERALS}" = "0" ] \
+    && ! grep -q 'pick_free_port 20000 59999' "${SCRIPT_DIR}/install.sh" \
+    && ! grep -qE 'for (f|proto) in reality anytls' "${SCRIPT_DIR}/install.sh"; then
+    ok "v2.8.11 unit/端口/协议顺序无手写残留"
+else bad "v2.8.11 手写残留: unit_literals=${V2811_UNIT_LITERALS}"; fi
+# valid_feature 成员判断与 glob 输入拒绝
+if valid_feature reality && valid_feature camo && valid_feature ss2022 \
+    && ! valid_feature trojan && ! valid_feature '*' && ! valid_feature '' \
+    && ! valid_feature 'real*'; then
+    ok "v2.8.11 valid_feature成员判断"
+else bad "v2.8.11 valid_feature"; fi
+# invalid_input 输出与原 printf 逐字一致（含空行）
+V2811_INV="$(invalid_input '请选 1/2/0。'; printf 'END')"
+if [ "${V2811_INV}" = "$(printf '输入不合法，请选 1/2/0。\n\nEND')" ]; then
+    ok "v2.8.11 invalid_input文案不变"
+else bad "v2.8.11 invalid_input: ${V2811_INV}"; fi
+# github_latest_tag 未知组件失败且无输出（子 shell 重载真实函数，
+# 避开前面用例的 stub）
+V2811_BOGUS="$( (source "${SCRIPT_DIR}/install.sh" >/dev/null 2>&1; github_latest_tag bogus) 2>/dev/null )"
+V2811_BOGUS_RC=$?
+if [ "${V2811_BOGUS_RC}" -ne 0 ] && [ -z "${V2811_BOGUS}" ]; then
+    ok "v2.8.11 github_latest_tag未知组件拒绝"
+else bad "v2.8.11 github_latest_tag bogus: rc=${V2811_BOGUS_RC} out=${V2811_BOGUS}"; fi
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]

@@ -41,7 +41,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.8.10"
+SCRIPT_VERSION="2.8.11"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -118,7 +118,29 @@ INTERNAL_HTTP_PORT=18080
 INTERNAL_CDN_WS_PORT=10446
 INTERNAL_TUNNEL_WS_PORT=10447
 HTTP_PORT=80
-PROTOCOL_FEATURES="reality anytls hy2 cdn tunnel ss2022"
+PROTOCOL_FEATURE_LIST=(reality anytls hy2 cdn tunnel ss2022)
+PROTOCOL_FEATURES="$(printf '%s ' "${PROTOCOL_FEATURE_LIST[@]}")"
+PROTOCOL_FEATURES="${PROTOCOL_FEATURES% }"
+# 全部功能（含伪装站 camo，恒排最后：删 CDN 保留证书域名后
+# 再清 camo，主域名才不会被误清）与直连协议子集（地址用本机
+# v4/v6 的四协议，顺序与 PROTOCOL_FEATURE_LIST 一致）。数组形式
+# 供循环用，不受调用方 IFS 影响；字符串形式供成员判断/拼接。
+ALL_FEATURE_LIST=("${PROTOCOL_FEATURE_LIST[@]}" camo)
+ALL_FEATURES="${PROTOCOL_FEATURES} camo"
+DIRECT_PROTOCOL_LIST=(reality anytls hy2 ss2022)
+DIRECT_PROTOCOLS="$(printf '%s ' "${DIRECT_PROTOCOL_LIST[@]}")"
+DIRECT_PROTOCOLS="${DIRECT_PROTOCOLS% }"
+# 随机高位端口范围（AnyTLS/SS2022/CDN 回源默认）。
+RANDOM_PORT_MIN=20000
+RANDOM_PORT_MAX=59999
+# systemd unit 名单一来源。
+UNIT_SINGBOX="singbox-lite.service"
+UNIT_NGINX="singbox-lite-nginx.service"
+UNIT_CLOUDFLARED="singbox-lite-cloudflared.service"
+UNIT_DDNS="singbox-lite-ddns.service"
+UNIT_DDNS_TIMER="singbox-lite-ddns.timer"
+UNIT_RENEW="singbox-lite-renew.service"
+UNIT_RENEW_TIMER="singbox-lite-renew.timer"
 
 ASSUME_YES=0
 APT_UPDATED=0
@@ -687,16 +709,21 @@ feature_enabled() {
     case ",${CFG_FEATURES}," in *",$1,"*) return 0 ;; *) return 1 ;; esac
 }
 
+valid_feature() {
+    # $1 是否为已知功能名（含 camo）。先挡 glob 字符，避免
+    # 输入 * 之类在成员判断里被当模式匹配。
+    case "$1" in ''|*[!a-z0-9]*) return 1 ;; esac
+    case " ${ALL_FEATURES} " in *" $1 "*) return 0 ;; *) return 1 ;; esac
+}
+
 normalize_features() {
     local input="$1" f out="" cleaned
     cleaned="$(printf '%s' "${input}" | tr 'A-Z' 'a-z' | tr -d '[:space:]')"
     local IFS=','
     for f in ${cleaned}; do
         [ -n "${f}" ] || continue
-        case "${f}" in
-            reality|anytls|hy2|cdn|tunnel|ss2022|camo) ;;
-            *) die "未知功能: ${f}（可选 reality/anytls/hy2/cdn/tunnel/ss2022/camo）。" ;;
-        esac
+        valid_feature "${f}" \
+            || die "未知功能: ${f}（可选 reality/anytls/hy2/cdn/tunnel/ss2022/camo）。"
     done
     # anytls/hy2 的 TLS 用伪装域名+证书，自动带上 camo（伪装站网页随之开启）。
     case ",${cleaned}," in
@@ -704,7 +731,7 @@ normalize_features() {
             case ",${cleaned}," in *",camo,"*) ;; *) cleaned="${cleaned},camo" ;; esac
             ;;
     esac
-    for f in reality anytls hy2 cdn tunnel ss2022 camo; do
+    for f in "${ALL_FEATURE_LIST[@]}"; do
         case ",${cleaned}," in
             *",${f},"*) out="${out:+${out},}${f}" ;;
         esac
@@ -1359,6 +1386,13 @@ menu_choose() {
     return 0
 }
 
+invalid_input() {
+    # 菜单/确认编号输入不合法统一提示：$1 为后缀（如「请选
+    # 1/2/0。」「请重选。」），各处原文案不变。输出流由调用方
+    # 重定向决定（默认 stdout，个别处 >&2）。
+    printf '输入不合法，%s\n\n' "$1"
+}
+
 run_quiet() {
     # $1 可接受的退出码列表（空格分隔，如 "0" 或 "0 2"），其余为命令。
     # 收起不必要的详细输出（acme 签发/续期等）：成功只留调用方的
@@ -1438,7 +1472,7 @@ confirm_numbered() {
         case "${answer}" in
             1) return 0 ;;
             2|''|0) printf '已取消，未做改动。\n\n'; return 1 ;;
-            *) printf '输入不合法，请选 1 或 2（回车=2）。\n\n' ;;
+            *) invalid_input '请选 1 或 2（回车=2）。' ;;
         esac
     done
 }
@@ -1650,13 +1684,13 @@ pick_free_port() {
 }
 
 pick_free_ss_port() {
-    pick_free_port 20000 59999 both
+    pick_free_port "${RANDOM_PORT_MIN}" "${RANDOM_PORT_MAX}" both
 }
 
 pick_free_anytls_port() {
     # AnyTLS 只用 TCP：随机高位端口查 TCP 占用，并避开脚本
     # 已知的主端口/CDN 回源/SS2022/内部端口（pick_free_port 内置）。
-    pick_free_port 20000 59999 tcp
+    pick_free_port "${RANDOM_PORT_MIN}" "${RANDOM_PORT_MAX}" tcp
 }
 
 resolve_anytls_port_spec() {
@@ -1690,7 +1724,7 @@ resolve_cdn_origin_port() {
     spec="$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')"
     case "${spec}" in
         ''|random)
-            pick_free_port 20000 59999 tcp \
+            pick_free_port "${RANDOM_PORT_MIN}" "${RANDOM_PORT_MAX}" tcp \
                 || { printf 'CDN 回源随机端口多次冲突，请手动指定一个未占用端口。\n' >&2; return 1; } ;;
         *)
             if ! validate_port "${spec}"; then
@@ -4451,12 +4485,12 @@ migrate_legacy_node_domain() {
 
 is_installed() {
     [ -f "${ENV_PATH}" ] && [ -x "${BIN_PATH}" ] \
-        && [ -f "${UNIT_DIR}/singbox-lite.service" ]
+        && [ -f "${UNIT_DIR}/${UNIT_SINGBOX}" ]
 }
 
 has_partial_install() {
     [ -e "${ENV_PATH}" ] || [ -e "${BIN_PATH}" ] || [ -e "${CONFIG_PATH}" ] \
-        || [ -e "${NGINX_CONF}" ] || [ -e "${UNIT_DIR}/singbox-lite.service" ] \
+        || [ -e "${NGINX_CONF}" ] || [ -e "${UNIT_DIR}/${UNIT_SINGBOX}" ] \
         || [ -e "${SHORTCUT_PATH}" ]
 }
 
@@ -5497,7 +5531,7 @@ cf_check_one_dns_conflict() {
             choice="${MENU_CHOICE}"
             case "${choice}" in
                 1)
-                    [ -n "${kind}" ] || { printf '输入不合法，请选 2/0。\n\n'; continue; }
+                    [ -n "${kind}" ] || { invalid_input '请选 2/0。'; continue; }
                     dns_conflict_rename "${kind}" "${name}" || return 1
                     case "${kind}" in
                         camo) name="${CFG_CAMO_DOMAIN}" ;;
@@ -5517,9 +5551,9 @@ cf_check_one_dns_conflict() {
                     ;;
                 *)
                     if [ -n "${kind}" ]; then
-                        printf '输入不合法，请选 1/2/0。\n\n'
+                        invalid_input '请选 1/2/0。'
                     else
-                        printf '输入不合法，请选 2/0。\n\n'
+                        invalid_input '请选 2/0。'
                     fi
                     ;;
             esac
@@ -6251,8 +6285,18 @@ cloudflared_current_version() {
     printf '%s' "${v}"
 }
 
-check_cloudflared_latest() {
-    local api="${SINGBOX_LITE_CLOUDFLARED_GITHUB_API:-${CLOUDFLARED_GITHUB_API_LATEST}}" tag
+github_latest_tag() {
+    # $1 组件名 singbox|cloudflared|acme：查官方 GitHub
+    # releases/latest 的 tag，去掉 v 前缀输出（cloudflared 年份版
+    # 与 acme 无 v 前缀 tag 同样适用）。失败返回 1、输出空；
+    # SINGBOX_LITE_*_GITHUB_API 环境变量可覆盖 API 地址（测试用）。
+    local api tag
+    case "$1" in
+        singbox) api="${SINGBOX_LITE_GITHUB_API:-${GITHUB_API_LATEST}}" ;;
+        cloudflared) api="${SINGBOX_LITE_CLOUDFLARED_GITHUB_API:-${CLOUDFLARED_GITHUB_API_LATEST}}" ;;
+        acme) api="${SINGBOX_LITE_ACME_GITHUB_API:-${ACME_GITHUB_API_LATEST}}" ;;
+        *) return 1 ;;
+    esac
     tag="$(curl -fsSL --connect-timeout 10 --max-time 60 \
         -H 'Accept: application/vnd.github+json' "${api}" 2>/dev/null \
         | jq -r '.tag_name // empty' 2>/dev/null)"
@@ -6936,7 +6980,7 @@ prompt_warp_install() {
                 return 0 ;;
             2) CFG_WARP_MODE="free"; break ;;
             0) return 1 ;;
-            *) printf '输入不合法，请输入 1、2 或 0。\n\n' >&2 ;;
+            *) invalid_input '请输入 1、2 或 0。' >&2 ;;
         esac
     done
     CFG_WARP_ENABLED=1
@@ -7136,7 +7180,7 @@ menu_warp() {
             3) menu_run cmd_warp_rebuild ;;
             4) menu_run cmd_warp_disable ;;
             0|'') return 0 ;;
-            *) printf '输入不合法，请重选。\n\n' ;;
+            *) invalid_input '请重选。' ;;
         esac
         [ -f "${ENV_PATH}" ] || return 0
         read_env_file soft 2>/dev/null || return 0
@@ -7333,15 +7377,6 @@ acme_current_version() {
     acme_version_of "${ACME_HOME}/acme.sh"
 }
 
-check_acme_latest() {
-    local api="${SINGBOX_LITE_ACME_GITHUB_API:-${ACME_GITHUB_API_LATEST}}" tag
-    tag="$(curl -fsSL --connect-timeout 10 --max-time 60 \
-        -H 'Accept: application/vnd.github+json' "${api}" 2>/dev/null \
-        | jq -r '.tag_name // empty' 2>/dev/null)"
-    [ -n "${tag}" ] || return 1
-    printf '%s' "${tag#v}"
-}
-
 script_version_of() {
     sed -n 's/^SCRIPT_VERSION="\([^"]*\)".*/\1/p' "$1" | head -n 1
 }
@@ -7395,7 +7430,7 @@ offer_repair_after_update() {
             case "${answer}" in
                 1|'') do_repair=1; break ;;
                 2) break ;;
-                *) printf '输入不合法，请选 1 或 2（回车=1）。\n\n' ;;
+                *) invalid_input '请选 1 或 2（回车=1）。' ;;
             esac
         done
     elif [ "${ASSUME_YES}" -eq 1 ]; then
@@ -7496,7 +7531,7 @@ validate_inbound_users() {
     # 也传不回调用方（finish_change 的 || 上下文更会吞掉）。
     # 这里在主 shell 明确报错并 return 1，旧配置不被覆盖。
     local proto field name count
-    for proto in reality anytls hy2 cdn tunnel ss2022; do
+    for proto in "${PROTOCOL_FEATURE_LIST[@]}"; do
         feature_enabled "${proto}" || continue
         case "${proto}" in
             reality) field="uuid" ;;
@@ -8161,7 +8196,7 @@ prompt_hy2_obfs_type() {
             2) CFG_HY2_OBFS=1; CFG_HY2_OBFS_TYPE="salamander"; return 0 ;;
             3) CFG_HY2_OBFS=0; CFG_HY2_OBFS_TYPE="salamander"; return 0 ;;
             0) return 1 ;;
-            *) printf '输入不合法，请选 1/2/3/0。\n\n' ;;
+            *) invalid_input '请选 1/2/3/0。' ;;
         esac
     done
 }
@@ -8779,7 +8814,7 @@ EOF
 }
 write_units() {
     mkdir -p "${UNIT_DIR}"
-    cat > "${UNIT_DIR}/singbox-lite.service" <<EOF
+    cat > "${UNIT_DIR}/${UNIT_SINGBOX}" <<EOF
 [Unit]
 Description=singbox-lite sing-box
 After=network-online.target
@@ -8804,10 +8839,10 @@ LogRateLimitBurst=200
 [Install]
 WantedBy=multi-user.target
 EOF
-    cat > "${UNIT_DIR}/singbox-lite-nginx.service" <<EOF
+    cat > "${UNIT_DIR}/${UNIT_NGINX}" <<EOF
 [Unit]
 Description=singbox-lite nginx (SNI stream + camouflage site)
-After=network-online.target singbox-lite.service
+After=network-online.target ${UNIT_SINGBOX}
 Wants=network-online.target
 StartLimitIntervalSec=0
 
@@ -8839,7 +8874,7 @@ LogRateLimitBurst=200
 [Install]
 WantedBy=multi-user.target
 EOF
-    cat > "${UNIT_DIR}/singbox-lite-ddns.service" <<EOF
+    cat > "${UNIT_DIR}/${UNIT_DDNS}" <<EOF
 [Unit]
 Description=singbox-lite DDNS update (Cloudflare A/AAAA records)
 After=network-online.target
@@ -8862,7 +8897,7 @@ ProtectControlGroups=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 LockPersonality=true
 EOF
-    cat > "${UNIT_DIR}/singbox-lite-ddns.timer" <<EOF
+    cat > "${UNIT_DIR}/${UNIT_DDNS_TIMER}" <<EOF
 [Unit]
 Description=singbox-lite DDNS timer
 
@@ -8874,7 +8909,7 @@ RandomizedDelaySec=30s
 [Install]
 WantedBy=timers.target
 EOF
-    cat > "${UNIT_DIR}/singbox-lite-renew.service" <<EOF
+    cat > "${UNIT_DIR}/${UNIT_RENEW}" <<EOF
 [Unit]
 Description=singbox-lite certificate renewal (acme.sh)
 After=network-online.target
@@ -8897,7 +8932,7 @@ ProtectControlGroups=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 LockPersonality=true
 EOF
-    cat > "${UNIT_DIR}/singbox-lite-renew.timer" <<EOF
+    cat > "${UNIT_DIR}/${UNIT_RENEW_TIMER}" <<EOF
 [Unit]
 Description=singbox-lite certificate renewal timer
 
@@ -8910,10 +8945,10 @@ Persistent=true
 WantedBy=timers.target
 EOF
     if feature_enabled tunnel; then
-        cat > "${UNIT_DIR}/singbox-lite-cloudflared.service" <<EOF
+        cat > "${UNIT_DIR}/${UNIT_CLOUDFLARED}" <<EOF
 [Unit]
 Description=singbox-lite cloudflared (Cloudflare Tunnel)
-After=network-online.target singbox-lite.service
+After=network-online.target ${UNIT_SINGBOX}
 Wants=network-online.target
 StartLimitIntervalSec=0
 
@@ -8941,7 +8976,7 @@ LogRateLimitBurst=200
 WantedBy=multi-user.target
 EOF
     else
-        rm -f "${UNIT_DIR}/singbox-lite-cloudflared.service"
+        rm -f "${UNIT_DIR}/${UNIT_CLOUDFLARED}"
     fi
     mkdir -p "$(dirname "${LOGROTATE_PATH}")"
     cat > "${LOGROTATE_PATH}" <<EOF
@@ -9148,7 +9183,7 @@ prompt_node_name_prefix_install() {
             2) CFG_NODE_NAME_PREFIX="$(prompt_custom_node_name_prefix)" || return 1; break ;;
             3) CFG_NODE_NAME_PREFIX=""; break ;;
             0) return 1 ;;
-            *) printf '输入不合法，请选 1/2/3/0。\n\n' ;;
+            *) invalid_input '请选 1/2/3/0。' ;;
         esac
     done
     CFG_NODE_NAME_PREFIX_SET=1
@@ -9170,7 +9205,7 @@ menu_set_node_name_prefix() {
                menu_run cmd_set_node_name_prefix "${custom}"; return 0 ;;
             3) menu_run cmd_set_node_name_prefix none; return 0 ;;
             0|'') return 0 ;;
-            *) printf '输入不合法，请选 1/2/3/0。\n\n' ;;
+            *) invalid_input '请选 1/2/3/0。' ;;
         esac
     done
 }
@@ -9207,7 +9242,7 @@ print_client_info() {
     local yaml="" group_names=""
     local name proto addr suffix display
     # 直连协议：地址用本机 v4/v6，SNI/Host 仍为域名。
-    for proto in reality anytls hy2 ss2022; do
+    for proto in "${DIRECT_PROTOCOL_LIST[@]}"; do
         feature_enabled "${proto}" || continue
         case "${proto}" in
             reality) display="Reality" ;;
@@ -9617,9 +9652,9 @@ status_summary_lines() {
             "$(cloudflared_current_version || printf '未安装')"
     fi
     local svc
-    local svc_list="singbox-lite.service singbox-lite-nginx.service"
-    feature_enabled tunnel && svc_list="${svc_list} singbox-lite-cloudflared.service"
-    svc_list="${svc_list} singbox-lite-ddns.timer singbox-lite-renew.timer"
+    local svc_list="${UNIT_SINGBOX} ${UNIT_NGINX}"
+    feature_enabled tunnel && svc_list="${svc_list} ${UNIT_CLOUDFLARED}"
+    svc_list="${svc_list} ${UNIT_DDNS_TIMER} ${UNIT_RENEW_TIMER}"
     for svc in ${svc_list}; do
         printf '%s: %s\n' "${svc}" "$(service_state "${svc}")"
     done
@@ -9669,7 +9704,7 @@ status_summary() {
 
 # ---------- 变更事务（备份/回滚） ----------
 
-KNOWN_UNITS="singbox-lite.service singbox-lite-nginx.service singbox-lite-cloudflared.service singbox-lite-ddns.service singbox-lite-ddns.timer singbox-lite-renew.service singbox-lite-renew.timer"
+KNOWN_UNITS="${UNIT_SINGBOX} ${UNIT_NGINX} ${UNIT_CLOUDFLARED} ${UNIT_DDNS} ${UNIT_DDNS_TIMER} ${UNIT_RENEW} ${UNIT_RENEW_TIMER}"
 
 snapshot_system_nginx() {
     SYSTEM_NGINX_WAS_ACTIVE="$(unit_state is-active nginx.service inactive)"
@@ -9850,8 +9885,8 @@ rollback_change() {
             fi
         done < "${CHANGE_BACKUP}/unit-state"
     else
-        restart_service singbox-lite.service >/dev/null 2>&1 || true
-        reload_or_restart_service singbox-lite-nginx.service >/dev/null 2>&1 || true
+        restart_service ${UNIT_SINGBOX} >/dev/null 2>&1 || true
+        reload_or_restart_service ${UNIT_NGINX} >/dev/null 2>&1 || true
     fi
     restore_system_nginx
     # 本次变更新建的系统用户（如 repair 补建）回滚时删除，
@@ -9905,27 +9940,27 @@ finish_change() {
     fi
     if [ "${ok}" -eq 1 ]; then
         systemctl daemon-reload >/dev/null 2>&1 || true
-        restart_service singbox-lite.service || ok=0
+        restart_service ${UNIT_SINGBOX} || ok=0
     fi
     if [ "${ok}" -eq 1 ]; then
         if needs_nginx; then
-            systemctl enable singbox-lite-nginx.service >/dev/null 2>&1 || true
-            reload_or_restart_service singbox-lite-nginx.service || ok=0
+            systemctl enable ${UNIT_NGINX} >/dev/null 2>&1 || true
+            reload_or_restart_service ${UNIT_NGINX} || ok=0
         else
-            systemctl disable --now singbox-lite-nginx.service >/dev/null 2>&1 || true
+            systemctl disable --now ${UNIT_NGINX} >/dev/null 2>&1 || true
         fi
         if feature_enabled tunnel; then
-            systemctl enable singbox-lite-cloudflared.service >/dev/null 2>&1 || true
-            restart_service singbox-lite-cloudflared.service || ok=0
+            systemctl enable ${UNIT_CLOUDFLARED} >/dev/null 2>&1 || true
+            restart_service ${UNIT_CLOUDFLARED} || ok=0
         else
-            systemctl disable --now singbox-lite-cloudflared.service >/dev/null 2>&1 || true
+            systemctl disable --now ${UNIT_CLOUDFLARED} >/dev/null 2>&1 || true
         fi
         if needs_cf_cert; then
-            systemctl enable --now singbox-lite-ddns.timer \
-                singbox-lite-renew.timer >/dev/null 2>&1 || true
+            systemctl enable --now ${UNIT_DDNS_TIMER} \
+                ${UNIT_RENEW_TIMER} >/dev/null 2>&1 || true
         else
-            systemctl disable --now singbox-lite-ddns.timer \
-                singbox-lite-renew.timer >/dev/null 2>&1 || true
+            systemctl disable --now ${UNIT_DDNS_TIMER} \
+                ${UNIT_RENEW_TIMER} >/dev/null 2>&1 || true
         fi
     fi
     if [ "${ok}" -eq 1 ]; then
@@ -9938,7 +9973,7 @@ finish_change() {
     fi
     if [ "${ok}" -ne 1 ]; then
         rollback_change
-        die "变更失败，已回滚旧配置。服务状态: singbox-lite=$(service_state singbox-lite.service) singbox-lite-nginx=$(service_state singbox-lite-nginx.service) singbox-lite-cloudflared=$(service_state singbox-lite-cloudflared.service)。用 journalctl -u singbox-lite -u singbox-lite-nginx -u singbox-lite-cloudflared 查看原因。"
+        die "变更失败，已回滚旧配置。服务状态: singbox-lite=$(service_state ${UNIT_SINGBOX}) singbox-lite-nginx=$(service_state ${UNIT_NGINX}) singbox-lite-cloudflared=$(service_state ${UNIT_CLOUDFLARED})。用 journalctl -u singbox-lite -u singbox-lite-nginx -u singbox-lite-cloudflared 查看原因。"
     fi
     if [ "${1:-}" = "keep_backup" ]; then
         # 调用方还要做可能失败的收尾（如改域名删旧数据）：
@@ -9965,9 +10000,9 @@ rollback_install() {
     warn "安装失败，正在清理本次安装写入的本机文件..."
     # Cloudflare 侧补偿：本次新建/改动的 DNS、规则、SSL 恢复原值
     cf_journal_rollback || true
-    systemctl disable --now singbox-lite.service singbox-lite-nginx.service \
-        singbox-lite-cloudflared.service \
-        singbox-lite-ddns.timer singbox-lite-renew.timer >/dev/null 2>&1 || true
+    systemctl disable --now ${UNIT_SINGBOX} ${UNIT_NGINX} \
+        ${UNIT_CLOUDFLARED} \
+        ${UNIT_DDNS_TIMER} ${UNIT_RENEW_TIMER} >/dev/null 2>&1 || true
     remove_firewall_rules
     # 证书不随回滚删除：备份到 /root 供重装复用，免重签撞限流。
     # 须在恢复 etc 快照前做（现证书可能正是本次新签的）。
@@ -9985,10 +10020,10 @@ rollback_install() {
         INSTALL_BACKUP=""
     else
         # 无快照兜底（不应发生）：按标记删受管目录，失败不中断收尾
-        rm -f "${UNIT_DIR}/singbox-lite.service" "${UNIT_DIR}/singbox-lite-nginx.service" \
-            "${UNIT_DIR}/singbox-lite-cloudflared.service" \
-            "${UNIT_DIR}/singbox-lite-ddns.service" "${UNIT_DIR}/singbox-lite-ddns.timer" \
-            "${UNIT_DIR}/singbox-lite-renew.service" "${UNIT_DIR}/singbox-lite-renew.timer" \
+        rm -f "${UNIT_DIR}/${UNIT_SINGBOX}" "${UNIT_DIR}/${UNIT_NGINX}" \
+            "${UNIT_DIR}/${UNIT_CLOUDFLARED}" \
+            "${UNIT_DIR}/${UNIT_DDNS}" "${UNIT_DIR}/${UNIT_DDNS_TIMER}" \
+            "${UNIT_DIR}/${UNIT_RENEW}" "${UNIT_DIR}/${UNIT_RENEW_TIMER}" \
             "${LOGROTATE_PATH}" "${SHORTCUT_PATH}"
         remove_install_dirs || true
     fi
@@ -10036,7 +10071,7 @@ rollback_update_singbox() {
                 2>/dev/null || true
         fi
         [ -n "${new_cfg}" ] && rm -f "${new_cfg}"
-        restart_service singbox-lite.service \
+        restart_service ${UNIT_SINGBOX} \
             || warn "旧版 sing-box 服务重启失败，请手动 systemctl restart singbox-lite 并查看 journalctl -u singbox-lite。"
     else
         [ -n "${new_cfg}" ] && rm -f "${new_cfg}"
@@ -10516,7 +10551,7 @@ cert_reload_cmd() {
     # 那把（AnyTLS/Hy2 的伪装私钥）须先改回服务用户属主再重启，
     # 否则 permission denied。后启用 AnyTLS/Hy2 时复用证书也要
     # 用本函数刷新 reloadcmd，否则旧注册里没有 chown。
-    local cmd="systemctl reset-failed singbox-lite.service singbox-lite-nginx.service 2>/dev/null || true; systemctl reload singbox-lite-nginx.service 2>/dev/null || systemctl restart singbox-lite-nginx.service 2>/dev/null || true; systemctl restart singbox-lite.service 2>/dev/null || true"
+    local cmd="systemctl reset-failed ${UNIT_SINGBOX} ${UNIT_NGINX} 2>/dev/null || true; systemctl reload ${UNIT_NGINX} 2>/dev/null || systemctl restart ${UNIT_NGINX} 2>/dev/null || true; systemctl restart ${UNIT_SINGBOX} 2>/dev/null || true"
     if key_needs_service_user "$1"; then
         cmd="chown ${SERVICE_USER}:${SERVICE_USER} $1 2>/dev/null || true; chmod 600 $1 2>/dev/null || true; ${cmd}"
     else
@@ -11252,7 +11287,7 @@ prompt_features_interactive() {
             'tunnel   VLESS+WS 经 Cloudflare Tunnel（可选，选了才装 cloudflared/建隧道）'
             'ss2022   SS2022 入站（也可作中转入站）'
         )
-        local feat_names=(reality anytls hy2 cdn tunnel ss2022)
+        local feat_names=("${PROTOCOL_FEATURE_LIST[@]}")
         local preselected="" fi2
         for fi2 in "${!feat_names[@]}"; do
             case ",${CFG_FEATURES}," in
@@ -11525,7 +11560,7 @@ prompt_bindings() {
             printf '%s' "${picked}"
             return 0
         fi
-        printf '输入不合法，请重新输入（或直接回车不绑定）。\n\n' >&2
+        invalid_input '请重新输入（或直接回车不绑定）。' >&2
     done
 }
 
@@ -11784,7 +11819,7 @@ prompt_port_value() {
             if [ "${allow_random}" = "1" ]; then
                 local random_proto="both"
                 case "${occ}" in tcp|udp|both) random_proto="${occ}" ;; esac
-                answer="$(pick_free_port 20000 59999 "${random_proto}")" || {
+                answer="$(pick_free_port "${RANDOM_PORT_MIN}" "${RANDOM_PORT_MAX}" "${random_proto}")" || {
                     printf '随机端口多次冲突，请手动输入。\n'
                     continue
                 }
@@ -12164,7 +12199,7 @@ install_summary_modify() {
             4) prompt_outbounds_interactive || continue ;;
             5) prompt_warp_install || continue ;;
             0|'') return 0 ;;
-            *) printf '输入不合法，请选 1-5 或 0。\n\n'; continue ;;
+            *) invalid_input '请选 1-5 或 0。'; continue ;;
         esac
         return 0
     done
@@ -12204,7 +12239,7 @@ install_summary_and_confirm() {
             ''|1) return 0 ;;
             2) install_summary_modify || true ;;
             0) log "已取消安装，未写入任何文件。"; return 1 ;;
-            *) printf '输入不合法，请选 1/2/0。\n\n' ;;
+            *) invalid_input '请选 1/2/0。' ;;
         esac
     done
 }
@@ -12394,7 +12429,7 @@ install_prevalidate_noninteractive() {
         && [ -z "${CFG_ANYTLS_PORT}" ]; then
         # 随机占位仅做端口模型校验，避开已知的脚本端口；
         # 真正随机端口在 load_input 里查占用后生成。
-        CFG_ANYTLS_PORT=20000
+        CFG_ANYTLS_PORT="${RANDOM_PORT_MIN}"
         while [ "${CFG_ANYTLS_PORT}" = "$(normalize_port "${CFG_PORT}")" ] \
             || [ "${CFG_ANYTLS_PORT}" = "$(normalize_port "${CFG_CDN_ORIGIN_PORT}")" ] \
             || [ "${CFG_ANYTLS_PORT}" = "$(normalize_port "${CFG_SS_PORT}")" ] \
@@ -12694,24 +12729,24 @@ cmd_install() {
             || die "以服务用户 ${SERVICE_USER} 身份校验配置失败（多半是文件权限），已回滚。"
     fi
     systemctl daemon-reload
-    local units_to_enable=(singbox-lite.service)
-    needs_nginx && units_to_enable+=(singbox-lite-nginx.service)
-    feature_enabled tunnel && units_to_enable+=(singbox-lite-cloudflared.service)
-    needs_cf_cert && units_to_enable+=(singbox-lite-ddns.timer singbox-lite-renew.timer)
+    local units_to_enable=(${UNIT_SINGBOX})
+    needs_nginx && units_to_enable+=(${UNIT_NGINX})
+    feature_enabled tunnel && units_to_enable+=(${UNIT_CLOUDFLARED})
+    needs_cf_cert && units_to_enable+=(${UNIT_DDNS_TIMER} ${UNIT_RENEW_TIMER})
     systemctl enable "${units_to_enable[@]}" >/dev/null 2>&1 || true
-    systemctl reset-failed singbox-lite.service singbox-lite-nginx.service \
-        singbox-lite-cloudflared.service >/dev/null 2>&1 || true
+    systemctl reset-failed ${UNIT_SINGBOX} ${UNIT_NGINX} \
+        ${UNIT_CLOUDFLARED} >/dev/null 2>&1 || true
     systemctl start "${units_to_enable[@]}" >/dev/null \
-        || die "启动服务失败。服务状态: singbox-lite=$(service_state singbox-lite.service)。用 systemctl status singbox-lite 查看原因。"
-    wait_service_active singbox-lite.service \
-        || die "singbox-lite.service 未能保持运行（状态: $(service_state singbox-lite.service)）。用 journalctl -u singbox-lite 查看日志。"
+        || die "启动服务失败。服务状态: singbox-lite=$(service_state ${UNIT_SINGBOX})。用 systemctl status singbox-lite 查看原因。"
+    wait_service_active ${UNIT_SINGBOX} \
+        || die "${UNIT_SINGBOX} 未能保持运行（状态: $(service_state ${UNIT_SINGBOX})）。用 journalctl -u singbox-lite 查看日志。"
     if needs_nginx; then
-        wait_service_active singbox-lite-nginx.service \
-            || die "singbox-lite-nginx.service 未能保持运行（状态: $(service_state singbox-lite-nginx.service)）。用 journalctl -u singbox-lite-nginx 查看日志。"
+        wait_service_active ${UNIT_NGINX} \
+            || die "${UNIT_NGINX} 未能保持运行（状态: $(service_state ${UNIT_NGINX})）。用 journalctl -u singbox-lite-nginx 查看日志。"
     fi
     if feature_enabled tunnel; then
-        wait_service_active singbox-lite-cloudflared.service \
-            || die "singbox-lite-cloudflared.service 未能保持运行（状态: $(service_state singbox-lite-cloudflared.service)）。用 journalctl -u singbox-lite-cloudflared 查看日志。"
+        wait_service_active ${UNIT_CLOUDFLARED} \
+            || die "${UNIT_CLOUDFLARED} 未能保持运行（状态: $(service_state ${UNIT_CLOUDFLARED})）。用 journalctl -u singbox-lite-cloudflared 查看日志。"
     fi
     if feature_enabled camo; then
         local camo_cert="${CERT_PATH}"
@@ -13090,7 +13125,7 @@ warp_egress_ip() {
     local dir port config
     dir="$(mktemp -d "${TMP_DIR}/warp-doctor.XXXXXX")" || return 1
     chmod 700 "${dir}"
-    port="$(pick_free_port 20000 59999 tcp)" || { rm -rf "${dir}"; return 1; }
+    port="$(pick_free_port "${RANDOM_PORT_MIN}" "${RANDOM_PORT_MAX}" tcp)" || { rm -rf "${dir}"; return 1; }
     config="${dir}/client.json"
     local dns_line="" resolver_part=""
     if singbox_supports_modern_dns; then
@@ -13298,27 +13333,27 @@ doctor_resources() {
 doctor_run() {
     DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
     printf 'singbox-lite 健康自检（只读）\n\n'
-    doctor_service singbox-lite.service "sing-box 服务" 1
+    doctor_service ${UNIT_SINGBOX} "sing-box 服务" 1
     if needs_nginx; then
-        doctor_service singbox-lite-nginx.service "nginx 服务" 1
+        doctor_service ${UNIT_NGINX} "nginx 服务" 1
     else
-        doctor_service singbox-lite-nginx.service "nginx 服务" 0
+        doctor_service ${UNIT_NGINX} "nginx 服务" 0
     fi
     if feature_enabled tunnel; then
-        doctor_service singbox-lite-cloudflared.service "cloudflared 服务" 1
+        doctor_service ${UNIT_CLOUDFLARED} "cloudflared 服务" 1
         doctor_port tcp "${INTERNAL_TUNNEL_WS_PORT}" "Tunnel WS 内部入站"
         if feature_enabled camo && ! feature_enabled hy2; then
             doctor_port tcp "${INTERNAL_HTTP_PORT}" "内部伪装站（Tunnel 回落）"
         fi
     else
-        doctor_service singbox-lite-cloudflared.service "cloudflared 服务" 0
+        doctor_service ${UNIT_CLOUDFLARED} "cloudflared 服务" 0
     fi
     if needs_cf_cert; then
-        doctor_service singbox-lite-ddns.timer "DDNS 定时器" 1
-        doctor_service singbox-lite-renew.timer "续期定时器" 1
+        doctor_service ${UNIT_DDNS_TIMER} "DDNS 定时器" 1
+        doctor_service ${UNIT_RENEW_TIMER} "续期定时器" 1
     else
-        doctor_service singbox-lite-ddns.timer "DDNS 定时器" 0
-        doctor_service singbox-lite-renew.timer "续期定时器" 0
+        doctor_service ${UNIT_DDNS_TIMER} "DDNS 定时器" 0
+        doctor_service ${UNIT_RENEW_TIMER} "续期定时器" 0
     fi
     if needs_nginx; then
         doctor_port tcp "${CFG_PORT}" "主端口（SNI 分流）"
@@ -13353,9 +13388,9 @@ EOF_DC
     fi
     if needs_cf_cert; then
         doctor_status_file "${DDNS_STATUS_PATH}" "DDNS 最近结果" 1 \
-            singbox-lite-ddns.timer
+            ${UNIT_DDNS_TIMER}
         doctor_status_file "${RENEW_STATUS_PATH}" "续期最近结果" 1 \
-            singbox-lite-renew.timer 1
+            ${UNIT_RENEW_TIMER} 1
     else
         doctor_status_file "${DDNS_STATUS_PATH}" "DDNS 最近结果" 0
     fi
@@ -13510,7 +13545,7 @@ test_one_node() {
     make_tmp
     dir="$(mktemp -d "${TMP_DIR}/node-test.XXXXXX")" || return 1
     chmod 700 "${dir}"
-    port="$(pick_free_port 20000 59999 tcp)" || { rm -rf "${dir}"; return 1; }
+    port="$(pick_free_port "${RANDOM_PORT_MIN}" "${RANDOM_PORT_MAX}" tcp)" || { rm -rf "${dir}"; return 1; }
     config="${dir}/client.json"
     local dns_line="" resolver_part=""
     if singbox_supports_modern_dns; then
@@ -13592,7 +13627,7 @@ outbound_egress_ip() {
     local dir port config ip="" saved_bin="${BIN_PATH}"
     dir="$(mktemp -d "${TMP_DIR}/outbound-test.XXXXXX")" || return 1
     chmod 700 "${dir}"
-    port="$(pick_free_port 20000 59999 tcp)" || { rm -rf "${dir}"; return 1; }
+    port="$(pick_free_port "${RANDOM_PORT_MIN}" "${RANDOM_PORT_MAX}" tcp)" || { rm -rf "${dir}"; return 1; }
     config="${dir}/client.json"
     local dns_line="" resolver_part=""
     if singbox_supports_modern_dns; then
@@ -13681,7 +13716,7 @@ outbound_preadd_check() {
                 return 1
                 ;;
             *)
-                printf '输入不合法，请选 1 或 2（回车=2）。\n\n' >&2
+                invalid_input '请选 1 或 2（回车=2）。' >&2
                 ;;
         esac
     done
@@ -13692,7 +13727,7 @@ test_nodes_run() {
     [ -x "${BIN_PATH}" ] || die "找不到 sing-box 二进制 ${BIN_PATH}，无法自测。"
     local total=0 passed=0 proto name display variants variant suffix addr nname
     printf '节点连通性自测（本机 sing-box 客户端逐个连接，目标为公网 IP 查询服务）\n\n'
-    for proto in reality anytls hy2 ss2022; do
+    for proto in "${DIRECT_PROTOCOL_LIST[@]}"; do
         feature_enabled "${proto}" || continue
         case "${proto}" in
             reality) display="Reality" ;;
@@ -13789,11 +13824,11 @@ cmd_logs() {
     command -v journalctl >/dev/null 2>&1 \
         || die "找不到 journalctl，无法查看日志。"
     case "${target}" in
-        singbox) journalctl --no-pager -n "${lines}" -u singbox-lite.service ;;
-        nginx)   journalctl --no-pager -n "${lines}" -u singbox-lite-nginx.service ;;
-        cloudflared) journalctl --no-pager -n "${lines}" -u singbox-lite-cloudflared.service ;;
+        singbox) journalctl --no-pager -n "${lines}" -u ${UNIT_SINGBOX} ;;
+        nginx)   journalctl --no-pager -n "${lines}" -u ${UNIT_NGINX} ;;
+        cloudflared) journalctl --no-pager -n "${lines}" -u ${UNIT_CLOUDFLARED} ;;
         timers)  journalctl --no-pager -n "${lines}" \
-                     -u singbox-lite-ddns.service -u singbox-lite-renew.service ;;
+                     -u ${UNIT_DDNS} -u ${UNIT_RENEW} ;;
     esac
 }
 
@@ -13817,7 +13852,7 @@ menu_logs() {
                 esac
                 ;;
             0|'') return 0 ;;
-            *) printf '输入不合法，请重选。\n\n' ;;
+            *) invalid_input '请重选。' ;;
         esac
     done
 }
@@ -13837,11 +13872,11 @@ menu_show_nodes() {
                 if feature_enabled ss2022; then
                     print_client_info outbound
                 else
-                    printf '输入不合法，请重选。\n\n'
+                    invalid_input '请重选。'
                 fi
                 ;;
             0|'') return 0 ;;
-            *) printf '输入不合法，请重选。\n\n' ;;
+            *) invalid_input '请重选。' ;;
         esac
     done
 }
@@ -14124,7 +14159,7 @@ cmd_remove_outbound() {
         # 拿同一快照二次回滚。
         CHANGE_BACKUP=""
         CF_JOURNAL_FILE=""
-        die "删除中转出站 ${name} 失败：服务状态 singbox-lite=$(service_state singbox-lite.service) singbox-lite-nginx=$(service_state singbox-lite-nginx.service)，出站文件${restored}，其他节点不受影响。可稍后重试；用 journalctl -u singbox-lite -u singbox-lite-nginx 查看原因。"
+        die "删除中转出站 ${name} 失败：服务状态 singbox-lite=$(service_state ${UNIT_SINGBOX}) singbox-lite-nginx=$(service_state ${UNIT_NGINX})，出站文件${restored}，其他节点不受影响。可稍后重试；用 journalctl -u singbox-lite -u singbox-lite-nginx 查看原因。"
     fi
     # 成功路径同理：子 shell 清理不回传，父 shell 同步清
     # 事务快照与 CF 补偿日志标记（文件在 TMP 内随清理删除）。
@@ -14437,10 +14472,8 @@ cmd_enable() {
     local feature="${1:-}"
     [ -n "${feature}" ] || die "用法: $0 enable <reality|anytls|hy2|cdn|tunnel|ss2022|camo>"
     feature="$(printf '%s' "${feature}" | tr 'A-Z' 'a-z')"
-    case "${feature}" in
-        reality|anytls|hy2|cdn|tunnel|ss2022|camo) ;;
-        *) die "未知功能: ${feature}（可选 reality/anytls/hy2/cdn/tunnel/ss2022/camo）。" ;;
-    esac
+    valid_feature "${feature}" \
+        || die "未知功能: ${feature}（可选 reality/anytls/hy2/cdn/tunnel/ss2022/camo）。"
     if feature_enabled "${feature}"; then
         log "功能 ${feature} 已经启用。当前功能: ${CFG_FEATURES}"
         return 0
@@ -14764,10 +14797,8 @@ cmd_disable() {
     local IFS=','
     for f in ${input}; do
         [ -n "${f}" ] || continue
-        case "${f}" in
-            reality|anytls|hy2|cdn|tunnel|ss2022|camo) ;;
-            *) die "未知功能: ${f}（可选 reality/anytls/hy2/cdn/tunnel/ss2022/camo）。" ;;
-        esac
+        valid_feature "${f}" \
+            || die "未知功能: ${f}（可选 reality/anytls/hy2/cdn/tunnel/ss2022/camo）。"
         case " ${requested[*]:-} " in
             *" ${f} "*) ;;
             *) requested+=("${f}") ;;
@@ -14778,7 +14809,7 @@ cmd_disable() {
         || die "用法: $0 disable <功能>[,<功能>...]（真删除，无反悔；可多选逗号分隔）"
     # 按固定顺序处理（cdn 在 camo 前：删 CDN 保留证书域名后
     # 再清 camo，主域名才不会被误清）。
-    for f in reality anytls hy2 cdn tunnel ss2022 camo; do
+    for f in "${ALL_FEATURE_LIST[@]}"; do
         case " ${requested[*]} " in
             *" ${f} "*) features+=("${f}") ;;
         esac
@@ -14790,7 +14821,7 @@ cmd_disable() {
         deleted_display="${deleted_display:+${deleted_display},}${feature}"
     done
     local remaining="" has_proto=0
-    for f in reality anytls hy2 cdn tunnel ss2022 camo; do
+    for f in "${ALL_FEATURE_LIST[@]}"; do
         if feature_enabled "${f}"; then
             case ",${deleted_display}," in
                 *",${f},"*) ;;
@@ -14997,7 +15028,7 @@ cmd_set_anytls_port() {
     require_installed
     feature_enabled anytls || die "anytls 功能未启用。先 $0 enable anytls。"
     local new_port="${1:-}"
-    [ -n "${new_port}" ] || die "用法: $0 set-anytls-port <端口|random>（新装/新加默认随机高位 20000-59999）"
+    [ -n "${new_port}" ] || die "用法: $0 set-anytls-port <端口|random>（新装/新加默认随机高位 ${RANDOM_PORT_MIN}-${RANDOM_PORT_MAX}）"
     case "$(printf '%s' "${new_port}" | tr 'A-Z' 'a-z')" in
         random)
             new_port="$(resolve_anytls_port_spec "random")" \
@@ -15688,15 +15719,6 @@ check_script_latest() {
     printf '%s' "${version}"
 }
 
-check_singbox_latest() {
-    local api="${SINGBOX_LITE_GITHUB_API:-${GITHUB_API_LATEST}}" tag
-    tag="$(curl -fsSL --connect-timeout 10 --max-time 60 \
-        -H 'Accept: application/vnd.github+json' "${api}" 2>/dev/null \
-        | jq -r '.tag_name // empty' 2>/dev/null)"
-    [ -n "${tag}" ] || return 1
-    printf '%s' "${tag#v}"
-}
-
 singbox_current_version() {
     local v=""
     if [ -x "${BIN_PATH}" ]; then
@@ -15897,7 +15919,7 @@ check_updates() {
 
     UPD_SINGBOX_CUR="$(singbox_current_version)"
     log "检查 sing-box 最新版..."
-    UPD_SINGBOX_LATEST="$(check_singbox_latest || true)"
+    UPD_SINGBOX_LATEST="$(github_latest_tag singbox || true)"
     UPD_SINGBOX_STATE="$(update_state_for "${UPD_SINGBOX_CUR}" "${UPD_SINGBOX_LATEST}")"
 
     UPD_NGINX_CUR="$(nginx_current_version)"
@@ -15924,11 +15946,11 @@ check_updates() {
         UPD_ACME_STATE="not-needed"
     elif [ -z "${UPD_ACME_CUR}" ]; then
         log "检查 acme.sh 最新版..."
-        UPD_ACME_LATEST="$(check_acme_latest || true)"
+        UPD_ACME_LATEST="$(github_latest_tag acme || true)"
         UPD_ACME_STATE="missing"
     else
         log "检查 acme.sh 最新版..."
-        UPD_ACME_LATEST="$(check_acme_latest || true)"
+        UPD_ACME_LATEST="$(github_latest_tag acme || true)"
         UPD_ACME_STATE="$(update_state_for "${UPD_ACME_CUR}" "${UPD_ACME_LATEST}")"
     fi
 
@@ -15939,11 +15961,11 @@ check_updates() {
         UPD_CLOUDFLARED_STATE="not-needed"
     elif [ -z "${UPD_CLOUDFLARED_CUR}" ]; then
         log "检查 cloudflared 最新版..."
-        UPD_CLOUDFLARED_LATEST="$(check_cloudflared_latest || true)"
+        UPD_CLOUDFLARED_LATEST="$(github_latest_tag cloudflared || true)"
         UPD_CLOUDFLARED_STATE="missing"
     else
         log "检查 cloudflared 最新版..."
-        UPD_CLOUDFLARED_LATEST="$(check_cloudflared_latest || true)"
+        UPD_CLOUDFLARED_LATEST="$(github_latest_tag cloudflared || true)"
         UPD_CLOUDFLARED_STATE="$(update_state_for "${UPD_CLOUDFLARED_CUR}" "${UPD_CLOUDFLARED_LATEST}")"
     fi
 
@@ -16147,14 +16169,14 @@ cmd_update_singbox() {
     local arch
     arch="$(detect_arch "$(uname -m)")" \
         || die "不支持的架构: $(uname -m)（仅 amd64/arm64）。"
-    # 先查后下：与 check-update 共用 check_singbox_latest，已最新不下载
+    # 先查后下：与 check-update 共用 github_latest_tag singbox，已最新不下载
     # 30MB 包。统一更新流程刚查过时复用 UPD_SINGBOX_LATEST，不重复请求。
     local current latest
     current="$(singbox_current_version)"
     latest="${UPD_SINGBOX_LATEST:-}"
     if [ -z "${latest}" ]; then
         log "检查 sing-box 最新版..."
-        latest="$(check_singbox_latest || true)"
+        latest="$(github_latest_tag singbox || true)"
     fi
     if [ -n "${latest}" ] && [ -n "${current}" ] \
         && ! version_newer "${latest}" "${current}"; then
@@ -16233,7 +16255,7 @@ cmd_update_singbox() {
         chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" \
             2>/dev/null || true
     fi
-    if restart_service singbox-lite.service; then
+    if restart_service ${UNIT_SINGBOX}; then
         [ -n "${old_cfg_bak}" ] && rm -f "${old_cfg_bak}"
         # 更新已成功运行：解除中断回滚（状态写入失败也不回滚）
         UPDATE_SINGBOX_SWAP_ARMED=0
@@ -16244,7 +16266,7 @@ cmd_update_singbox() {
         write_env_file || die "sing-box 已更新到 ${CFG_VERSION} 并运行，但状态文件写入被拒绝（见上），请用新版脚本确认状态。"
         log "更新完成: sing-box ${CFG_VERSION}，配置已按新版重写，服务运行正常。"
     else
-        warn "新版启动失败（服务状态: $(service_state singbox-lite.service)），正在恢复旧二进制与旧配置..."
+        warn "新版启动失败（服务状态: $(service_state ${UNIT_SINGBOX})），正在恢复旧二进制与旧配置..."
         install -m 0755 "${TMP_DIR}/sing-box.old" "${BIN_PATH}"
         if [ -n "${old_cfg_bak}" ] && [ -f "${old_cfg_bak}" ]; then
             mv "${old_cfg_bak}" "${CONFIG_PATH}"
@@ -16252,7 +16274,7 @@ cmd_update_singbox() {
             chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" \
                 2>/dev/null || true
         fi
-        restart_service singbox-lite.service || true
+        restart_service ${UNIT_SINGBOX} || true
         # 已手动恢复：解除 trap 回滚，避免退出时二次恢复/重启
         UPDATE_SINGBOX_SWAP_ARMED=0
         UPDATE_SINGBOX_NEW_CFG=""
@@ -16359,11 +16381,11 @@ cmd_update_nginx() {
     if [ -z "${current}" ] || [ "${stream_missing}" -eq 1 ]; then
         run_apt_logged "正在安装/升级 nginx" \
             apt-get install -y nginx libnginx-mod-stream \
-            || die "nginx 安装/升级失败（apt 报错见上）。服务状态: $(service_state singbox-lite-nginx.service)；可稍后重试或手动 apt-get install nginx libnginx-mod-stream。"
+            || die "nginx 安装/升级失败（apt 报错见上）。服务状态: $(service_state ${UNIT_NGINX})；可稍后重试或手动 apt-get install nginx libnginx-mod-stream。"
     else
         run_apt_logged "正在升级 nginx" \
             apt-get install -y --only-upgrade nginx libnginx-mod-stream \
-            || die "nginx 升级失败（apt 报错见上）。服务状态: $(service_state singbox-lite-nginx.service)；可稍后重试或手动 apt-get install --only-upgrade nginx。"
+            || die "nginx 升级失败（apt 报错见上）。服务状态: $(service_state ${UNIT_NGINX})；可稍后重试或手动 apt-get install --only-upgrade nginx。"
     fi
     new_version="$(nginx_current_version)"
     if [ -n "${current}" ] && [ -n "${new_version}" ] \
@@ -16374,10 +16396,10 @@ cmd_update_nginx() {
         || die "nginx 已处理到 ${new_version:-未知}，但 stream 模块仍不可用（libnginx-mod-stream 未正确安装），已停止。"
     if [ -f "${NGINX_CONF}" ]; then
         if ! /usr/sbin/nginx -t -c "${NGINX_CONF}" -q; then
-            die "nginx 已升级到 ${new_version:-未知}，但用本脚本配置校验失败（nginx -t）。服务状态: $(service_state singbox-lite-nginx.service)；请查看上方报错，必要时手动处理（脚本不做 apt 降级）。"
+            die "nginx 已升级到 ${new_version:-未知}，但用本脚本配置校验失败（nginx -t）。服务状态: $(service_state ${UNIT_NGINX})；请查看上方报错，必要时手动处理（脚本不做 apt 降级）。"
         fi
-        if ! restart_service singbox-lite-nginx.service; then
-            die "nginx 已升级到 ${new_version:-未知} 且配置校验通过，但服务重启失败。服务状态: $(service_state singbox-lite-nginx.service)；用 journalctl -u singbox-lite-nginx 查看原因。"
+        if ! restart_service ${UNIT_NGINX}; then
+            die "nginx 已升级到 ${new_version:-未知} 且配置校验通过，但服务重启失败。服务状态: $(service_state ${UNIT_NGINX})；用 journalctl -u singbox-lite-nginx 查看原因。"
         fi
     fi
     log "更新完成: nginx ${new_version:-${candidate}}，服务运行正常。"
@@ -16393,7 +16415,7 @@ cmd_update_acme() {
     latest="${UPD_ACME_LATEST:-}"
     if [ -z "${latest}" ]; then
         log "检查 acme.sh 最新版..."
-        latest="$(check_acme_latest || true)"
+        latest="$(github_latest_tag acme || true)"
     fi
     [ -n "${latest}" ] \
         || die "查不到 acme.sh 最新版（GitHub API 无响应），未更新，保留现有 acme.sh ${current:-未安装}。"
@@ -16463,7 +16485,7 @@ cmd_update_cloudflared() {
     latest="${UPD_CLOUDFLARED_LATEST:-}"
     if [ -z "${latest}" ]; then
         log "检查 cloudflared 最新版..."
-        latest="$(check_cloudflared_latest || true)"
+        latest="$(github_latest_tag cloudflared || true)"
     fi
     if [ -n "${latest}" ] && [ -n "${current}" ] \
         && ! version_newer "${latest}" "${current}"; then
@@ -16501,17 +16523,17 @@ cmd_update_cloudflared() {
     install -m 0755 "${TMP_DIR}/cloudflared" "${CLOUDFLARED_BIN}"
     write_units
     systemctl daemon-reload >/dev/null 2>&1 || true
-    systemctl enable singbox-lite-cloudflared.service >/dev/null 2>&1 || true
-    if restart_service singbox-lite-cloudflared.service; then
+    systemctl enable ${UNIT_CLOUDFLARED} >/dev/null 2>&1 || true
+    if restart_service ${UNIT_CLOUDFLARED}; then
         log "更新完成: cloudflared ${DOWNLOADED_CLOUDFLARED_VERSION}，Tunnel 服务运行正常。"
     else
         warn "新版 cloudflared 启动失败，正在恢复旧二进制..."
         if [ "${had_old}" -eq 1 ]; then
             install -m 0755 "${TMP_DIR}/cloudflared.old" "${CLOUDFLARED_BIN}"
-            restart_service singbox-lite-cloudflared.service >/dev/null 2>&1 || true
+            restart_service ${UNIT_CLOUDFLARED} >/dev/null 2>&1 || true
         else
             rm -f "${CLOUDFLARED_BIN}"
-            systemctl disable --now singbox-lite-cloudflared.service >/dev/null 2>&1 || true
+            systemctl disable --now ${UNIT_CLOUDFLARED} >/dev/null 2>&1 || true
         fi
         die "cloudflared 更新失败，已恢复旧版 ${current:-未安装}。用 journalctl -u singbox-lite-cloudflared 查看原因。"
     fi
@@ -16675,7 +16697,7 @@ cmd_uninstall() {
                 ''|1) full_uninstall=0; break ;;
                 2) full_uninstall=1; break ;;
                 0) log "已取消卸载。"; return 0 ;;
-                *) printf '输入不合法，请输入 1、2 或 0。\n\n' ;;
+                *) invalid_input '请输入 1、2 或 0。' ;;
             esac
         done
     fi
@@ -16769,15 +16791,15 @@ cmd_uninstall() {
                 camo-cert.pem camo-key.pem || true
         fi
     fi
-    systemctl disable --now singbox-lite.service singbox-lite-nginx.service \
-        singbox-lite-cloudflared.service \
-        singbox-lite-ddns.timer singbox-lite-renew.timer >/dev/null 2>&1 || true
+    systemctl disable --now ${UNIT_SINGBOX} ${UNIT_NGINX} \
+        ${UNIT_CLOUDFLARED} \
+        ${UNIT_DDNS_TIMER} ${UNIT_RENEW_TIMER} >/dev/null 2>&1 || true
     # WARP/Tunnel 凭据普通/全量卸载都删（随 ETC_DIR 一并删，这里显式先删明示）
     rm -f "${WARP_CRED_PATH}" "${TUNNEL_TOKEN_PATH}"
-    rm -f "${UNIT_DIR}/singbox-lite.service" "${UNIT_DIR}/singbox-lite-nginx.service" \
-        "${UNIT_DIR}/singbox-lite-cloudflared.service" \
-        "${UNIT_DIR}/singbox-lite-ddns.service" "${UNIT_DIR}/singbox-lite-ddns.timer" \
-        "${UNIT_DIR}/singbox-lite-renew.service" "${UNIT_DIR}/singbox-lite-renew.timer" \
+    rm -f "${UNIT_DIR}/${UNIT_SINGBOX}" "${UNIT_DIR}/${UNIT_NGINX}" \
+        "${UNIT_DIR}/${UNIT_CLOUDFLARED}" \
+        "${UNIT_DIR}/${UNIT_DDNS}" "${UNIT_DIR}/${UNIT_DDNS_TIMER}" \
+        "${UNIT_DIR}/${UNIT_RENEW}" "${UNIT_DIR}/${UNIT_RENEW_TIMER}" \
         "${LOGROTATE_PATH}" "${SHORTCUT_PATH}"
     systemctl daemon-reload >/dev/null 2>&1 || true
     # 目录删除失败不中断卸载收尾（删服务用户等），失败已明示
@@ -16965,15 +16987,15 @@ refresh_config_for_public_ips() {
     fi
     chmod 600 "${CONFIG_PATH}" 2>/dev/null || true
     chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" 2>/dev/null || true
-    if [ "$(unit_state is-active singbox-lite.service inactive)" = "active" ]; then
-        if ! restart_service singbox-lite.service; then
+    if [ "$(unit_state is-active ${UNIT_SINGBOX} inactive)" = "active" ]; then
+        if ! restart_service ${UNIT_SINGBOX}; then
             warn "DDNS: 新配置重启 sing-box 失败，恢复旧配置并重启。"
             # bak 与目标同目录，mv 原子恢复（cp 中断会损坏配置）
             mv "${bak}" "${CONFIG_PATH}" 2>/dev/null || true
             chmod 600 "${CONFIG_PATH}" 2>/dev/null || true
             chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" \
                 2>/dev/null || true
-            restart_service singbox-lite.service >/dev/null 2>&1 || true
+            restart_service ${UNIT_SINGBOX} >/dev/null 2>&1 || true
             return 1
         fi
     fi
@@ -17283,7 +17305,7 @@ auto_check_updates() {
             if selection="$(parse_update_selection "${answer}" "${#UPD_SELECTABLE[@]}")"; then
                 break
             fi
-            printf '输入不合法，请重输（编号 1-%d，或 a 全部）。\n\n' "${#UPD_SELECTABLE[@]}"
+            invalid_input "$(printf '请重输（编号 1-%d，或 a 全部）。' "${#UPD_SELECTABLE[@]}")"
         done
     fi
     [ -n "${selection}" ] || { log "已取消，未做更新。"; return 0; }
@@ -17323,7 +17345,7 @@ menu_add_remove_protocol() {
     # 删除只列已安装。编号为当前列表序号。伪装站 camo 不是
     # 协议、不进增删列表，随 anytls/hy2 自动存在。
     local mode="" answer="" feat="" i
-    local all_feats=(reality anytls hy2 cdn tunnel ss2022)
+    local all_feats=("${PROTOCOL_FEATURE_LIST[@]}")
     local listed=()
     menu_choose "当前协议: $(protocols_display)" '0' '返回' '选择: ' \
         '1) 增加协议' '2) 删除协议' '0) 返回' || return 0
@@ -17349,7 +17371,7 @@ menu_add_remove_protocol() {
             fi
             ;;
         0|'') return 0 ;;
-        *) printf '输入不合法，请选 1/2/0。\n\n'; return 0 ;;
+        *) invalid_input '请选 1/2/0。'; return 0 ;;
     esac
     local selected="" tok num valid sel_count
     if checkbox_available; then
@@ -17412,7 +17434,7 @@ menu_add_remove_protocol() {
                 esac
             done
             if [ "${valid}" -ne 1 ] || [ -z "${selected}" ]; then
-                printf '输入不合法，请输入列表编号（1-%d，可多选空格/逗号分隔）。\n\n' "${#listed[@]}"
+                invalid_input "$(printf '请输入列表编号（1-%d，可多选空格/逗号分隔）。' "${#listed[@]}")"
                 continue
             fi
             sel_count=0
@@ -17531,7 +17553,7 @@ menu_modify() {
                         esac
                         ;;
                     0|'') ;;
-                    *) printf '输入不合法，请输入 1-5。\n\n' ;;
+                    *) invalid_input '请输入 1-5。' ;;
                 esac
                 ;;
             3)
@@ -17655,7 +17677,7 @@ menu_modify() {
                     menu_run cmd_reset_credentials \
                         "${reset_opts[$((10#${answer} - 1))]}"
                 else
-                    printf '输入不合法，请选 1-%d 或 0。\n\n' "${#reset_opts[@]}"
+                    invalid_input "$(printf '请选 1-%d 或 0。' "${#reset_opts[@]}")"
                 fi
                 ;;
             9) menu_set_node_name_prefix || true ;;
@@ -17676,11 +17698,11 @@ menu_modify() {
                     2) menu_run cmd_set_hy2_obfs salamander ;;
                     3) menu_run cmd_set_hy2_obfs off ;;
                     0|'') ;;
-                    *) printf '输入不合法，请选 1/2/3/0。\n\n' ;;
+                    *) invalid_input '请选 1/2/3/0。' ;;
                 esac
                 ;;
             0|'') return 0 ;;
-            *) printf '输入不合法，请重选。\n\n' ;;
+            *) invalid_input '请重选。' ;;
         esac
         [ -f "${ENV_PATH}" ] || return 0
         read_env_file soft 2>/dev/null || return 0
@@ -17738,7 +17760,7 @@ menu_installed() {
             7) status_summary ;;
             8) menu_repair || true ;;
             0|'') return 0 ;;
-            *) printf '输入不合法，请重选。\n\n' ;;
+            *) invalid_input '请重选。' ;;
         esac
         [ -f "${ENV_PATH}" ] || return 0
         read_env_file soft 2>/dev/null || return 0
@@ -17760,7 +17782,7 @@ menu_partial() {
             2) menu_run cmd_uninstall
                has_partial_install || return 0 ;;
             0|'') return 0 ;;
-            *) printf '输入不合法，请重选。\n\n' ;;
+            *) invalid_input '请重选。' ;;
         esac
     done
 }
@@ -17808,7 +17830,7 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
                                         --delete-dns 按保留域名标记清 DNS/规则/SSL（旧版本禁用保留的域名仍有效），
                                         Token 失效时降级只清本地并列手动清理清单
   ./install.sh enable <功能> [--bind 出站名列表|none] [--anytls-port 端口|random] [--yes]
-                                        新加 AnyTLS 未给端口默认随机高位 20000-59999
+                                        新加 AnyTLS 未给端口默认随机高位 ${RANDOM_PORT_MIN}-${RANDOM_PORT_MAX}
   ./install.sh disable <功能>[,<功能>...] [--yes]
                                         真删除：配置/凭据/绑定/节点全清、无反悔（delete 同效）；
                                         可多选逗号分隔一次删多个，不能删光全部协议
@@ -17864,7 +17886,7 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
   CAMO_PREFIX / CDN_PREFIX / TUNNEL_PREFIX（只输前缀；或 CAMO_DOMAIN/CDN_DOMAIN/TUNNEL_DOMAIN 完整域名；
                         CAMO_PREFIX 不给则默认伪装公司名首词小写；CDN/Tunnel 前缀不给则随机生成；
                         TUNNEL_ZONE_NAME 隧道主域名（默认同伪装/主域名）；TUNNEL_NAME 隧道名（默认国家+VPS公司名））
-  FEATURES / SINGBOX_PORT / ANYTLS_PORT（未给或 random=随机高位 20000-59999）/ CDN_ORIGIN_PORT / CDN_PREFERRED_DOMAIN
+  FEATURES / SINGBOX_PORT / ANYTLS_PORT（未给或 random=随机高位 ${RANDOM_PORT_MIN}-${RANDOM_PORT_MAX}）/ CDN_ORIGIN_PORT / CDN_PREFERRED_DOMAIN
   REALITY_DOMAIN / PUBLIC_IPV4 / PUBLIC_IPV6
   NODE_NAME_PREFIX（未给则安装时自动生成国家-公司名首词；none = 无前缀）
   SS_PORT / SS_ALLOW_IP / HY2_OBFS（默认 1）/ HY2_OBFS_TYPE（gecko 默认/salamander）/ ACME_EMAIL / FIREWALL_AUTO
