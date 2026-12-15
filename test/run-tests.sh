@@ -44,6 +44,9 @@ mkdir -p "${SINGBOX_LITE_PREFIX}/etc/singbox-lite" \
 source "${SCRIPT_DIR}/install.sh"
 trap cleanup EXIT  # install.sh 可能覆盖 trap，恢复测试清理
 set +e  # install.sh 的 set -e 不应中断测试计数
+# 出站添加前真连测试默认旁路（避免既有添加用例真连假服务器拖慢/
+# 误报）；v2.8.7 专项用例显式取消旁路并 mock 出口查询。
+export SINGBOX_LITE_NO_OUTBOUND_TEST=1
 
 # 测试 CA：证书复用/doctor 已拒绝自签，夹具证书须 CA 签发
 # （issuer != subject，模拟 Let's Encrypt 叶子证书）。
@@ -115,6 +118,7 @@ CAMO_PREFIX=www
 CDN_PREFIX=cdn
 FEATURES=reality,anytls,hy2,cdn,camo
 REALITY_DOMAIN=www.debian.org
+ANYTLS_PORT=8443
 CDN_ORIGIN_PORT=23456
 PUBLIC_IPV4=203.0.113.10
 PUBLIC_IPV6=2001:db8::10
@@ -123,7 +127,7 @@ EOF
 SINGBOX_ENV_FILE="${TMP}/.env" load_input
 [ "${CFG_CAMO_DOMAIN}" = "www.example.com" ] \
     && [ "${CFG_ANYTLS_PORT}" = "8443" ] \
-    && ok "load_input 伪装域名+AnyTLS默认8443" || bad "load_input 伪装域名+AnyTLS默认8443"
+    && ok "load_input 伪装域名+AnyTLS自定8443" || bad "load_input 伪装域名+AnyTLS自定8443"
 [ "${CFG_CDN_ORIGIN_PORT}" = "23456" ] \
     && ok "load_input CDN 任意回源端口" || bad "load_input CDN 任意回源端口"
 [ "${CFG_CDN_PREFERRED_DOMAIN}" = "cf.877774.xyz" ] \
@@ -1253,8 +1257,8 @@ EOF
 read_env_file
 [ "${CFG_LEGACY_NODE_DOMAIN}" = "node.example.com" ] \
     && [ "${CFG_ANYTLS_PORT}" = "8443" ] \
-    && ok "旧状态兼容读取 NODE_DOMAIN+AnyTLS默认端口" \
-    || bad "旧状态兼容读取 NODE_DOMAIN+AnyTLS默认端口"
+    && ok "旧状态已启用AnyTLS缺端口兼容旧值8443" \
+    || bad "旧状态已启用AnyTLS缺端口兼容旧值8443"
 migrate_legacy_node_domain >"${TMP}/migrate.log" 2>&1
 grep -q '旧节点域名 node.example.com 已废弃' "${TMP}/migrate.log" \
     && grep -q '须重新导入' "${TMP}/migrate.log" \
@@ -2008,7 +2012,7 @@ if grep -q '新前缀（只输前缀，回车=%s，0 返回）' "${SCRIPT_DIR}/i
     && grep -q '名称前缀（只输前缀，回车=%s' "${SCRIPT_DIR}/install.sh" \
     && grep -q "printf '%s（回车=%s，0 返回）" "${SCRIPT_DIR}/install.sh" \
     && grep -q '选择（回车=1）' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '选择（回车=9）' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '选择（回车=%d）' "${SCRIPT_DIR}/install.sh" \
     && grep -q '出站名（回车=%s' "${SCRIPT_DIR}/install.sh"; then
     ok "v2.6.3 默认值输入提示体现回车采用"
 else bad "v2.6.3 默认值提示"; fi
@@ -2612,6 +2616,10 @@ else
     ok "ip_query_via_socks 无效 socks 端口失败"
 fi
 # logs 命令与菜单（mock journalctl）
+mkdir -p "$(dirname "${ENV_PATH}")" "$(dirname "${BIN_PATH}")" "${UNIT_DIR}"
+[ -f "${ENV_PATH}" ] || : > "${ENV_PATH}"
+[ -x "${BIN_PATH}" ] || { printf '#!/bin/sh\nexit 0\n' > "${BIN_PATH}"; chmod +x "${BIN_PATH}"; }
+[ -f "${UNIT_DIR}/singbox-lite.service" ] || : > "${UNIT_DIR}/singbox-lite.service"
 journalctl() { printf 'journalctl %s\n' "$*"; }
 LOGS_OUT="$(cmd_logs nginx 20)"
 printf '%s' "${LOGS_OUT}" | grep -q -- '-n 20 -u singbox-lite-nginx.service' \
@@ -2625,7 +2633,7 @@ if (cmd_logs singbox 0) >/dev/null 2>&1; then bad "logs 拒绝 0 行"; else ok "
 MENU_LOGS_OUT="$(printf '2\n20\n0\n' | menu_logs 2>&1)"
 printf '%s' "${MENU_LOGS_OUT}" | grep -q '1) sing-box' \
     && printf '%s' "${MENU_LOGS_OUT}" | grep -q 'singbox-lite-nginx.service' \
-    && ok "日志菜单选项式" || bad "日志菜单"
+    && ok "日志菜单选项式" || bad "日志菜单: ${MENU_LOGS_OUT}"
 unset -f journalctl
 # 主菜单含 doctor/test-nodes/logs 入口，help 同步
 MENU_OUT="$(printf '0\n' | menu_installed 2>&1)"
@@ -4129,9 +4137,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.8.5"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.8.5' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.8.5" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.8.7"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.8.7' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.8.7" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -5236,8 +5244,12 @@ timedatectl() {
     esac
 }
 DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
-doctor_clock | grep -q '✓ 时钟同步：NTP 已同步' \
-    && ok "外部 doctor时钟已同步通过" || bad "外部 doctor时钟已同步"
+# 先捕获再 grep：doctor_clock | grep -q 在 pipefail 下有 SIGPIPE
+# 竞态（grep 匹配后先退出，上游 printf 被 SIGPIPE 杀，整条
+# 管道非零），JP 真机实测约五分之一概率误报失败。
+P3_CLOCK_OK="$(doctor_clock)"
+printf '%s' "${P3_CLOCK_OK}" | grep -q '✓ 时钟同步：NTP 已同步' \
+    && ok "外部 doctor时钟已同步通过" || bad "外部 doctor时钟已同步: ${P3_CLOCK_OK}"
 
 # 外部4 doctor CDN回源暴露警告
 CFG_FEATURES="cdn"; CFG_PORT=443; CFG_CDN_ORIGIN_PORT=23456
@@ -7915,7 +7927,7 @@ if printf '%s' "${V285_SWITCH_OUT}" | grep -q 'TYPE=gecko' \
     ok "v2.8.5 切换gecko提示重新导入"
 else bad "v2.8.5 切换gecko: ${V285_SWITCH_OUT}"; fi
 grep -q '老客户端可能丢节点' "${SCRIPT_DIR}/install.sh" \
-    && grep -q 'sing-box 1.14+ / mihomo 1.19.26+ / hysteria 2.9.2+' "${SCRIPT_DIR}/install.sh" \
+    && grep -q 'sing-box 1.14+ / mihomo 1.19.34+ / hysteria 2.9.2+' "${SCRIPT_DIR}/install.sh" \
     && ok "v2.8.5 选择/切换界面含gecko兼容说明" || bad "v2.8.5 兼容说明缺失"
 # 第三方 gecko 链接解析（出站兼容）
 parse_outbound_link "hysteria2://pw@203.0.113.8:443?sni=e.com&obfs=gecko&obfs-password=ob&minPacketSize=512&maxPacketSize=1200#HY2" "${TMP}/link-hy2-gecko.json" \
@@ -7964,6 +7976,529 @@ if grep -q '混淆默认 gecko' "${SCRIPT_DIR}/README.md" \
     && grep -q '必须用第三方大站、与自有域名解耦' "${SCRIPT_DIR}/README.md"; then
     ok "v2.8.5 README三项功能与Reality不能偷自己说明"
 else bad "v2.8.5 README同步"; fi
+
+# ---- v2.8.6 AnyTLS 默认随机高位端口 ----
+v286_in_range() {
+    case "${1:-}" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$1" -ge 20000 ] && [ "$1" -le 59999 ]
+}
+# 随机选端口：避开主端口/CDN回源/SS2022 与已占用端口
+printf '0' > "${TMP}/v286-seq"
+V286_PICK="$(
+    CFG_FEATURES="anytls,cdn,ss2022,camo"; CFG_PORT=23456
+    CFG_CDN_ORIGIN_PORT=23457; CFG_SS_PORT=23458; CFG_ANYTLS_PORT=""
+    random_range() {
+        local n
+        n="$(cat "${TMP}/v286-seq")"; n=$((n + 1))
+        printf '%s' "${n}" > "${TMP}/v286-seq"
+        case "${n}" in
+            1) printf '23456' ;; 2) printf '23457' ;;
+            3) printf '23458' ;; 4) printf '23459' ;;
+            *) printf '23460' ;;
+        esac
+    }
+    port_in_use() { [ "$1" = "23459" ]; }
+    resolve_anytls_port_spec ""
+)"
+if [ "${V286_PICK}" = "23460" ] && [ "$(cat "${TMP}/v286-seq")" = "5" ]; then
+    ok "v2.8.6 AnyTLS随机端口避开脚本已用与占用端口"
+else bad "v2.8.6 随机避冲突: pick=${V286_PICK} seq=$(cat "${TMP}/v286-seq")"; fi
+V286_OK=1; V286_PORTS=""
+CFG_FEATURES="anytls,camo"; CFG_PORT=443; CFG_ANYTLS_PORT=""
+CFG_CDN_ORIGIN_PORT=""; CFG_SS_PORT=""
+for _ in $(seq 1 30); do
+    V286_P="$(resolve_anytls_port_spec "")"
+    v286_in_range "${V286_P}" || V286_OK=0
+    V286_PORTS="${V286_PORTS} ${V286_P}"
+done
+V286_UNIQ="$(printf '%s\n' "${V286_PORTS}" | tr ' ' '\n' | sort -u | grep -c .)"
+if [ "${V286_OK}" = "1" ] && [ "${V286_UNIQ}" -ge 25 ]; then
+    ok "v2.8.6 AnyTLS随机端口在20000-59999且随机分布（30次${V286_UNIQ}种）"
+else bad "v2.8.6 随机范围: ok=${V286_OK} uniq=${V286_UNIQ}"; fi
+if [ "$(resolve_anytls_port_spec 8443)" = "8443" ] \
+    && ! resolve_anytls_port_spec abc >/dev/null 2>&1 \
+    && ! resolve_anytls_port_spec 10444 >/dev/null 2>&1; then
+    ok "v2.8.6 AnyTLS自定8443可用且非法/内部端口拒绝"
+else bad "v2.8.6 AnyTLS自定端口校验"; fi
+# 非交互 load_input：未给/random 默认随机且避开已知脚本端口；自定生效
+cat > "${TMP}/v286-default.env" <<'EOF'
+CLOUDFLARE_TOKEN=dummy-token
+ZONE_NAME=example.com
+CAMO_PREFIX=www
+CDN_PREFIX=cdn
+FEATURES=anytls,cdn,ss2022,camo
+SINGBOX_PORT=23458
+CDN_ORIGIN_PORT=23456
+SS_PORT=23457
+EOF
+V286_LOAD="$(CLI_ANYTLS_PORT=""; WITH_FEATURES=""; \
+    SINGBOX_ENV_FILE="${TMP}/v286-default.env" load_input >/dev/null 2>&1; \
+    printf '%s' "${CFG_ANYTLS_PORT}")"
+sed 's/^SS_PORT=.*/SS_PORT=23457\nANYTLS_PORT=random/' \
+    "${TMP}/v286-default.env" > "${TMP}/v286-random.env"
+V286_LOAD_RANDOM="$(CLI_ANYTLS_PORT=""; WITH_FEATURES=""; \
+    SINGBOX_ENV_FILE="${TMP}/v286-random.env" load_input >/dev/null 2>&1; \
+    printf '%s' "${CFG_ANYTLS_PORT}")"
+V286_LOAD_CUSTOM="$(CLI_ANYTLS_PORT=8443; WITH_FEATURES=""; \
+    SINGBOX_ENV_FILE="${TMP}/v286-default.env" load_input >/dev/null 2>&1; \
+    printf '%s' "${CFG_ANYTLS_PORT}")"
+if v286_in_range "${V286_LOAD}" && [ "${V286_LOAD}" != "23456" ] \
+    && [ "${V286_LOAD}" != "23457" ] && [ "${V286_LOAD}" != "23458" ] \
+    && v286_in_range "${V286_LOAD_RANDOM}" \
+    && [ "${V286_LOAD_CUSTOM}" = "8443" ]; then
+    ok "v2.8.6 非交互AnyTLS未给/random随机高位且自定8443生效"
+else bad "v2.8.6 load_input端口: default=${V286_LOAD} random=${V286_LOAD_RANDOM} custom=${V286_LOAD_CUSTOM}"; fi
+# 非交互预校验：未给/random 通过，非法值列入问题
+V286_PRE_OK=1
+for V286_ENV in v286-default.env v286-random.env; do
+    (CLI_OUTBOUND_SPECS=(); WITH_FEATURES=""; CLI_ANYTLS_PORT=""; \
+        SINGBOX_ENV_FILE="${TMP}/${V286_ENV}"; \
+        install_prevalidate_noninteractive >/dev/null 2>&1) || V286_PRE_OK=0
+done
+printf 'CLOUDFLARE_TOKEN=dummy-token\nZONE_NAME=example.com\nFEATURES=anytls,camo\nANYTLS_PORT=abc\n' \
+    > "${TMP}/v286-bad.env"
+V286_PRE_BAD="$(CLI_OUTBOUND_SPECS=(); WITH_FEATURES=""; CLI_ANYTLS_PORT=""; \
+    SINGBOX_ENV_FILE="${TMP}/v286-bad.env"; \
+    install_prevalidate_noninteractive 2>&1)"
+if [ "${V286_PRE_OK}" = "1" ] \
+    && printf '%s' "${V286_PRE_BAD}" | grep -q 'AnyTLS端口不合法'; then
+    ok "v2.8.6 非交互预校验AnyTLS随机默认与非法值"
+else bad "v2.8.6 预校验: ok=${V286_PRE_OK} bad=${V286_PRE_BAD}"; fi
+# 交互安装端口：回车用随机候选、自定、random 重抽
+V286_COLLECT_ENTER="$(printf '\n\n' | (
+    CFG_FEATURES="anytls,camo"; CFG_PORT=23458; CFG_ANYTLS_PORT=""
+    CFG_CDN_ORIGIN_PORT=""; CFG_SS_PORT=""; CLI_CDN_ORIGIN_PORT=""
+    collect_install_ports >/dev/null 2>&1
+    printf 'FINAL=%s\n' "${CFG_ANYTLS_PORT}"
+))"
+V286_COLLECT_ENTER_PORT="$(printf '%s' "${V286_COLLECT_ENTER}" | sed -n 's/^FINAL=//p')"
+V286_COLLECT_CUSTOM="$(printf '\n18443\n' | (
+    CFG_FEATURES="anytls,camo"; CFG_PORT=23458; CFG_ANYTLS_PORT=""
+    CFG_CDN_ORIGIN_PORT=""; CFG_SS_PORT=""; CLI_CDN_ORIGIN_PORT=""
+    collect_install_ports >/dev/null 2>&1
+    printf 'FINAL=%s\n' "${CFG_ANYTLS_PORT}"
+) | sed -n 's/^FINAL=//p')"
+V286_COLLECT_RANDOM="$(printf '\nrandom\n' | (
+    CFG_FEATURES="anytls,camo"; CFG_PORT=23458; CFG_ANYTLS_PORT=""
+    CFG_CDN_ORIGIN_PORT=""; CFG_SS_PORT=""; CLI_CDN_ORIGIN_PORT=""
+    collect_install_ports >/dev/null 2>&1
+    printf 'FINAL=%s\n' "${CFG_ANYTLS_PORT}"
+) | sed -n 's/^FINAL=//p')"
+if v286_in_range "${V286_COLLECT_ENTER_PORT}" \
+    && [ "${V286_COLLECT_CUSTOM}" = "18443" ] \
+    && v286_in_range "${V286_COLLECT_RANDOM}"; then
+    ok "v2.8.6 交互安装AnyTLS回车随机候选/自定/random重抽"
+else bad "v2.8.6 交互端口: enter=${V286_COLLECT_ENTER_PORT} custom=${V286_COLLECT_CUSTOM} random=${V286_COLLECT_RANDOM}"; fi
+# 新加 AnyTLS：残留旧端口不沿用；删除后端口清空；自定生效
+CFG_FEATURES="ss2022,camo"; CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.com"
+CFG_ZONE_ID="zone123"; CFG_CAMO_ZONE_ID="zone123"; CFG_TOKEN="dummy-token"
+CFG_CAMO_PREFIX="www"; CFG_CAMO_DOMAIN="www.example.com"; CFG_SEPARATE_CAMO_ZONE=0
+CFG_CDN_PREFIX=""; CFG_CDN_DOMAIN=""; CFG_CDN_ORIGIN_PORT=""
+CFG_PORT=443; CFG_ANYTLS_PORT=8443; CFG_SS_PORT=34567
+CFG_SS_SERVER_PSK="cDJwc2VydmVycHNr"; CFG_SS_ALLOW_IP=""
+CFG_PUBLIC_IPV4="203.0.113.10"; CFG_PUBLIC_IPV6=""; CFG_NODE_NAME_PREFIX="hk1"
+CFG_PUBLIC_IPV4_SOURCE="manual"; CFG_PUBLIC_IPV6_SOURCE="manual"
+CFG_WARP_ENABLED=0; CFG_FIREWALL_AUTO=0
+make_test_cert "${CERT_PATH}" "${KEY_PATH}" 365 www.example.com
+make_test_cert "${CAMO_CERT_PATH}" "${CAMO_KEY_PATH}" 365 www.example.com
+gen_credentials direct all
+write_env_file
+: > "${TMP}/v286-empty.env"
+if (ensure_apt_deps() { :; }; ensure_acme() { :; }; issue_certs() { :; }; \
+        ensure_cf_for_feature() { :; }; cf_check_dns_conflicts() { :; }; \
+        cf_zone_id_for() { printf 'zone123'; }; \
+        cf_upsert_domain_ips() { :; }; cf_ensure_ssl_strict_for_proxied() { :; }; \
+        ASSUME_YES=1 CLI_BIND_SET=1 CLI_BIND_FEATURES=none CLI_ANYTLS_PORT="" \
+        SINGBOX_ENV_FILE="${TMP}/v286-empty.env" cmd_enable anytls) \
+        >"${TMP}/v286-enable.log" 2>&1; then
+    read_env_file
+    V286_ENABLED_PORT="${CFG_ANYTLS_PORT}"
+    V286_CFG_PORT="$(jq -r '.inbounds[] | select(.tag=="anytls-in") | .listen_port' "${CONFIG_PATH}")"
+    if feature_enabled anytls && v286_in_range "${V286_ENABLED_PORT}" \
+        && [ "${V286_CFG_PORT}" = "${V286_ENABLED_PORT}" ] \
+        && grep -q "AnyTLS 端口随机生成: ${V286_ENABLED_PORT}/TCP" "${TMP}/v286-enable.log" \
+        && grep -q "云安全组需放行 TCP ${V286_ENABLED_PORT}" "${TMP}/v286-enable.log"; then
+        ok "v2.8.6 新加AnyTLS默认随机高位不沿用残留8443"
+    else bad "v2.8.6 新加AnyTLS: port=${V286_ENABLED_PORT} cfg=${V286_CFG_PORT} log=$(cat "${TMP}/v286-enable.log")"; fi
+else bad "v2.8.6 cmd_enable anytls应成功: $(cat "${TMP}/v286-enable.log")"; fi
+if (ensure_acme() { :; }; issue_certs() { :; }; \
+        ensure_cf_for_feature() { :; }; cf_check_dns_conflicts() { :; }; \
+        ASSUME_YES=1 cmd_disable anytls) >"${TMP}/v286-disable.log" 2>&1; then
+    read_env_file
+    if ! feature_enabled anytls && [ -z "${CFG_ANYTLS_PORT}" ]; then
+        ok "v2.8.6 删除AnyTLS清空端口供下次随机"
+    else bad "v2.8.6 删除AnyTLS: feat=${CFG_FEATURES} port=${CFG_ANYTLS_PORT}"; fi
+else bad "v2.8.6 cmd_disable anytls应成功: $(cat "${TMP}/v286-disable.log")"; fi
+# 交互新加 AnyTLS（pty）：回车即随机候选，确认含安全组提示
+cat > "${TMP}/v286-enable-pty.sh" <<EOF
+#!/usr/bin/env bash
+source "${SCRIPT_DIR}/install.sh"
+require_installed() { read_env_file; }
+ensure_apt_deps() { :; }
+ensure_acme() { :; }
+issue_certs() { :; }
+ensure_cf_for_feature() { :; }
+cf_check_dns_conflicts() { :; }
+cf_zone_id_for() { printf 'zone123'; }
+cf_upsert_domain_ips() { :; }
+cf_ensure_ssl_strict_for_proxied() { :; }
+begin_change() { :; }
+install_traps() { :; }
+finish_change() { write_env_file; }
+print_client_info() { :; }
+firewall_reminder() { :; }
+ASSUME_YES=0 CLI_BIND_SET=1 CLI_BIND_FEATURES=none CLI_ANYTLS_PORT="" \\
+    SINGBOX_ENV_FILE="${TMP}/v286-empty.env" cmd_enable anytls
+EOF
+chmod +x "${TMP}/v286-enable-pty.sh"
+V286_PTY_OUT="$(printf '\ny\n' | script -qec "bash ${TMP}/v286-enable-pty.sh" /dev/null 2>&1)"
+read_env_file
+if feature_enabled anytls && v286_in_range "${CFG_ANYTLS_PORT}" \
+    && printf '%s' "${V286_PTY_OUT}" | grep -q 'AnyTLS 独立端口（默认随机高位，可自定）' \
+    && printf '%s' "${V286_PTY_OUT}" | grep -q "云安全组需放行 TCP ${CFG_ANYTLS_PORT}"; then
+    ok "v2.8.6 交互新加AnyTLS回车随机候选且提示安全组"
+else bad "v2.8.6 交互新加AnyTLS: port=${CFG_ANYTLS_PORT} out=${V286_PTY_OUT}"; fi
+(ensure_acme() { :; }; issue_certs() { :; }; \
+    ensure_cf_for_feature() { :; }; cf_check_dns_conflicts() { :; }; \
+    ASSUME_YES=1 cmd_disable anytls) >/dev/null 2>&1
+read_env_file
+if (ensure_apt_deps() { :; }; ensure_acme() { :; }; issue_certs() { :; }; \
+        ensure_cf_for_feature() { :; }; cf_check_dns_conflicts() { :; }; \
+        cf_zone_id_for() { printf 'zone123'; }; \
+        cf_upsert_domain_ips() { :; }; cf_ensure_ssl_strict_for_proxied() { :; }; \
+        ASSUME_YES=1 CLI_BIND_SET=1 CLI_BIND_FEATURES=none CLI_ANYTLS_PORT=18443 \
+        SINGBOX_ENV_FILE="${TMP}/v286-empty.env" cmd_enable anytls) \
+        >"${TMP}/v286-enable-custom.log" 2>&1; then
+    read_env_file
+    [ "${CFG_ANYTLS_PORT}" = "18443" ] \
+        && ok "v2.8.6 新加AnyTLS自定端口生效" \
+        || bad "v2.8.6 新加AnyTLS自定端口: ${CFG_ANYTLS_PORT}"
+else bad "v2.8.6 cmd_enable anytls自定应成功: $(cat "${TMP}/v286-enable-custom.log")"; fi
+# 改端口 CLI：自定/random 均提示重新导入与安全组
+V286_SET_OUT="$(ASSUME_YES=1 cmd_set_anytls_port 18444 2>&1)"
+read_env_file
+if [ "${CFG_ANYTLS_PORT}" = "18444" ] \
+    && grep -q '节点链接变化，客户端须重新导入；云安全组需放行新端口 TCP' "${SCRIPT_DIR}/install.sh" \
+    && printf '%s' "${V286_SET_OUT}" | grep -q '节点链接已变化，请重新导入 AnyTLS 节点' \
+    && printf '%s' "${V286_SET_OUT}" | grep -q '云安全组已放行 TCP 18444'; then
+    ok "v2.8.6 CLI改AnyTLS端口提示重新导入与安全组"
+else bad "v2.8.6 CLI改端口: port=${CFG_ANYTLS_PORT} out=${V286_SET_OUT}"; fi
+V286_SET_RANDOM_OUT="$(ASSUME_YES=1 cmd_set_anytls_port random 2>&1)"
+read_env_file
+if v286_in_range "${CFG_ANYTLS_PORT}" && [ "${CFG_ANYTLS_PORT}" != "18444" ] \
+    && printf '%s' "${V286_SET_RANDOM_OUT}" | grep -q "云安全组已放行 TCP ${CFG_ANYTLS_PORT}"; then
+    ok "v2.8.6 CLI改AnyTLS端口支持random随机高位"
+else bad "v2.8.6 CLI改random: port=${CFG_ANYTLS_PORT} out=${V286_SET_RANDOM_OUT}"; fi
+# 修改菜单改端口：编号进入，回车随机；自定输入生效
+V286_MENU_OUT="$(printf '3\n2\n\n0\n' | ASSUME_YES=1 menu_modify 2>&1)"
+read_env_file
+if v286_in_range "${CFG_ANYTLS_PORT}" \
+    && printf '%s' "${V286_MENU_OUT}" | grep -q '新 AnyTLS 端口（回车随机高位，可自定，0 返回）' \
+    && printf '%s' "${V286_MENU_OUT}" | grep -q '节点链接已变化，请重新导入 AnyTLS 节点' \
+    && printf '%s' "${V286_MENU_OUT}" | grep -q "云安全组已放行 TCP ${CFG_ANYTLS_PORT}"; then
+    ok "v2.8.6 修改菜单改AnyTLS端口回车随机并提示"
+else bad "v2.8.6 菜单改端口随机: port=${CFG_ANYTLS_PORT} out=${V286_MENU_OUT}"; fi
+V286_MENU_CUSTOM_OUT="$(printf '3\n2\n18445\n0\n' | ASSUME_YES=1 menu_modify 2>&1)"
+read_env_file
+if [ "${CFG_ANYTLS_PORT}" = "18445" ] \
+    && printf '%s' "${V286_MENU_CUSTOM_OUT}" | grep -q '请重新导入 AnyTLS 节点'; then
+    ok "v2.8.6 修改菜单改AnyTLS端口自定生效"
+else bad "v2.8.6 菜单改端口自定: port=${CFG_ANYTLS_PORT} out=${V286_MENU_CUSTOM_OUT}"; fi
+# 存量端口：状态往返与 repair 后保持 8443 不迁移
+CFG_ANYTLS_PORT=8443; write_env_file
+CFG_ANYTLS_PORT=""; read_env_file
+V286_STOCK_BEFORE="${CFG_ANYTLS_PORT}"
+V286_REPAIR_OUT="$(
+    require_root() { :; }
+    require_systemd() { :; }
+    id() { return 0; }
+    nginx_stream_module_line() { return 0; }
+    download_singbox() { DOWNLOADED_VERSION="test"; }
+    install_self_script() { :; }
+    cert_group_needs_repair() { return 1; }
+    ensure_acme() { :; }
+    issue_certs() { :; }
+    ensure_cf_for_feature() { :; }
+    prepare_secrets() { ensure_anytls_padding; }
+    finish_change() { write_env_file; write_singbox_config "${CONFIG_PATH}"; }
+    print_client_info() { :; }
+    ASSUME_YES=1 cmd_repair 2>&1
+)"
+read_env_file
+V286_REPAIR_CFG_PORT="$(jq -r '.inbounds[] | select(.tag=="anytls-in") | .listen_port' "${CONFIG_PATH}")"
+if [ "${V286_STOCK_BEFORE}" = "8443" ] && [ "${CFG_ANYTLS_PORT}" = "8443" ] \
+    && [ "${V286_REPAIR_CFG_PORT}" = "8443" ] \
+    && printf '%s' "${V286_REPAIR_OUT}" | grep -q '修复完成'; then
+    ok "v2.8.6 存量AnyTLS端口状态往返/repair后不变"
+else bad "v2.8.6 存量repair: before=${V286_STOCK_BEFORE} after=${CFG_ANYTLS_PORT} cfg=${V286_REPAIR_CFG_PORT} out=${V286_REPAIR_OUT}"; fi
+# 汇总/状态/防火墙提醒/节点链接显示实际端口
+CFG_ANYTLS_PORT=23456
+gen_credentials direct anytls
+V286_SUMMARY="$(print_install_summary 2>&1)"
+V286_STATUS="$(status_summary 2>&1)"
+V286_FW="$(firewall_reminder 2>&1)"
+V286_INFO="$(print_client_info links 2>&1)"
+if printf '%s' "${V286_SUMMARY}" | grep -q 'AnyTLS: TCP 23456' \
+    && printf '%s' "${V286_SUMMARY}" | grep -q '云安全组需放行 TCP 23456' \
+    && printf '%s' "${V286_STATUS}" | grep -q 'AnyTLS 端口: 23456' \
+    && printf '%s' "${V286_FW}" | grep -q '23456/TCP' \
+    && printf '%s' "${V286_INFO}" | grep -q '@203.0.113.10:23456/'; then
+    ok "v2.8.6 汇总/状态/安全组提醒/节点链接显示AnyTLS实际端口"
+else bad "v2.8.6 实际端口显示: summary=${V286_SUMMARY} status=${V286_STATUS} fw=${V286_FW} info=${V286_INFO}"; fi
+# README：精简后保留必备内容，新增抗封锁设计；
+# 正常说明默认随机/自定/存量不迁移/改端口重新导入，
+# 不写默认随机高位的原因解释
+if grep -q '当前版本 v2.8.7' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'AnyTLS 端口 TCP（默认随机 20000–59999，可自定）' "${SCRIPT_DIR}/README.md" \
+    && grep -q '存量安装保持现有 AnyTLS' "${SCRIPT_DIR}/README.md" \
+    && grep -q '端口不迁移，更新/`repair` 不改端口' "${SCRIPT_DIR}/README.md" \
+    && grep -q '改 AnyTLS 端口后节点' "${SCRIPT_DIR}/README.md" \
+    && grep -q '链接变化、须重新导入，云安全组需放行新端口' "${SCRIPT_DIR}/README.md" \
+    && grep -q '本项目主要由 Muse AI 协助设计、编写与测试' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'https://muse.ai/join' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'Zone → DNS → Edit' "${SCRIPT_DIR}/README.md" \
+    && grep -q '区域 → DNS → 编辑' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'Account → Cloudflare Tunnel → Edit' "${SCRIPT_DIR}/README.md" \
+    && grep -q '账户 → Cloudflare Tunnel → 编辑' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'DDNS：定时器每 5 分钟检查一次公网 IP' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'gecko 客户端需 sing-box 1.14+' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'mihomo 1.19.34+' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'v2rayNG 旧版（如 2.3.15）会按' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'salamander 处理 gecko 链接、可能握手失败' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'Reality 也不能「偷自己」' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'AnyTLS 入站没有 fallback' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'nginx SNI 分流也挡不住主动探测' "${SCRIPT_DIR}/README.md" \
+    && grep -q '^## 为抗封锁所做的设计' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'Reality 为主力' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'Vision 流控 + chrome' "${SCRIPT_DIR}/README.md" \
+    && grep -q '伪装站.*黄云 + 真证书' "${SCRIPT_DIR}/README.md" \
+    && grep -q '每台机器随机生成并存状态沿用' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'AnyTLS 为备用.*独立随机高位端口' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'padding 填充方案每台随机' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'Hysteria2.*UDP 443，gecko 混淆默认' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'masquerade 指向伪装站' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'CDN / Tunnel 备用通道' "${SCRIPT_DIR}/README.md" \
+    && grep -q '秘密 WS 路径进本机内部 WS 入站，根路径等' "${SCRIPT_DIR}/README.md" \
+    && grep -q '证书与 DDNS.*自动签发续期' "${SCRIPT_DIR}/README.md" \
+    && ! grep -qE 'alt-https|测绘|必扫|被发现概率|索引.*证书|8443.*扫描|扫描.*8443' "${SCRIPT_DIR}/README.md"; then
+    ok "v2.8.6 README精简保留必备/抗封锁设计且不写随机端口原因"
+else bad "v2.8.6 README同步"; fi
+
+# ---- v2.8.7 出站真连测试/裸格式 + 重置凭据 ----
+# 裸格式三种解析（mock 探测选型）
+V287_BARE1="$(
+    outbound_probe_proxy_type() { printf 'socks'; }
+    parse_outbound_link "203.0.113.20:1080:user1:pass1" "${TMP}/v287-bare1.json" \
+        && jq -r '.type + " " + .server + " " + (.server_port|tostring) + " " + .username + " " + .password + " " + .version' "${TMP}/v287-bare1.json"
+)"
+[ "${V287_BARE1}" = "socks 203.0.113.20 1080 user1 pass1 5" ] \
+    && ok "v2.8.7 裸格式 IP:端口:用户:密码解析" || bad "v2.8.7 裸格式1: ${V287_BARE1}"
+V287_BARE2="$(
+    outbound_probe_proxy_type() { printf 'http'; }
+    parse_outbound_link "user2:pass2@203.0.113.21:8080" "${TMP}/v287-bare2.json" \
+        && jq -r '.type + " " + .server + " " + (.server_port|tostring) + " " + .username + " " + .password' "${TMP}/v287-bare2.json"
+)"
+[ "${V287_BARE2}" = "http 203.0.113.21 8080 user2 pass2" ] \
+    && ok "v2.8.7 裸格式 用户:密码@IP:端口解析" || bad "v2.8.7 裸格式2: ${V287_BARE2}"
+V287_BARE3="$(
+    outbound_probe_proxy_type() { printf 'socks'; }
+    parse_outbound_link "203.0.113.22:1080" "${TMP}/v287-bare3.json" \
+        && jq -r '.type + " " + .server + " " + (has("username")|tostring) + " " + (has("password")|tostring)' "${TMP}/v287-bare3.json"
+)"
+[ "${V287_BARE3}" = "socks 203.0.113.22 false false" ] \
+    && ok "v2.8.7 裸格式 IP:端口无认证解析" || bad "v2.8.7 裸格式3: ${V287_BARE3}"
+# 探测选型：mock curl_via_proxy_ip 只通 http / 只通 socks / 都不通
+V287_PROBE_HTTP="$(
+    curl_via_proxy_ip() { [ "$1" = "http" ] && printf '198.51.100.1' || return 1; }
+    outbound_probe_proxy_type 203.0.113.20 8080 u p
+)"
+V287_PROBE_SOCKS="$(
+    curl_via_proxy_ip() { [ "$1" = "socks" ] && printf '198.51.100.1' || return 1; }
+    outbound_probe_proxy_type 203.0.113.20 1080 u p
+)"
+if [ "${V287_PROBE_HTTP}" = "http" ] && [ "${V287_PROBE_SOCKS}" = "socks" ] \
+    && ! (curl_via_proxy_ip() { return 1; }; \
+        outbound_probe_proxy_type 203.0.113.20 1080 u p) >/dev/null 2>&1; then
+    ok "v2.8.7 无协议探测选型 socks/http/都不通报错"
+else bad "v2.8.7 探测选型: http=${V287_PROBE_HTTP} socks=${V287_PROBE_SOCKS}"; fi
+# 探测不出明确报错且不回显密码；端口/格式不合法报错
+V287_BARE_FAIL="$(
+    outbound_probe_proxy_type() { return 1; }
+    parse_outbound_link "203.0.113.20:1080:user1:secretpw287" "${TMP}/v287-barex.json" 2>&1
+)"
+V287_BARE_FAIL_RC=$?
+if [ "${V287_BARE_FAIL_RC}" -ne 0 ] \
+    && printf '%s' "${V287_BARE_FAIL}" | grep -q '探测不出是 socks5 还是 http' \
+    && ! printf '%s' "${V287_BARE_FAIL}" | grep -q 'secretpw287'; then
+    ok "v2.8.7 裸格式探测不出报错不回显密码"
+else bad "v2.8.7 裸格式探测失败: rc=${V287_BARE_FAIL_RC} ${V287_BARE_FAIL}"; fi
+if (outbound_probe_proxy_type() { printf 'socks'; }; \
+        parse_outbound_link "203.0.113.20:99999:u:secretpw287" "${TMP}/v287-barex.json") \
+        >"${TMP}/v287-bare-port.log" 2>&1; then
+    bad "v2.8.7 裸格式非法端口应报错"
+elif grep -q '端口不合法' "${TMP}/v287-bare-port.log" \
+    && ! grep -q 'secretpw287' "${TMP}/v287-bare-port.log"; then
+    ok "v2.8.7 裸格式端口范围校验"
+else bad "v2.8.7 裸格式端口: $(cat "${TMP}/v287-bare-port.log")"; fi
+if (parse_outbound_link "203.0.113.20:1080:onlyuser" "${TMP}/v287-barex.json") \
+        >/dev/null 2>&1; then
+    bad "v2.8.7 裸格式缺密码段应报错"
+else ok "v2.8.7 裸格式格式不合法报错"; fi
+# 添加前真连测试：通过显示出口 IP/地区
+printf '{"type":"socks","server":"203.0.113.30","server_port":1080,"version":"5"}' \
+    > "${TMP}/v287-ob.json"
+V287_PRE_PASS="$(
+    SINGBOX_LITE_NO_OUTBOUND_TEST=0
+    outbound_egress_ip() { printf '198.51.100.99'; }
+    ip_region_lookup() { printf 'Japan'; }
+    outbound_preadd_check "${TMP}/v287-ob.json" relay-v287 2>&1
+    printf 'RC:%s' "$?"
+)"
+if printf '%s' "${V287_PRE_PASS}" | grep -q '真连测试通过：出口 IP 198.51.100.99（Japan）' \
+    && printf '%s' "${V287_PRE_PASS}" | grep -q 'RC:0'; then
+    ok "v2.8.7 加入前真连测试通过显示出口IP/地区"
+else bad "v2.8.7 真连通过: ${V287_PRE_PASS}"; fi
+# 不通非交互：只提示不阻止
+V287_PRE_FAIL_NI="$(
+    SINGBOX_LITE_NO_OUTBOUND_TEST=0
+    ASSUME_YES=1
+    outbound_egress_ip() { return 1; }
+    outbound_preadd_check "${TMP}/v287-ob.json" relay-v287 2>&1
+    printf 'RC:%s' "$?"
+)"
+if printf '%s' "${V287_PRE_FAIL_NI}" | grep -q '真连测试不通' \
+    && printf '%s' "${V287_PRE_FAIL_NI}" | grep -q '非交互模式照常添加' \
+    && printf '%s' "${V287_PRE_FAIL_NI}" | grep -q 'RC:0'; then
+    ok "v2.8.7 真连不通非交互不阻止添加"
+else bad "v2.8.7 真连不通非交互: ${V287_PRE_FAIL_NI}"; fi
+# 不通交互：编号询问，回车默认取消 / 选 1 仍添加（pty）
+cat > "${TMP}/v287-driver.sh" <<'DRIVER'
+#!/usr/bin/env bash
+source "$1/install.sh"
+set +e
+export SINGBOX_LITE_NO_OUTBOUND_TEST=0
+ASSUME_YES=0
+outbound_egress_ip() { return 1; }
+outbound_preadd_check "$2" relay-v287
+printf 'RC:%s\n' "$?"
+DRIVER
+if command -v script >/dev/null 2>&1; then
+    V287_PTY_CANCEL="$(printf '\n' | script -qec \
+        "bash ${TMP}/v287-driver.sh ${SCRIPT_DIR} ${TMP}/v287-ob.json" /dev/null 2>&1)"
+    V287_PTY_ADD="$(printf '1\n' | script -qec \
+        "bash ${TMP}/v287-driver.sh ${SCRIPT_DIR} ${TMP}/v287-ob.json" /dev/null 2>&1)"
+    if printf '%s' "${V287_PTY_CANCEL}" | grep -q '1) 仍添加' \
+        && printf '%s' "${V287_PTY_CANCEL}" | grep -q '2) 取消这条出站（默认）' \
+        && printf '%s' "${V287_PTY_CANCEL}" | grep -q 'RC:1' \
+        && printf '%s' "${V287_PTY_ADD}" | grep -q 'RC:0'; then
+        ok "v2.8.7 真连不通交互编号询问回车取消/选1仍添加"
+    else bad "v2.8.7 真连交互: cancel=${V287_PTY_CANCEL} add=${V287_PTY_ADD}"; fi
+else
+    ok "v2.8.7 真连不通交互编号询问（无 script 命令，跳过）"
+fi
+# cmd_add_outbound 集成：真连不通非交互照常保存；通过显示出口
+V287_ADD_FAIL_OUT="$(
+    SINGBOX_LITE_NO_OUTBOUND_TEST=0
+    outbound_egress_ip() { return 1; }
+    ASSUME_YES=1 cmd_add_outbound relay-v287 "${TMP}/v287-ob.json" none 2>&1
+)"
+if [ -f "${OUTBOUNDS_DIR}/relay-v287.json" ] \
+    && printf '%s' "${V287_ADD_FAIL_OUT}" | grep -q '非交互模式照常添加'; then
+    ok "v2.8.7 add-outbound真连不通非交互照常保存"
+else bad "v2.8.7 add-outbound不通: ${V287_ADD_FAIL_OUT}"; fi
+cmd_remove_outbound relay-v287 >/dev/null 2>&1
+V287_ADD_PASS_OUT="$(
+    SINGBOX_LITE_NO_OUTBOUND_TEST=0
+    outbound_egress_ip() { printf '198.51.100.77'; }
+    ip_region_lookup() { printf ''; }
+    ASSUME_YES=1 cmd_add_outbound relay-v287 "${TMP}/v287-ob.json" none 2>&1
+)"
+if [ -f "${OUTBOUNDS_DIR}/relay-v287.json" ] \
+    && printf '%s' "${V287_ADD_PASS_OUT}" | grep -q '出口 IP 198.51.100.77'; then
+    ok "v2.8.7 add-outbound真连通过显示出口IP"
+else bad "v2.8.7 add-outbound通过: ${V287_ADD_PASS_OUT}"; fi
+cmd_remove_outbound relay-v287 >/dev/null 2>&1
+# 重置凭据 all：各协议凭据+填充变化，端口/域名/绑定不变
+read_env_file
+CFG_FEATURES="reality,anytls,hy2,cdn,ss2022,camo"
+CFG_ANYTLS_PORT=23456
+ensure_anytls_padding
+write_env_file
+gen_credentials direct all
+V287_SNAP_PORT="${CFG_PORT}"; V287_SNAP_ANYTLS_PORT="${CFG_ANYTLS_PORT}"
+V287_SNAP_CAMO="${CFG_CAMO_DOMAIN}"; V287_SNAP_BIND="$(outbound_bindings direct)"
+V287_OLD_UUID="$(cred_field direct uuid)"
+V287_OLD_ANYTLS="$(cred_field direct anytls_password)"
+V287_OLD_HY2="$(cred_field direct hy2_password)"
+V287_OLD_CDN="$(cred_field direct cdn_uuid)"
+V287_OLD_SS="$(cred_field direct ss_user_psk)"
+V287_OLD_PADDING="${CFG_ANYTLS_PADDING}"
+V287_OLD_SID="${CFG_REALITY_SHORT_ID}"
+ASSUME_YES=1 cmd_reset_credentials all >/dev/null 2>&1
+read_env_file
+if [ "$(cred_field direct uuid)" != "${V287_OLD_UUID}" ] \
+    && [ "$(cred_field direct anytls_password)" != "${V287_OLD_ANYTLS}" ] \
+    && [ "$(cred_field direct hy2_password)" != "${V287_OLD_HY2}" ] \
+    && [ "$(cred_field direct cdn_uuid)" != "${V287_OLD_CDN}" ] \
+    && [ "$(cred_field direct ss_user_psk)" != "${V287_OLD_SS}" ] \
+    && [ -n "${CFG_ANYTLS_PADDING}" ] \
+    && [ "${CFG_ANYTLS_PADDING}" != "${V287_OLD_PADDING}" ] \
+    && [ "${CFG_PORT}" = "${V287_SNAP_PORT}" ] \
+    && [ "${CFG_ANYTLS_PORT}" = "${V287_SNAP_ANYTLS_PORT}" ] \
+    && [ "${CFG_CAMO_DOMAIN}" = "${V287_SNAP_CAMO}" ] \
+    && [ "$(outbound_bindings direct)" = "${V287_SNAP_BIND}" ]; then
+    ok "v2.8.7 重置all凭据与AnyTLS填充变化且端口/域名/绑定不变"
+else bad "v2.8.7 重置all: padding=${CFG_ANYTLS_PADDING} old=${V287_OLD_PADDING} port=${CFG_PORT}/${CFG_ANYTLS_PORT} camo=${CFG_CAMO_DOMAIN} bind=$(outbound_bindings direct)"; fi
+# 重置单个 anytls：填充随换，其它协议凭据不动
+V287_OLD_ANYTLS2="$(cred_field direct anytls_password)"
+V287_OLD_HY2_2="$(cred_field direct hy2_password)"
+V287_OLD_PADDING2="${CFG_ANYTLS_PADDING}"
+ASSUME_YES=1 cmd_reset_credentials anytls >/dev/null 2>&1
+read_env_file
+if [ "$(cred_field direct anytls_password)" != "${V287_OLD_ANYTLS2}" ] \
+    && [ "${CFG_ANYTLS_PADDING}" != "${V287_OLD_PADDING2}" ] \
+    && [ "$(cred_field direct hy2_password)" = "${V287_OLD_HY2_2}" ]; then
+    ok "v2.8.7 重置anytls填充随换其它协议不动"
+else bad "v2.8.7 重置anytls: padding=${CFG_ANYTLS_PADDING}"; fi
+# 修改菜单重置只列已启用协议
+CFG_FEATURES="anytls,camo"; write_env_file
+V287_MENU_RESET="$(printf '8\n0\n0\n' | ASSUME_YES=1 menu_modify 2>&1)"
+if printf '%s' "${V287_MENU_RESET}" | grep -q '1) anytls' \
+    && printf '%s' "${V287_MENU_RESET}" | grep -q '2) all（全部重置，默认）' \
+    && ! printf '%s' "${V287_MENU_RESET}" | grep -q 'cdn-path' \
+    && ! printf '%s' "${V287_MENU_RESET}" | grep -q '1) reality'; then
+    ok "v2.8.7 修改菜单重置凭据只列已启用协议编号选择"
+else bad "v2.8.7 菜单重置列表: ${V287_MENU_RESET}"; fi
+CFG_FEATURES="reality,anytls,hy2,cdn,camo"; write_env_file
+# 回归（JP 真机 nginx -t 发现）：功能启用但域名为空时，map 行
+# 不得写成单参数，否则 nginx emerg 整份配置不可用。
+V287_SAVED_CDN_DOMAIN="${CFG_CDN_DOMAIN}"
+V287_SAVED_CDN_ORIGIN="${CFG_CDN_ORIGIN_PORT}"
+CFG_FEATURES="reality,anytls,hy2,cdn,ss2022,camo"; CFG_CDN_DOMAIN=""
+CFG_CDN_ORIGIN_PORT=""
+write_nginx_config "${TMP}/nginx-empty-cdn-domain.conf"
+if ! grep -qE '^[[:space:]]+127\.0\.0\.1:[0-9]+;' "${TMP}/nginx-empty-cdn-domain.conf" \
+    && ! grep -qE 'listen( \[::\])?:?;' "${TMP}/nginx-empty-cdn-domain.conf" \
+    && grep -q 'map \$ssl_preread_server_name' "${TMP}/nginx-empty-cdn-domain.conf"; then
+    ok "v2.8.7 nginx map空域名不写单参数行"
+else bad "v2.8.7 nginx map空域名"; fi
+CFG_CDN_DOMAIN="${V287_SAVED_CDN_DOMAIN}"
+CFG_CDN_ORIGIN_PORT="${V287_SAVED_CDN_ORIGIN}"
+CFG_FEATURES="reality,anytls,hy2,cdn,camo"; write_env_file
+# README 同步两项新功能且保持精简/抗封锁节不动
+if grep -q '当前版本 v2.8.7' "${SCRIPT_DIR}/README.md" \
+    && grep -q '裸格式代理' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'IP:端口:用户:密码' "${SCRIPT_DIR}/README.md" \
+    && grep -q '自动真连探测 socks5/http' "${SCRIPT_DIR}/README.md" \
+    && grep -q '添加前先真连测试并显示' "${SCRIPT_DIR}/README.md" \
+    && grep -q '不通时交互询问仍添加/取消，非交互只提示不阻止' "${SCRIPT_DIR}/README.md" \
+    && grep -q '重置凭据：修改菜单「重置凭据」编号选单个已启用协议或全部' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'AnyTLS 填充一并轮换' "${SCRIPT_DIR}/README.md" \
+    && grep -q '旧链接重启后立即失效' "${SCRIPT_DIR}/README.md" \
+    && grep -q '^## 为抗封锁所做的设计' "${SCRIPT_DIR}/README.md" \
+    && ! grep -qE 'alt-https|测绘|必扫|被发现概率|索引.*证书|8443.*扫描|扫描.*8443' "${SCRIPT_DIR}/README.md"; then
+    ok "v2.8.7 README同步裸格式/真连测试/重置凭据"
+else bad "v2.8.7 README同步"; fi
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]

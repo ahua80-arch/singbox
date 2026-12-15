@@ -6,7 +6,8 @@
 # CDN 选了才建其域名+证书，不选不建；无 install-relay 无域名入口，
 # 中转机同样全功能安装、任选协议作中转入站）：
 #   reality  VLESS+Reality，SNI 为用户输入的域名（不扫描、不验可用性）
-#   anytls   AnyTLS 独立 TCP 端口（默认 8443），TLS 用伪装域名+证书，
+#   anytls   AnyTLS 独立 TCP 端口（默认随机高位 20000-59999，
+#            可自定），TLS 用伪装域名+证书，
 #            填充方案每台随机（服务端下发，客户端零改动）
 #   hy2      Hysteria2 UDP，TLS 用伪装域名+证书，混淆默认 gecko
 #            （Salamander 可选，存量保持原类型不迁移），
@@ -40,7 +41,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.8.5"
+SCRIPT_VERSION="2.8.7"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -102,7 +103,9 @@ DEFAULT_CDN_PREFERRED_DOMAIN="cf.877774.xyz"
 DDNS_MISS_THRESHOLD=3
 
 DEFAULT_PORT=443
-DEFAULT_ANYTLS_PORT=8443
+# 旧版本 AnyTLS 默认端口：仅用于存量已启用 AnyTLS、但状态
+# 缺 ANYTLS_PORT 时按当时实际默认值兼容读取；新装/新加不用它。
+LEGACY_ANYTLS_PORT=8443
 INTERNAL_REALITY_PORT=10444
 INTERNAL_HTTPS_PORT=11443
 INTERNAL_HTTP_PORT=18080
@@ -188,7 +191,7 @@ reset_cfg() {
     CFG_CAMO_DOMAIN="" CFG_CDN_DOMAIN="" CFG_TUNNEL_DOMAIN="" CFG_TUNNEL_ZONE="" CFG_TUNNEL_ZONE_ID=""
     CFG_LEGACY_NODE_DOMAIN=""
     CFG_FEATURES="" CFG_PORT="${DEFAULT_PORT}"
-    CFG_ANYTLS_PORT="${DEFAULT_ANYTLS_PORT}"
+    CFG_ANYTLS_PORT=""
     CFG_CDN_ORIGIN_PORT="" CFG_CDN_PREFERRED_DOMAIN="${DEFAULT_CDN_PREFERRED_DOMAIN}"
     CFG_CDN_PATH="" CFG_CDN_RETAINED=0 CFG_TUNNEL_PATH="" CFG_TUNNEL_ID="" CFG_CF_ACCOUNT_ID="" CFG_TUNNEL_NAME="" CFG_REALITY_TARGET=""
     CFG_REALITY_UUID="" CFG_REALITY_PRIVATE_KEY="" CFG_REALITY_PUBLIC_KEY=""
@@ -925,6 +928,31 @@ confirm() {
     done
 }
 
+confirm_numbered() {
+    # 编号确认（减少打字）：1 确认 / 2 取消，回车/EOF 默认取消。
+    # --yes 直接通过；非交互无 --yes 返回 1。调用方写
+    # confirm_numbered "..." || return 1。
+    [ "${ASSUME_YES}" -eq 1 ] && return 0
+    if [ ! -t 0 ]; then
+        printf '错误: 当前不是交互终端，且没有加 --yes，已停止。非交互运行请加 --yes 并给全参数。\n' >&2
+        return 1
+    fi
+    local answer=""
+    while :; do
+        printf '%s\n\n  1) 确认\n\n  2) 取消（默认）\n\n选择（回车=2）: ' "$1"
+        if ! prompt_read answer; then
+            printf '已取消，未做改动。\n\n'
+            return 1
+        fi
+        answer="$(normalize_number "${answer}")"
+        case "${answer}" in
+            1) return 0 ;;
+            2|'') printf '已取消，未做改动。\n\n'; return 1 ;;
+            *) printf '输入不合法，请选 1 或 2（回车=2）。\n\n' ;;
+        esac
+    done
+}
+
 ask_yes_no() {
     # $1 问题 $2 默认 y|n。y=0, n=1, EOF=2（与回车取默认区分，
     # EOF 一律按取消处理，绝不按默认执行）。只接受回车/y/yes/
@@ -1092,7 +1120,7 @@ pick_free_port() {
     fi
     span=$((hi - lo + 1))
     while [ "${tries}" -lt 80 ]; do
-        candidate=$((lo + RANDOM % span))
+        candidate="$(random_range "${lo}" "${hi}")"
         case "${candidate}" in
             "${INTERNAL_REALITY_PORT}"|"${INTERNAL_HTTPS_PORT}"|\
             "${INTERNAL_HTTP_PORT}"|"${INTERNAL_CDN_WS_PORT}"|\
@@ -1118,6 +1146,36 @@ pick_free_port() {
 
 pick_free_ss_port() {
     pick_free_port 20000 59999 both
+}
+
+pick_free_anytls_port() {
+    # AnyTLS 只用 TCP：随机高位端口查 TCP 占用，并避开脚本
+    # 已知的主端口/CDN 回源/SS2022/内部端口（pick_free_port 内置）。
+    pick_free_port 20000 59999 tcp
+}
+
+resolve_anytls_port_spec() {
+    # $1: 空/random=随机高位；数字=自定端口（含 8443）。
+    # 合法输出端口；非法打印原因到 stderr 并返回 1。
+    local spec lower
+    spec="${1:-}"
+    lower="$(printf '%s' "${spec}" | tr 'A-Z' 'a-z')"
+    case "${lower}" in
+        ''|random)
+            pick_free_anytls_port \
+                || { printf 'AnyTLS 随机端口多次冲突，请手动指定一个未占用端口。\n' >&2; return 1; } ;;
+        *)
+            if ! validate_port "${spec}"; then
+                printf 'AnyTLS 端口不合法: %s（应为 1-65535，或 random 随机高位）。\n' "${spec}" >&2
+                return 1
+            fi
+            spec="$(normalize_port "${spec}")"
+            if is_internal_port "${spec}"; then
+                printf 'AnyTLS 端口 %s 与脚本内部端口冲突，请换一个端口。\n' "${spec}" >&2
+                return 1
+            fi
+            printf '%s' "${spec}" ;;
+    esac
 }
 
 resolve_cdn_origin_port() {
@@ -2399,6 +2457,147 @@ parse_vmess_link() {
 
 LINK_OUTBOUND_NAME=""
 LINK_OUTBOUND_TYPE=""
+
+curl_proxy_config_escape() {
+    # curl --config 双引号值转义（凭据只进 0600 临时配置文件，
+    # 不出现在进程命令行 argv）。
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+
+curl_via_proxy_ip() {
+    # $1 socks|http, $2 host, $3 port, $4 user, $5 password。
+    # 经代理查出口 IP，输出 IP；失败返回 1。超时有界。
+    local ptype="$1" host="$2" port="$3" user="$4" pass="$5"
+    local cfg url ip scheme
+    case "${ptype}" in
+        socks) scheme="socks5h" ;;
+        http) scheme="http" ;;
+        *) return 1 ;;
+    esac
+    make_tmp
+    cfg="$(mktemp "${TMP_DIR}/proxy-curl.XXXXXX")" || return 1
+    chmod 600 "${cfg}"
+    {
+        printf 'proxy = "%s://%s:%s"\n' "${scheme}" \
+            "$(curl_proxy_config_escape "${host}")" "${port}"
+        if [ -n "${user}" ]; then
+            printf 'proxy-user = "%s:%s"\n' \
+                "$(curl_proxy_config_escape "${user}")" \
+                "$(curl_proxy_config_escape "${pass}")"
+        fi
+    } > "${cfg}"
+    for url in https://api.ipify.org https://icanhazip.com https://ifconfig.me/ip; do
+        ip="$(unset no_proxy NO_PROXY; curl -fsS --config "${cfg}" \
+            --connect-timeout 3 \
+            --max-time "${SINGBOX_LITE_TEST_TIMEOUT:-8}" \
+            "${url}" 2>/dev/null | tr -d '[:space:]' || true)"
+        if validate_ipv4 "${ip}" || validate_ipv6 "${ip}"; then
+            rm -f "${cfg}"
+            printf '%s' "${ip}"
+            return 0
+        fi
+    done
+    rm -f "${cfg}"
+    return 1
+}
+
+outbound_probe_proxy_type() {
+    # $1 host, $2 port, $3 user, $4 password。裸格式无协议标识时
+    # 真连探测：先 socks5 后 http，哪个能查到出口 IP 用哪个；
+    # 都不通返回 1（不乱猜，调用方明确报错让用户显式写协议）。
+    local host="$1" port="$2" user="$3" pass="$4"
+    if curl_via_proxy_ip socks "${host}" "${port}" "${user}" "${pass}" \
+            >/dev/null 2>&1; then
+        printf 'socks'
+        return 0
+    fi
+    if curl_via_proxy_ip http "${host}" "${port}" "${user}" "${pass}" \
+            >/dev/null 2>&1; then
+        printf 'http'
+        return 0
+    fi
+    return 1
+}
+
+parse_bare_proxy_link() {
+    # 裸格式（代理商常见写法，无 scheme）：
+    #   IP:端口:用户:密码 / 用户:密码@IP:端口 / IP:端口
+    # 无协议标识，真连探测 socks5/http（outbound_probe_proxy_type）；
+    # 探测不出明确报错。报错不回显输入（内含密码）。
+    local input="$1" outfile="$2"
+    local host="" port="" user="" pass="" rest=""
+    case "${input}" in
+        *@*)
+            local userinfo="${input%@*}" hostport="${input##*@}"
+            case "${userinfo}" in
+                *:*)
+                    user="${userinfo%%:*}"; pass="${userinfo#*:}" ;;
+                *)
+                    user="${userinfo}" ;;
+            esac
+            case "${hostport}" in
+                *:*)
+                    host="${hostport%:*}"; port="${hostport##*:}" ;;
+                *)
+                    printf '裸格式不合法：应为 用户:密码@IP:端口。\n' >&2
+                    return 1 ;;
+            esac
+            ;;
+        *:*)
+            host="${input%%:*}"; rest="${input#*:}"
+            case "${rest}" in
+                *:*)
+                    port="${rest%%:*}"; rest="${rest#*:}"
+                    case "${rest}" in
+                        *:*)
+                            user="${rest%%:*}"; pass="${rest#*:}" ;;
+                        *)
+                            printf '裸格式不合法：应为 IP:端口:用户:密码，或 IP:端口。\n' >&2
+                            return 1 ;;
+                    esac
+                    ;;
+                *)
+                    port="${rest}" ;;
+            esac
+            ;;
+        *)
+            printf '不是节点链接，也不是裸格式代理（IP:端口:用户:密码 / 用户:密码@IP:端口 / IP:端口）。\n' >&2
+            return 1 ;;
+    esac
+    host="${host%.}"
+    if ! validate_link_host "${host}"; then
+        printf '裸格式服务器地址不合法（应为合法 IPv4/主机名；IPv6 请用 socks5://[地址]:端口 形式）。\n' >&2
+        return 1
+    fi
+    if ! validate_port "${port}"; then
+        printf '裸格式端口不合法: %s（应为 1-65535）。\n' "${port}" >&2
+        return 1
+    fi
+    port="$(normalize_port "${port}")"
+    if [ -n "${user}" ] && [ -z "${pass}" ]; then
+        printf '裸格式给了用户但密码为空；无认证请只写 IP:端口。\n' >&2
+        return 1
+    fi
+    local ptype=""
+    ptype="$(outbound_probe_proxy_type "${host}" "${port}" "${user}" "${pass}")" || {
+        printf '裸格式探测不出是 socks5 还是 http 代理（真连 %s:%s 未查到出口 IP）；请确认地址/端口/凭据，或显式写 socks5://用户:密码@IP:端口、http://用户:密码@IP:端口。\n' \
+            "$(mask_host "${host}")" "${port}" >&2
+        return 1
+    }
+    LINK_OUTBOUND_NAME=""
+    LINK_OUTBOUND_TYPE="${ptype}"
+    SB_LINK_PASSWORD="${pass}" jq -n --arg type "${ptype}" \
+        --arg server "${host}" --argjson port "${port}" \
+        --arg username "${user}" \
+        '{type: $type, tag: "relay", server: $server, server_port: $port}
+         + (if $type == "socks" then {version: "5"} else {} end)
+         + (if $username != "" then {username: $username} else {} end)
+         + (if $ENV.SB_LINK_PASSWORD != "" then {password: $ENV.SB_LINK_PASSWORD} else {} end)' \
+        > "${outfile}" || return 1
+    chmod 600 "${outfile}" 2>/dev/null || true
+    return 0
+}
+
 parse_outbound_link() {
     # $1 链接；$2 输出 JSON 文件路径。
     # 成功：写 JSON（tag 暂用清洗后名称或 relay，调用方再改 tag），
@@ -2411,7 +2610,12 @@ parse_outbound_link() {
     local scheme rest fragment="" query="" authority userinfo="" hostport
     case "${link}" in
         *://*) ;;
-        *) printf '不是节点链接（缺少 scheme://）: %s\n' "${link}" >&2; return 1 ;;
+        *)
+            # 无 scheme：裸格式代理（IP:端口:用户:密码 等），
+            # 真连探测 socks5/http；报错不回显输入（内含密码）。
+            parse_bare_proxy_link "${link}" "${outfile}"
+            return $?
+            ;;
     esac
     scheme="$(printf '%s' "${link%%://*}" | tr 'A-Z' 'a-z')"
     rest="${link#*://}"
@@ -2975,11 +3179,16 @@ load_input() {
     [ -n "${CFG_PORT}" ] || CFG_PORT="${DEFAULT_PORT}"
     validate_port "${CFG_PORT}" || die "主端口不合法: ${CFG_PORT}（应为 1-65535）。"
     CFG_PORT="$(normalize_port "${CFG_PORT}")"
-    CFG_ANYTLS_PORT="${CLI_ANYTLS_PORT:-$(input_value ANYTLS_PORT)}"
-    [ -n "${CFG_ANYTLS_PORT}" ] || CFG_ANYTLS_PORT="${DEFAULT_ANYTLS_PORT}"
-    validate_port "${CFG_ANYTLS_PORT}" \
-        || die "AnyTLS 端口不合法: ${CFG_ANYTLS_PORT}（应为 1-65535）。"
-    CFG_ANYTLS_PORT="$(normalize_port "${CFG_ANYTLS_PORT}")"
+    # AnyTLS 未给端口或给 random 时不在这里定值：等协议与
+    # CDN 回源/SS2022 端口都确定后再随机，避免撞脚本已用端口。
+    local anytls_spec="${CLI_ANYTLS_PORT:-$(input_value ANYTLS_PORT)}"
+    case "$(printf '%s' "${anytls_spec}" | tr 'A-Z' 'a-z')" in
+        ''|random) CFG_ANYTLS_PORT="" ;;
+        *)
+            validate_port "${anytls_spec}" \
+                || die "AnyTLS 端口不合法: ${anytls_spec}（应为 1-65535，或 random）。"
+            CFG_ANYTLS_PORT="$(normalize_port "${anytls_spec}")" ;;
+    esac
     CFG_PUBLIC_IPV4="$(input_value PUBLIC_IPV4)"
     CFG_PUBLIC_IPV6="$(input_value PUBLIC_IPV6)"
     # 手动给定的 IP 记来源 manual：DDNS 定时器不覆盖（见 cmd_ddns）。
@@ -3070,6 +3279,11 @@ load_input() {
     if feature_enabled cdn; then
         local origin_spec="${CLI_CDN_ORIGIN_PORT:-$(input_value CDN_ORIGIN_PORT)}"
         CFG_CDN_ORIGIN_PORT="$(resolve_cdn_origin_port "${origin_spec}")" || return 1
+    fi
+    if feature_enabled anytls && [ -z "${CFG_ANYTLS_PORT}" ]; then
+        CFG_ANYTLS_PORT="$(resolve_anytls_port_spec "")" \
+            || die "AnyTLS 随机端口生成失败，请用 ANYTLS_PORT 手动指定。"
+        log "AnyTLS 端口随机生成: ${CFG_ANYTLS_PORT}/TCP（未给 ANYTLS_PORT；云安全组需放行 TCP ${CFG_ANYTLS_PORT}）。"
     fi
     # 非交互未给伪装前缀/完整域名时先查证书备份：给定主域名下
     # 有可复用备份就自动采用其域名作伪装域名（添加/更新 DNS+
@@ -3672,7 +3886,6 @@ read_env_file() {
     CFG_CAMO_SSL_ORIGINAL="$(printf '%s' "${CFG_CAMO_SSL_ORIGINAL}" | tr 'A-Z' 'a-z')"
     [ -n "${CFG_CDN_PREFERRED_DOMAIN}" ] \
         || CFG_CDN_PREFERRED_DOMAIN="${DEFAULT_CDN_PREFERRED_DOMAIN}"
-    [ -n "${CFG_ANYTLS_PORT}" ] || CFG_ANYTLS_PORT="${DEFAULT_ANYTLS_PORT}"
     normalize_cfg_ports
     [ -n "${CFG_ZONE}" ] || CFG_ZONE="${CFG_CAMO_ZONE}"
     [ -n "${CFG_CAMO_ZONE}" ] || CFG_CAMO_ZONE="${CFG_ZONE}"
@@ -3687,6 +3900,11 @@ read_env_file() {
             CFG_FEATURES="$(printf '%s' "${CFG_FEATURES}" \
                 | tr 'A-Z' 'a-z' | tr -d '[:space:]')"
         fi
+    fi
+    # 存量已启用 AnyTLS 但状态缺端口：按旧版本实际默认值兼容，
+    # 更新/repair 不迁移端口。未启用时保持空，之后新加才随机。
+    if feature_enabled anytls && [ -z "${CFG_ANYTLS_PORT}" ]; then
+        CFG_ANYTLS_PORT="${LEGACY_ANYTLS_PORT}"
     fi
 }
 
@@ -7003,15 +7221,18 @@ write_nginx_config() {
         # 端口；只有 SNI 精确命中借用域名才转发 Reality 入站。
         default_backend="127.0.0.1:9"
     fi
-    if feature_enabled reality; then
+    # 域名为空时不写 map 行：单参数 map 行会让 nginx -t 直接
+    # emerg（invalid number of the map parameters）。正常状态
+    # 功能启用必有域名，这里防状态残缺时整份配置不可用。
+    if feature_enabled reality && [ -n "${CFG_REALITY_TARGET}" ]; then
         map_lines="${map_lines}
         ${CFG_REALITY_TARGET}  127.0.0.1:${INTERNAL_REALITY_PORT};"
     fi
-    if feature_enabled camo; then
+    if feature_enabled camo && [ -n "${CFG_CAMO_DOMAIN}" ]; then
         map_lines="${map_lines}
         ${CFG_CAMO_DOMAIN}  127.0.0.1:${INTERNAL_HTTPS_PORT};"
     fi
-    if feature_enabled cdn; then
+    if feature_enabled cdn && [ -n "${CFG_CDN_DOMAIN}" ]; then
         map_lines="${map_lines}
         ${CFG_CDN_DOMAIN}  127.0.0.1:${INTERNAL_HTTPS_PORT};"
     fi
@@ -7019,7 +7240,7 @@ write_nginx_config() {
     local http_block=""
     if needs_cf_cert; then
         local cdn_location=""
-        if feature_enabled cdn; then
+        if feature_enabled cdn && [ -n "${CFG_CDN_PATH}" ]; then
             cdn_location="
         location = ${CFG_CDN_PATH} {
             access_log off;
@@ -7059,7 +7280,7 @@ write_nginx_config() {
             servers="
     server {
         listen 127.0.0.1:${INTERNAL_HTTPS_PORT} ssl default_server;
-        server_name ${CFG_CAMO_DOMAIN};
+        server_name ${CFG_CAMO_DOMAIN:-_};
         ssl_certificate ${CAMO_CERT_PATH};
         ssl_certificate_key ${CAMO_KEY_PATH};
         ssl_protocols TLSv1.2 TLSv1.3;${security_headers}${camo_root}
@@ -7068,7 +7289,7 @@ write_nginx_config() {
                 servers="${servers}
     server {
         listen 127.0.0.1:${INTERNAL_HTTPS_PORT} ssl;
-        server_name ${CFG_CDN_DOMAIN};
+        server_name ${CFG_CDN_DOMAIN:-_};
         ssl_certificate ${CERT_PATH};
         ssl_certificate_key ${KEY_PATH};
         ssl_protocols TLSv1.2 TLSv1.3;${security_headers}${camo_root}${cdn_location}
@@ -7120,7 +7341,7 @@ write_nginx_config() {
     }"
         fi
         local redirect_block=""
-        if feature_enabled camo; then
+        if feature_enabled camo && [ -n "${CFG_CAMO_DOMAIN}" ]; then
             redirect_block="
     server {
         listen ${HTTP_PORT};
@@ -7148,7 +7369,8 @@ ${servers}${redirect_block}
     # CDN 回源端口独立监听（Origin Rule 把回源端口改到这里）；
     # 与主端口相同则共用，不重复 listen。
     local cdn_listen=""
-    if feature_enabled cdn && [ "${CFG_CDN_ORIGIN_PORT}" != "${CFG_PORT}" ]; then
+    if feature_enabled cdn && [ -n "${CFG_CDN_ORIGIN_PORT}" ] \
+        && [ "${CFG_CDN_ORIGIN_PORT}" != "${CFG_PORT}" ]; then
         cdn_listen="
         listen ${CFG_CDN_ORIGIN_PORT};
         listen [::]:${CFG_CDN_ORIGIN_PORT};"
@@ -7372,7 +7594,7 @@ prompt_hy2_obfs_type() {
         cat <<'EOF'
 Hysteria2 混淆类型:
 
-  1) gecko（默认，握手包随机分片；客户端需 sing-box 1.14+ / mihomo 1.19.26+ / hysteria 2.9.2+，老客户端可能丢节点）
+  1) gecko（默认，握手包随机分片；客户端需 sing-box 1.14+ / mihomo 1.19.34+ / hysteria 2.9.2+，老客户端可能丢节点）
 
   2) salamander（兼容面最广）
 
@@ -10233,6 +10455,10 @@ install_pending_outbounds() {
         bindings="${PENDING_OUTBOUND_BINDINGS[${i}]}"
         otype="$(validate_outbound_json "${file}")" \
             || die "出站 ${name} 校验失败，已取消安装。"
+        if ! outbound_preadd_check "${file}" "${name}"; then
+            log "已跳过出站 ${name}（真连测试不通，用户取消添加）。"
+            continue
+        fi
         jq --arg tag "${name}" '.tag = $tag' "${file}" > "${TMP_DIR}/ob-${name}.json"
         install -m 0600 "${TMP_DIR}/ob-${name}.json" "${OUTBOUNDS_DIR}/${name}.json"
         local normalized_bindings
@@ -10707,7 +10933,7 @@ prompt_one_outbound() {
     local input="" file="" suggested="" otype=""
     PROMPT_OB_SEQ=$((PROMPT_OB_SEQ + 1))
     while :; do
-        printf '节点链接（ss/socks/http/vless/vmess/trojan/hy2/tuic/anytls，如 ss://、vless://、hy2://）或 outbound JSON 文件路径；直接粘贴 JSON 以 { 开头；回车/0 跳过这条: ' >&2
+        printf '节点链接（ss/socks/http/vless/vmess/trojan/hy2/tuic/anytls，如 ss://、vless://、hy2://）、裸格式代理（IP:端口:用户:密码 / 用户:密码@IP:端口 / IP:端口，自动探测 socks5/http）或 outbound JSON 文件路径；直接粘贴 JSON 以 { 开头；回车/0 跳过这条: ' >&2
         prompt_read input || return 1
         input="$(printf '%s' "${input}" \
             | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
@@ -10741,9 +10967,14 @@ prompt_one_outbound() {
                 if [ -r "${input}" ]; then
                     file="${input}"
                 else
-                    printf '既不是节点链接/JSON，也读不到文件: %s。请重输（或回车跳过这条）。\n\n' \
-                        "${input}" >&2
-                    continue
+                    # 裸格式代理（无 scheme）：真连探测 socks5/http。
+                    # 失败不回显输入（内含密码）。
+                    file="${TMP_DIR}/prompt-outbound-$$-${PROMPT_OB_SEQ}.json"
+                    if ! parse_outbound_link "${input}" "${file}"; then
+                        printf '解析失败，请重输（或回车跳过这条）。\n\n' >&2
+                        continue
+                    fi
+                    suggested="${LINK_OUTBOUND_NAME}"
                 fi
                 ;;
         esac
@@ -10806,6 +11037,10 @@ prompt_outbounds_interactive() {
         if prompt_one_outbound; then
             local name="${PROMPT_OB_NAME}" file="${PROMPT_OB_FILE}"
             local otype="${PROMPT_OB_TYPE}" bindings=""
+            if ! outbound_preadd_check "${file}" "${name}"; then
+                ask_yes_no "再添加一条自定义出站？" n || break
+                continue
+            fi
             if ! bindings="$(prompt_bindings "${name}")"; then
                 log "已取消这条出站。"
                 bindings=""
@@ -10835,7 +11070,12 @@ apply_cli_install_defaults() {
     INSTALL_FEATURES_PRESET=0
     INSTALL_WARP_PRESET=0
     [ -n "${CLI_PORT}" ] && CFG_PORT="$(normalize_port "${CLI_PORT}")"
-    [ -n "${CLI_ANYTLS_PORT}" ] && CFG_ANYTLS_PORT="$(normalize_port "${CLI_ANYTLS_PORT}")"
+    if [ -n "${CLI_ANYTLS_PORT}" ]; then
+        case "$(printf '%s' "${CLI_ANYTLS_PORT}" | tr 'A-Z' 'a-z')" in
+            random) CFG_ANYTLS_PORT="" ;;
+            *) CFG_ANYTLS_PORT="$(normalize_port "${CLI_ANYTLS_PORT}")" ;;
+        esac
+    fi
     if [ "${CLI_NODE_NAME_PREFIX_SET}" -eq 1 ]; then
         CFG_NODE_NAME_PREFIX_SET=1
         if node_name_prefix_pure_separators "${CLI_NODE_NAME_PREFIX}"; then
@@ -10928,7 +11168,9 @@ prompt_port_value() {
         [ -n "${answer}" ] || answer="${default}"
         if [ -z "${answer}" ] || [ "${answer}" = "random" ]; then
             if [ "${allow_random}" = "1" ]; then
-                answer="$(pick_free_port 20000 59999 both)" || {
+                local random_proto="both"
+                case "${occ}" in tcp|udp|both) random_proto="${occ}" ;; esac
+                answer="$(pick_free_port 20000 59999 "${random_proto}")" || {
                     printf '随机端口多次冲突，请手动输入。\n'
                     continue
                 }
@@ -10990,9 +11232,17 @@ collect_install_ports() {
                 fi
             fi
         fi
+        if feature_enabled cdn && [ -z "${CFG_CDN_ORIGIN_PORT}" ] \
+            && [ -n "${CLI_CDN_ORIGIN_PORT}" ]; then
+            # 先定 CDN 回源显式值，AnyTLS 随机选端口时才能避开它。
+            CFG_CDN_ORIGIN_PORT="$(resolve_cdn_origin_port "${CLI_CDN_ORIGIN_PORT}" 2>/dev/null || printf '')"
+        fi
         if feature_enabled anytls; then
-            prompt_port_value "AnyTLS 独立端口" "${CFG_ANYTLS_PORT}" tcp 0 \
-                || return 1
+            if [ -z "${CFG_ANYTLS_PORT}" ]; then
+                CFG_ANYTLS_PORT="$(resolve_anytls_port_spec "")" || return 1
+            fi
+            prompt_port_value "AnyTLS 独立端口（默认随机高位，可自定）" \
+                "${CFG_ANYTLS_PORT}" tcp 1 || return 1
             CFG_ANYTLS_PORT="${PROMPT_PORT_VALUE}"
         fi
         if feature_enabled cdn; then
@@ -11241,7 +11491,7 @@ print_install_summary() {
     log "将安装 singbox-lite（全二进制），功能: ${CFG_FEATURES}"
     log "  节点名前缀: ${CFG_NODE_NAME_PREFIX:-（无）}"
     feature_enabled reality && log "  Reality: ${CFG_PORT}/TCP，SNI=${CFG_REALITY_TARGET}（用户输入）"
-    feature_enabled anytls && log "  AnyTLS: TCP ${CFG_ANYTLS_PORT} 独立端口，TLS SNI=${CFG_CAMO_DOMAIN}（伪装域名证书）"
+    feature_enabled anytls && log "  AnyTLS: TCP ${CFG_ANYTLS_PORT} 独立端口，TLS SNI=${CFG_CAMO_DOMAIN}（伪装域名证书；云安全组需放行 TCP ${CFG_ANYTLS_PORT}）"
     feature_enabled hy2 && log "  Hysteria2: UDP ${CFG_PORT}（正规证书，混淆 $(hy2_obfs_display)）"
     feature_enabled cdn && log "  CDN: ${CFG_CDN_DOMAIN} 橙云回源端口 ${CFG_CDN_ORIGIN_PORT}，客户端 ${CFG_CDN_PREFERRED_DOMAIN}:443"
     feature_enabled tunnel && log "  Tunnel: ${CFG_TUNNEL_DOMAIN}（隧道名 ${CFG_TUNNEL_NAME:-国家+公司名}，将装 cloudflared 并建隧道，客户端 ${CFG_CDN_PREFERRED_DOMAIN}:443）"
@@ -11525,8 +11775,11 @@ install_prevalidate_noninteractive() {
     CFG_PORT="${CLI_PORT:-$(input_value SINGBOX_PORT)}"
     [ -n "${CFG_PORT}" ] || CFG_PORT="$(input_value NODE_PORT)"
     [ -n "${CFG_PORT}" ] || CFG_PORT="${DEFAULT_PORT}"
-    CFG_ANYTLS_PORT="${CLI_ANYTLS_PORT:-$(input_value ANYTLS_PORT)}"
-    [ -n "${CFG_ANYTLS_PORT}" ] || CFG_ANYTLS_PORT="${DEFAULT_ANYTLS_PORT}"
+    local anytls_spec="${CLI_ANYTLS_PORT:-$(input_value ANYTLS_PORT)}"
+    case "$(printf '%s' "${anytls_spec}" | tr 'A-Z' 'a-z')" in
+        ''|random) CFG_ANYTLS_PORT="" ;;
+        *) CFG_ANYTLS_PORT="${anytls_spec}" ;;
+    esac
     CFG_SS_PORT="$(input_value SS_PORT)"
     CFG_CDN_ORIGIN_PORT=""
     if [ -n "${features}" ] && feature_enabled cdn; then
@@ -11536,14 +11789,29 @@ install_prevalidate_noninteractive() {
             *) CFG_CDN_ORIGIN_PORT="${origin_spec}" ;;
         esac
     fi
+    if [ -n "${features}" ] && feature_enabled anytls \
+        && [ -z "${CFG_ANYTLS_PORT}" ]; then
+        # 随机占位仅做端口模型校验，避开已知的脚本端口；
+        # 真正随机端口在 load_input 里查占用后生成。
+        CFG_ANYTLS_PORT=20000
+        while [ "${CFG_ANYTLS_PORT}" = "$(normalize_port "${CFG_PORT}")" ] \
+            || [ "${CFG_ANYTLS_PORT}" = "$(normalize_port "${CFG_CDN_ORIGIN_PORT}")" ] \
+            || [ "${CFG_ANYTLS_PORT}" = "$(normalize_port "${CFG_SS_PORT}")" ] \
+            || is_internal_port "${CFG_ANYTLS_PORT}"; do
+            CFG_ANYTLS_PORT=$((CFG_ANYTLS_PORT + 1))
+        done
+    fi
     if [ -n "${features}" ]; then
         local perr=""
         perr="$(port_model_error)" || problems+=("${perr}")
     else
         validate_port "${CFG_PORT}" \
             || problems+=("--port/SINGBOX_PORT 不合法: ${CFG_PORT}")
-        validate_port "${CFG_ANYTLS_PORT}" \
-            || problems+=("--anytls-port 不合法: ${CFG_ANYTLS_PORT}")
+        case "$(printf '%s' "${anytls_spec}" | tr 'A-Z' 'a-z')" in
+            ''|random) ;;
+            *) validate_port "${CFG_ANYTLS_PORT}" \
+                || problems+=("--anytls-port 不合法: ${CFG_ANYTLS_PORT}（应为 1-65535，或 random）") ;;
+        esac
     fi
     # WARP
     local warp_mode="${CLI_WARP_MODE:-$(input_value WARP_MODE)}"
@@ -12667,6 +12935,154 @@ test_one_node() {
     return 1
 }
 
+ip_region_lookup() {
+    # $1 出口 IP。输出国家/地区（尽力而为）；失败输出空，
+    # 不算测试失败。SINGBOX_LITE_NO_GEO=1 跳过查询。
+    [ "${SINGBOX_LITE_NO_GEO:-0}" = "1" ] && return 0
+    local region=""
+    region="$(curl -fsS --noproxy '*' --connect-timeout 3 --max-time 5 \
+        "https://ipapi.co/$1/country_name/" 2>/dev/null \
+        | tr -d '\r' | head -n 1 || true)"
+    case "${region}" in
+        ''|*[!A-Za-z\ \'-]*)
+            # 只接受纯文本地名，HTML/JSON/错误页一律丢弃
+            printf ''
+            ;;
+        *)
+            [ "${#region}" -le 60 ] && printf '%s' "${region}" || printf ''
+            ;;
+    esac
+}
+
+outbound_egress_ip() {
+    # $1 outbound JSON 文件。添加前真连测试：临时 sing-box 客户端
+    # 以该出站为 final 查出口 IP（复用 test-nodes 机制，凭据只进
+    # 0600 临时配置，超时有界）。输出出口 IP。
+    # 返回: 0 通 / 1 不通 / 2 无法测试（sing-box 二进制未就位且
+    # 类型不能用 curl 直测，如安装早期尚未下载二进制）。
+    local file="$1" otype bin=""
+    otype="$(jq -r '.type // ""' "${file}" 2>/dev/null || true)"
+    if [ -x "${BIN_PATH}" ]; then
+        bin="${BIN_PATH}"
+    else
+        bin="$(command -v sing-box 2>/dev/null || true)"
+    fi
+    if [ -z "${bin}" ]; then
+        # 无 sing-box 时 socks/http 可用 curl 直测，其余类型跳过
+        case "${otype}" in
+            socks|http)
+                local host port user pass
+                host="$(jq -r '.server // ""' "${file}")"
+                port="$(jq -r '.server_port // ""' "${file}")"
+                user="$(jq -r '.username // ""' "${file}")"
+                pass="$(jq -r '.password // ""' "${file}")"
+                curl_via_proxy_ip "${otype}" "${host}" "${port}" \
+                    "${user}" "${pass}"
+                return $?
+                ;;
+            *)
+                return 2
+                ;;
+        esac
+    fi
+    make_tmp
+    local dir port config ip="" saved_bin="${BIN_PATH}"
+    dir="$(mktemp -d "${TMP_DIR}/outbound-test.XXXXXX")" || return 1
+    chmod 700 "${dir}"
+    port="$(pick_free_port 20000 59999 tcp)" || { rm -rf "${dir}"; return 1; }
+    config="${dir}/client.json"
+    local dns_line="" resolver_part=""
+    if singbox_supports_modern_dns; then
+        dns_line='  "dns": { "servers": [ { "type": "local", "tag": "local" } ], "final": "local" },'
+        resolver_part=', "default_domain_resolver": "local"'
+    fi
+    # 出站对象改 tag=proxy、去掉 detour（临时配置里没有链式目标）；
+    # wireguard 按 endpoint 注入，与正式配置生成一致。
+    if [ "${otype}" = "wireguard" ]; then
+        {
+            printf '{\n  "log": { "level": "error" },\n'
+            [ -n "${dns_line}" ] && printf '%s\n' "${dns_line}"
+            printf '  "inbounds": [ { "type": "socks", "tag": "socks-in", "listen": "127.0.0.1", "listen_port": %s } ],\n' "${port}"
+            printf '  "outbounds": [ { "type": "direct", "tag": "direct" } ],\n'
+            printf '  "endpoints": [ '
+            jq -c '.tag = "proxy" | del(.detour)' "${file}"
+            printf ' ],\n  "route": { "final": "proxy"%s }\n}\n' "${resolver_part}"
+        } > "${config}"
+    else
+        {
+            printf '{\n  "log": { "level": "error" },\n'
+            [ -n "${dns_line}" ] && printf '%s\n' "${dns_line}"
+            printf '  "inbounds": [ { "type": "socks", "tag": "socks-in", "listen": "127.0.0.1", "listen_port": %s } ],\n' "${port}"
+            printf '  "outbounds": [ '
+            jq -c '.tag = "proxy" | del(.detour)' "${file}"
+            printf ' ],\n  "route": { "final": "proxy"%s }\n}\n' "${resolver_part}"
+        } > "${config}"
+    fi
+    chmod 600 "${config}"
+    BIN_PATH="${bin}"
+    ip="$(run_temp_singbox_client "${config}" "${port}" || true)"
+    BIN_PATH="${saved_bin}"
+    rm -rf "${dir}"
+    [ -n "${ip}" ] || return 1
+    printf '%s' "${ip}"
+}
+
+declare -A OUTBOUND_PREADD_TESTED=()
+outbound_preadd_check() {
+    # $1 outbound JSON 文件, $2 出站名。添加非 direct 出站保存前
+    # 真连测试：通则显示出口 IP/地区直接保存；不通时交互编号
+    # 询问 1 仍添加 / 2 取消（回车默认取消），非交互只提示不
+    # 阻止。同一文件本进程只测一次（安装流程多处调用不重复测）。
+    # 返回 0 继续添加 / 1 取消这条。输出不回显凭据。
+    [ "${SINGBOX_LITE_NO_OUTBOUND_TEST:-0}" = "1" ] && return 0
+    local file="$1" name="$2" hash="" ip="" rc=0 region=""
+    hash="$(sha256sum "${file}" 2>/dev/null | cut -d' ' -f1)"
+    if [ -n "${hash}" ] && [ -n "${OUTBOUND_PREADD_TESTED[${hash}]:-}" ]; then
+        return 0
+    fi
+    log "添加前真连测试出站 ${name}（查出口 IP）..."
+    ip="$(outbound_egress_ip "${file}")" || rc=$?
+    if [ "${rc}" -eq 0 ] && [ -n "${ip}" ]; then
+        region="$(ip_region_lookup "${ip}")"
+        log "✓ 出站 ${name} 真连测试通过：出口 IP ${ip}${region:+（${region}）}"
+        [ -n "${hash}" ] && OUTBOUND_PREADD_TESTED["${hash}"]=1
+        return 0
+    fi
+    if [ "${rc}" -eq 2 ]; then
+        log "出站 ${name} 暂未真连测试（sing-box 二进制尚未就位；装好后可用 singbox test-nodes 验证）。"
+        [ -n "${hash}" ] && OUTBOUND_PREADD_TESTED["${hash}"]=1
+        return 0
+    fi
+    if [ ! -t 0 ] || [ "${ASSUME_YES}" -eq 1 ]; then
+        warn "出站 ${name} 真连测试不通（连接/握手或出口查询失败）；非交互模式照常添加，装好后可用 singbox test-nodes 复查。"
+        [ -n "${hash}" ] && OUTBOUND_PREADD_TESTED["${hash}"]=1
+        return 0
+    fi
+    local answer=""
+    while :; do
+        printf '✗ 出站 %s 真连测试不通（连接/握手或出口查询失败）。\n\n  1) 仍添加\n\n  2) 取消这条出站（默认）\n\n选择（回车=2）: ' \
+            "${name}" >&2
+        if ! prompt_read answer; then
+            printf '已取消这条出站。\n\n' >&2
+            return 1
+        fi
+        answer="$(normalize_number "${answer}")"
+        case "${answer}" in
+            1)
+                [ -n "${hash}" ] && OUTBOUND_PREADD_TESTED["${hash}"]=1
+                return 0
+                ;;
+            2|'')
+                printf '已取消这条出站。\n\n' >&2
+                return 1
+                ;;
+            *)
+                printf '输入不合法，请选 1 或 2（回车=2）。\n\n' >&2
+                ;;
+        esac
+    done
+}
+
 test_nodes_run() {
     # 逐个测节点池每个绑定组合（含 v4/v6 变体与 CDN 优选域名）。
     [ -x "${BIN_PATH}" ] || die "找不到 sing-box 二进制 ${BIN_PATH}，无法自测。"
@@ -12850,8 +13266,10 @@ EOF
 }
 
 resolve_outbound_source() {
-    # $1: outbound JSON 文件路径或节点链接。输出可读的 JSON 文件路径；
-    # 链接解析到临时文件。失败 die（命令行路径）。
+    # $1: outbound JSON 文件路径、节点链接或裸格式代理
+    # （IP:端口:用户:密码 等）。输出可读的 JSON 文件路径；
+    # 链接/裸格式解析到临时文件。失败 die（命令行路径，
+    # 不回显输入，内含凭据）。
     case "$1" in
         *://*)
             make_tmp
@@ -12860,8 +13278,16 @@ resolve_outbound_source() {
                 || die "节点链接解析失败，已取消。"
             printf '%s' "${out}" ;;
         *)
-            [ -r "$1" ] || die "读不到文件: $1"
-            printf '%s' "$1" ;;
+            if [ -r "$1" ]; then
+                printf '%s' "$1"
+            else
+                make_tmp
+                local out="${TMP_DIR}/link-outbound-$$.json"
+                parse_outbound_link "$1" "${out}" \
+                    || die "出站来源解析失败（不是可读文件、节点链接或裸格式代理），已取消。"
+                printf '%s' "${out}"
+            fi
+            ;;
     esac
 }
 
@@ -12869,7 +13295,7 @@ cmd_add_outbound() {
     require_installed
     local name="${1:-}" file="${2:-}" bindings="" bindings_given=0
     [ -n "${name}" ] && [ -n "${file}" ] \
-        || die "用法: $0 add-outbound <name> <outbound.json|节点链接> [--bind reality,anytls|all|none]（新出站不带 --bind 时交互终端问绑定（回车不绑仅存储）、非交互/--yes 默认仅存储；覆盖已有出站不带 --bind = 保留原绑定；--bind none 清空）"
+        || die "用法: $0 add-outbound <name> <outbound.json|节点链接|裸格式代理 IP:端口:用户:密码> [--bind reality,anytls|all|none]（添加前真连测试出口；新出站不带 --bind 时交互终端问绑定（回车不绑仅存储）、非交互/--yes 默认仅存储；覆盖已有出站不带 --bind = 保留原绑定；--bind none 清空）"
     validate_outbound_name "${name}" \
         || die "出站名字不合法: ${name}（1-32 位字母/数字/连字符/下划线，不能是 direct）。"
     local exists=0
@@ -12878,6 +13304,7 @@ cmd_add_outbound() {
     local otype
     otype="$(validate_outbound_json "${file}")" \
         || die "出站 ${name} 校验失败，已取消添加。"
+    outbound_preadd_check "${file}" "${name}" || return 1
     # 绑定来源：第三参数 > --bind > 交互询问（仅新出站）> 默认。
     # 覆盖已有出站时默认保留原绑定（与 edit 一致），不擅自清；
     # 显式 --bind none 才清空。调整时已禁用协议旧绑定合并保留。
@@ -13313,7 +13740,9 @@ purge_feature_state() {
             CFG_REALITY_PRIVATE_KEY=""; CFG_REALITY_PUBLIC_KEY=""
             CFG_REALITY_SHORT_ID="" ;;
         anytls)
-            CFG_ANYTLS_PORT="${DEFAULT_ANYTLS_PORT}"
+            # 真删除不保留旧端口：重新添加时默认随机高位，
+            # 显式给端口才用给定值。
+            CFG_ANYTLS_PORT=""
             CFG_ANYTLS_PADDING="" ;;
         hy2)
             CFG_HY2_OBFS=1; CFG_HY2_OBFS_PASSWORD=""
@@ -13570,10 +13999,38 @@ cmd_enable() {
         [ "${feature}" = "tunnel" ] && ensure_tunnel_name
     fi
     if [ "${feature}" = "anytls" ]; then
+        # 新加 AnyTLS 不沿用已删除/存量残留端口：显式给端口
+        # 用给定值（含 8443），未给默认随机高位；交互回车
+        # 即用随机候选，也可自定或输入 random 重抽。
         local anytls_spec="${CLI_ANYTLS_PORT:-$(input_value ANYTLS_PORT)}"
-        [ -n "${anytls_spec}" ] && CFG_ANYTLS_PORT="$(normalize_port "${anytls_spec}")"
-        validate_port "${CFG_ANYTLS_PORT}" \
-            || die "AnyTLS 端口不合法: ${CFG_ANYTLS_PORT}"
+        case "$(printf '%s' "${anytls_spec}" | tr 'A-Z' 'a-z')" in
+            '')
+                if [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ]; then
+                    while :; do
+                        CFG_ANYTLS_PORT="$(resolve_anytls_port_spec "")" \
+                            || die "AnyTLS 随机端口生成失败，请用 --anytls-port 手动指定。"
+                        prompt_port_value "AnyTLS 独立端口（默认随机高位，可自定）" \
+                            "${CFG_ANYTLS_PORT}" tcp 1 || return 1
+                        CFG_ANYTLS_PORT="${PROMPT_PORT_VALUE}"
+                        local anytls_merr=""
+                        if anytls_merr="$(port_model_error)"; then
+                            break
+                        fi
+                        printf '%s 请换一个 AnyTLS 端口。\n' "${anytls_merr}"
+                    done
+                else
+                    CFG_ANYTLS_PORT="$(resolve_anytls_port_spec "")" \
+                        || die "AnyTLS 随机端口生成失败，请用 --anytls-port 手动指定。"
+                    log "AnyTLS 端口随机生成: ${CFG_ANYTLS_PORT}/TCP（云安全组需放行 TCP ${CFG_ANYTLS_PORT}）。"
+                fi ;;
+            random)
+                CFG_ANYTLS_PORT="$(resolve_anytls_port_spec "random")" \
+                    || die "AnyTLS 随机端口生成失败，请用 --anytls-port 手动指定。"
+                log "AnyTLS 端口随机生成: ${CFG_ANYTLS_PORT}/TCP（云安全组需放行 TCP ${CFG_ANYTLS_PORT}）。" ;;
+            *)
+                CFG_ANYTLS_PORT="$(resolve_anytls_port_spec "${anytls_spec}")" \
+                    || die "AnyTLS 端口不合法: ${anytls_spec}（应为 1-65535，或 random）" ;;
+        esac
     fi
     if [ "${feature}" = "cdn" ]; then
         local cdn_origin_spec="${CLI_CDN_ORIGIN_PORT:-$(input_value CDN_ORIGIN_PORT)}"
@@ -13643,8 +14100,8 @@ cmd_enable() {
     local detail=""
     case "${feature}" in
         reality) detail="Reality ${CFG_PORT}/TCP，SNI=${CFG_REALITY_TARGET}" ;;
-        anytls) detail="AnyTLS ${CFG_ANYTLS_PORT}/TCP，TLS SNI=${CFG_CAMO_DOMAIN}" ;;
-        hy2) detail="Hysteria2 ${CFG_PORT}/UDP，TLS SNI=${CFG_CAMO_DOMAIN}，混淆 $(hy2_obfs_display)$( [ "$(hy2_obfs_display)" = "gecko" ] && printf '（客户端需 sing-box 1.14+/mihomo 1.19.26+/hysteria 2.9.2+）' )" ;;
+        anytls) detail="AnyTLS ${CFG_ANYTLS_PORT}/TCP，TLS SNI=${CFG_CAMO_DOMAIN}，云安全组需放行 TCP ${CFG_ANYTLS_PORT}" ;;
+        hy2) detail="Hysteria2 ${CFG_PORT}/UDP，TLS SNI=${CFG_CAMO_DOMAIN}，混淆 $(hy2_obfs_display)$( [ "$(hy2_obfs_display)" = "gecko" ] && printf '（客户端需 sing-box 1.14+/mihomo 1.19.34+/hysteria 2.9.2+）' )" ;;
         cdn) detail="CDN ${CFG_CDN_DOMAIN} 橙云回源 ${CFG_CDN_ORIGIN_PORT}/TCP，客户端 ${CFG_CDN_PREFERRED_DOMAIN}:443，zone SSL 确保 Full Strict" ;;
         tunnel) detail="Tunnel ${CFG_TUNNEL_DOMAIN}（隧道名 ${CFG_TUNNEL_NAME}，装 cloudflared 并建隧道，客户端 ${CFG_CDN_PREFERRED_DOMAIN}:443）" ;;
         ss2022) detail="SS2022 ${CFG_SS_PORT}/TCP+UDP" ;;
@@ -13959,9 +14416,15 @@ cmd_set_anytls_port() {
     require_installed
     feature_enabled anytls || die "anytls 功能未启用。先 $0 enable anytls。"
     local new_port="${1:-}"
-    [ -n "${new_port}" ] || die "用法: $0 set-anytls-port <端口>（默认 ${DEFAULT_ANYTLS_PORT}）"
-    validate_port "${new_port}" || die "端口不合法: ${new_port}"
-    new_port="$(normalize_port "${new_port}")"
+    [ -n "${new_port}" ] || die "用法: $0 set-anytls-port <端口|random>（新装/新加默认随机高位 20000-59999）"
+    case "$(printf '%s' "${new_port}" | tr 'A-Z' 'a-z')" in
+        random)
+            new_port="$(resolve_anytls_port_spec "random")" \
+                || die "AnyTLS 随机端口生成失败，请手动指定端口。" ;;
+        *)
+            validate_port "${new_port}" || die "端口不合法: ${new_port}（应为 1-65535，或 random）"
+            new_port="$(normalize_port "${new_port}")" ;;
+    esac
     [ "${new_port}" != "${CFG_ANYTLS_PORT}" ] \
         || { log "当前 AnyTLS 端口已经是 ${new_port}。"; return 0; }
     local old_port="${CFG_ANYTLS_PORT}" err=""
@@ -13972,12 +14435,12 @@ cmd_set_anytls_port() {
     fi
     CFG_ANYTLS_PORT="${old_port}"
     check_port_free "${new_port}" tcp "AnyTLS 入站"
-    confirm "确认把 AnyTLS 端口从 ${old_port} 改为 ${new_port}？（客户端须重新导入；防火墙差量同步）" || return 1
+    confirm "确认把 AnyTLS 端口从 ${old_port} 改为 ${new_port}？（节点链接变化，客户端须重新导入；云安全组需放行新端口 TCP ${new_port}；防火墙差量同步）" || return 1
     begin_change
     install_traps
     CFG_ANYTLS_PORT="${new_port}"
     finish_change
-    log "AnyTLS 端口已改为 ${CFG_ANYTLS_PORT}。"
+    log "AnyTLS 端口已改为 ${CFG_ANYTLS_PORT}，节点链接已变化，请重新导入 AnyTLS 节点，并确认云安全组已放行 TCP ${CFG_ANYTLS_PORT}。"
     print_client_info
     firewall_reminder
 }
@@ -14001,7 +14464,7 @@ cmd_set_hy2_obfs() {
     fi
     local note="切换混淆类型后 Hy2 节点链接变化，客户端须重新导入。"
     if [ "${target}" = "gecko" ]; then
-        note="${note} gecko 客户端需 sing-box 1.14+ / mihomo 1.19.26+ / hysteria 2.9.2+，老客户端可能丢节点。"
+        note="${note} gecko 客户端需 sing-box 1.14+ / mihomo 1.19.34+ / hysteria 2.9.2+，老客户端可能丢节点；v2rayNG 旧版导入可能握手失败，可换客户端或改用 salamander。"
     fi
     confirm "确认把 Hy2 混淆从 ${cur} 改为 ${target}？（${note}）" || return 1
     begin_change
@@ -14209,15 +14672,15 @@ cmd_reset_credentials() {
     fi
     local scope_note=""
     if [ -n "${outbound}" ]; then
-        scope_note="只重置出站 ${outbound} 的凭据，不轮换 Reality 密钥对/Hy2 混淆密码/SS2022 服务器 PSK（共享轮换请不带出站名运行）"
+        scope_note="只重置出站 ${outbound} 的凭据，不轮换 Reality 密钥对/Hy2 混淆密码/SS2022 服务器 PSK（共享轮换请不带出站名运行；AnyTLS 填充方案随重置一并轮换，服务端下发、链接不变）"
     elif [ "${target}" = "cdn-path" ]; then
         scope_note="只换 CDN 秘密路径并同步 Origin/Cache 规则"
     elif [ "${target}" = "tunnel-path" ]; then
         scope_note="只换 Tunnel 秘密路径（sing-box 入站与隧道 ingress 路径分流同步）"
     else
-        scope_note="重置全部出站凭据，并连带轮换共享密钥（Reality 密钥对/short_id、Hy2 混淆密码、SS2022 服务器 PSK，按目标范围）"
+        scope_note="重置全部出站凭据，并连带轮换共享密钥（Reality 密钥对/short_id、Hy2 混淆密码、SS2022 服务器 PSK、AnyTLS 填充方案，按目标范围）"
     fi
-    confirm "确认重置凭据（${target}${outbound:+，出站 ${outbound}}）？${scope_note}。旧链接立即失效，须重新导入。" || return 1
+    confirm_numbered "确认重置凭据（${target}${outbound:+，出站 ${outbound}}）？${scope_note}。端口、域名、证书、出站绑定、节点名不变，只换凭据；节点链接将变化、须重新导入，旧链接重启后立即失效。" || return 1
     begin_change
     install_traps
     if [ "${target}" = "cdn-path" ]; then
@@ -14250,6 +14713,18 @@ cmd_reset_credentials() {
         for name in ${names}; do
             reset_credential_fields "${name}" "${target}"
         done
+        # AnyTLS 填充方案随密码重置一并轮换（服务端 in-band 下发，
+        # 客户端链接不变；单出站重置也换，不影响其它出站链接）。
+        if { [ "${target}" = "all" ] || [ "${target}" = "anytls" ]; } \
+            && feature_enabled anytls; then
+            local old_padding="${CFG_ANYTLS_PADDING}" tries=0
+            CFG_ANYTLS_PADDING="$(random_anytls_padding)"
+            while [ "${CFG_ANYTLS_PADDING}" = "${old_padding}" ] \
+                && [ "${tries}" -lt 5 ]; do
+                CFG_ANYTLS_PADDING="$(random_anytls_padding)"
+                tries=$((tries + 1))
+            done
+        fi
         # 共享密钥轮换只在不指定出站时：指定单出站不连带
         # 让其它出站的 Reality/Hy2/SS2022 节点一起失效。
         if [ -z "${outbound}" ]; then
@@ -16214,7 +16689,12 @@ auto_check_updates() {
 menu_protocol_label() {
     case "$1" in
         reality) printf 'reality（主端口 %s/TCP）' "${CFG_PORT}" ;;
-        anytls) printf 'anytls（独立端口 %s/TCP）' "${CFG_ANYTLS_PORT}" ;;
+        anytls)
+            if feature_enabled anytls; then
+                printf 'anytls（独立端口 %s/TCP）' "${CFG_ANYTLS_PORT}"
+            else
+                printf 'anytls（独立端口 随机高位/TCP）'
+            fi ;;
         hy2) printf 'hy2（主端口 %s/UDP）' "${CFG_PORT}" ;;
         cdn) printf 'cdn（回源端口 %s/TCP，客户端 %s:443）' \
             "${CFG_CDN_ORIGIN_PORT:-随机}" "${CFG_CDN_PREFERRED_DOMAIN}" ;;
@@ -16394,9 +16874,11 @@ EOF
 
   0) 返回
 
-  添加/编辑可输入节点链接（ss/socks/http/vless/vmess/trojan/hy2/tuic/anytls）
+  添加/编辑可输入节点链接（ss/socks/http/vless/vmess/trojan/hy2/tuic/anytls）、
 
-  或 outbound JSON 文件路径 / 直接粘贴 JSON。
+  裸格式代理（IP:端口:用户:密码 等，自动探测 socks5/http）
+
+  或 outbound JSON 文件路径 / 直接粘贴 JSON。添加前会真连测试出口。
 
   direct 始终绑全部协议；中转出站添加时可回车不绑定（仅存储），改绑定回车/none 清空。
 
@@ -16458,7 +16940,7 @@ EOF
                 ;;
             3)
                 printf '  1) 改主端口（当前 %s）\n\n  2) 改 AnyTLS 端口（当前 %s）\n\n  0) 返回\n\n选择: ' \
-                    "${CFG_PORT}" "${CFG_ANYTLS_PORT}"
+                    "${CFG_PORT}" "${CFG_ANYTLS_PORT:-未启用}"
                 prompt_read answer || continue
                 if [ "${answer}" = "1" ]; then
                     printf '新主端口（0 返回）: '
@@ -16466,10 +16948,11 @@ EOF
                     [ -n "${answer}" ] && [ "${answer}" != "0" ] \
                         && menu_run cmd_set_port "${answer}"
                 elif [ "${answer}" = "2" ]; then
-                    printf '新 AnyTLS 端口（0 返回）: '
+                    printf '新 AnyTLS 端口（回车随机高位，可自定，0 返回）: '
                     prompt_read answer || continue
-                    [ -n "${answer}" ] && [ "${answer}" != "0" ] \
-                        && menu_run cmd_set_anytls_port "${answer}"
+                    if [ "${answer}" != "0" ]; then
+                        menu_run cmd_set_anytls_port "${answer:-random}"
+                    fi
                 fi
                 ;;
             4)
@@ -16535,26 +17018,36 @@ EOF
                 ;;
             7) menu_run cmd_set_token ;;
             8)
-                printf '重置范围:\n\n  1) reality\n\n  2) anytls\n\n  3) hy2\n\n  4) cdn\n\n  5) tunnel\n\n  6) ss2022\n\n  7) cdn-path\n\n  8) tunnel-path\n\n  9) all（默认）\n\n  0) 返回\n\n选择（回车=9）: '
-                prompt_read answer || continue
-                case "${answer}" in
-                    1) answer="reality" ;; 2) answer="anytls" ;;
-                    3) answer="hy2" ;; 4) answer="cdn" ;;
-                    5) answer="tunnel" ;; 6) answer="ss2022" ;;
-                    7) answer="cdn-path" ;; 8) answer="tunnel-path" ;;
-                    9|'') answer="all" ;;
-                esac
-                if [ "${answer}" != "0" ]; then
-                    local reset_ob=""
-                    if [ "${answer:-all}" != "cdn-path" ] && [ "${answer:-all}" != "tunnel-path" ]; then
-                        printf '出站名（回车 = 全部出站 + 共享密钥轮换；填名 = 只重置该出站）: '
-                        prompt_read reset_ob || continue
-                    fi
-                    if [ -n "${reset_ob}" ]; then
-                        menu_run cmd_reset_credentials "${answer:-all}" "${reset_ob}"
+                # 只列已启用协议（编号选择，少打字）+ 秘密路径
+                # （对应功能启用时）+ 全部重置；回车默认全部。
+                local reset_opts=() reset_proto reset_i
+                for reset_proto in ${PROTOCOL_FEATURES}; do
+                    feature_enabled "${reset_proto}" \
+                        && reset_opts+=("${reset_proto}")
+                done
+                feature_enabled cdn && reset_opts+=("cdn-path")
+                feature_enabled tunnel && reset_opts+=("tunnel-path")
+                reset_opts+=("all")
+                printf '重置凭据（只换凭据，端口/域名/绑定/节点名不变；链接变化须重新导入）:\n\n'
+                for reset_i in "${!reset_opts[@]}"; do
+                    if [ "${reset_opts[${reset_i}]}" = "all" ]; then
+                        printf '  %d) all（全部重置，默认）\n\n' "$((reset_i + 1))"
                     else
-                        menu_run cmd_reset_credentials "${answer:-all}"
+                        printf '  %d) %s\n\n' "$((reset_i + 1))" "${reset_opts[${reset_i}]}"
                     fi
+                done
+                printf '  0) 返回\n\n选择（回车=%d）: ' "${#reset_opts[@]}"
+                prompt_read answer || continue
+                answer="$(normalize_number "${answer}")"
+                [ -n "${answer}" ] || answer="${#reset_opts[@]}"
+                if [ "${answer}" = "0" ]; then
+                    continue
+                elif [ "${answer}" -ge 1 ] 2>/dev/null \
+                    && [ "${answer}" -le "${#reset_opts[@]}" ]; then
+                    menu_run cmd_reset_credentials \
+                        "${reset_opts[$((10#${answer} - 1))]}"
+                else
+                    printf '输入不合法，请选 1-%d 或 0。\n\n' "${#reset_opts[@]}"
                 fi
                 ;;
             9) menu_set_node_name_prefix || true ;;
@@ -16564,7 +17057,7 @@ EOF
                     printf 'Hy2 未启用，先在增删协议里添加。\n\n'
                     continue
                 fi
-                printf 'Hy2 混淆类型（当前 %s）:\n\n  1) gecko（客户端需 sing-box 1.14+ / mihomo 1.19.26+ / hysteria 2.9.2+，老客户端可能丢节点）\n\n  2) salamander（兼容面最广）\n\n  3) 关闭混淆\n\n  0) 返回\n\n选择: ' \
+                printf 'Hy2 混淆类型（当前 %s）:\n\n  1) gecko（客户端需 sing-box 1.14+ / mihomo 1.19.34+ / hysteria 2.9.2+，老客户端可能丢节点）\n\n  2) salamander（兼容面最广）\n\n  3) 关闭混淆\n\n  0) 返回\n\n选择: ' \
                     "$(hy2_obfs_display)"
                 prompt_read answer || continue
                 case "$(normalize_number "${answer}")" in
@@ -16678,7 +17171,7 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
 用法:
   singbox                               交互菜单（三态判断；已安装第一项查看现有节点，运行后自动检查更新）
   ./install.sh install [--with reality,anytls,hy2,cdn,tunnel,ss2022] [--port 主端口]
-                       [--anytls-port 端口] [--cdn-origin-port 端口|random]
+                       [--anytls-port 端口|random] [--cdn-origin-port 端口|random]
                        [--outbound name=file:reality,anytls]
                        [--node-name-prefix 前缀|none]
                        [--warp free|off --warp-domains 域名列表] [--yes]
@@ -16711,11 +17204,15 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
                                         默认普通卸载（保留证书备份）；--full 全量卸载连证书备份/acme 数据一起删；
                                         --delete-dns 按保留域名标记清 DNS/规则/SSL（旧版本禁用保留的域名仍有效），
                                         Token 失效时降级只清本地并列手动清理清单
-  ./install.sh enable <功能> [--bind 出站名列表|none] [--yes]
+  ./install.sh enable <功能> [--bind 出站名列表|none] [--anytls-port 端口|random] [--yes]
+                                        新加 AnyTLS 未给端口默认随机高位 20000-59999
   ./install.sh disable <功能>[,<功能>...] [--yes]
                                         真删除：配置/凭据/绑定/节点全清、无反悔（delete 同效）；
                                         可多选逗号分隔一次删多个，不能删光全部协议
-  ./install.sh add-outbound <name> <文件|节点链接> [--bind reality,anytls|all|none] [--yes]
+  ./install.sh add-outbound <name> <文件|节点链接|裸格式代理> [--bind reality,anytls|all|none] [--yes]
+                                        裸格式: IP:端口:用户:密码 / 用户:密码@IP:端口 / IP:端口
+                                        （自动探测 socks5/http）；添加前真连测试出口 IP/地区，
+                                        不通时交互询问仍添加/取消，非交互只提示不阻止
                                         新出站不带 --bind 时交互问绑定（回车不绑）、--yes 默认仅存储；覆盖已有不带 --bind 保留原绑定
   ./install.sh edit-outbound <name> <文件|节点链接> [--bind ...|none] [--yes]
                                         不带 --bind 保留原绑定；--bind none 清空
@@ -16731,7 +17228,9 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
                                         出站 tag/入站用户名/节点名同步新名；重名拒绝
   ./install.sh remove-outbound <name> [--yes]
   ./install.sh set-port <主端口> [--yes]
-  ./install.sh set-anytls-port <端口> [--yes]   默认 ${DEFAULT_ANYTLS_PORT}
+  ./install.sh set-anytls-port <端口|random> [--yes]
+                                        改 AnyTLS 端口（random=随机高位；改后须重新导入，
+                                        云安全组需放行新端口）
   ./install.sh set-hy2-obfs <gecko|salamander|off> [--yes]
                                         Hy2 混淆类型（新装默认 gecko，存量保持
                                         原类型不迁移；切换后链接变化须重新导入）
@@ -16741,6 +17240,8 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
   ./install.sh set-domain <camo|cdn|tunnel> <前缀> [主域名] [--yes]
   ./install.sh set-token [--yes]        更换 CF Token（验证通过才替换）
   ./install.sh reset-credentials [协议|cdn-path|tunnel-path|all] [出站名] [--yes]
+                                        只换凭据（端口/域名/绑定/节点名不变），链接变化须重新导入、
+                                        旧链接重启后立即失效；AnyTLS 填充随重置轮换
                                         带出站名只重置该出站凭据；不带才连带轮换共享密钥
                                         （Reality 密钥对/Hy2 混淆/SS2022 服务器 PSK）
   ./install.sh warp enable [--domains *.example.com,...] [--yes]
@@ -16760,7 +17261,7 @@ direct 始终绑全部协议；中转出站可绑定任意条入站协议，也�
   CAMO_PREFIX / CDN_PREFIX / TUNNEL_PREFIX（只输前缀；或 CAMO_DOMAIN/CDN_DOMAIN/TUNNEL_DOMAIN 完整域名；
                         CAMO_PREFIX 不给则默认伪装公司名首词小写；CDN/Tunnel 前缀不给则随机生成；
                         TUNNEL_ZONE_NAME 隧道主域名（默认同伪装/主域名）；TUNNEL_NAME 隧道名（默认国家+VPS公司名））
-  FEATURES / SINGBOX_PORT / ANYTLS_PORT / CDN_ORIGIN_PORT / CDN_PREFERRED_DOMAIN
+  FEATURES / SINGBOX_PORT / ANYTLS_PORT（未给或 random=随机高位 20000-59999）/ CDN_ORIGIN_PORT / CDN_PREFERRED_DOMAIN
   REALITY_DOMAIN / PUBLIC_IPV4 / PUBLIC_IPV6
   NODE_NAME_PREFIX（未给则安装时自动生成国家-公司名首词；none = 无前缀）
   SS_PORT / SS_ALLOW_IP / HY2_OBFS（默认 1）/ HY2_OBFS_TYPE（gecko 默认/salamander）/ ACME_EMAIL / FIREWALL_AUTO
