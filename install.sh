@@ -41,7 +41,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.8.13"
+SCRIPT_VERSION="2.8.14"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -13101,7 +13101,11 @@ doctor_yellow_cloud_one() {
 
 doctor_yellow_cloud() {
     if ! needs_cf_cert; then
-        doctor_report pass "黄云状态" "无域名功能，不需要"
+        if feature_enabled tunnel; then
+            doctor_report pass "黄云状态" "仅启用 Tunnel（黄云状态见下方 Tunnel 项）"
+        else
+            doctor_report pass "黄云状态" "无域名功能，不需要"
+        fi
         return 0
     fi
     if [ -z "${CFG_TOKEN}" ]; then
@@ -13698,9 +13702,13 @@ outbound_egress_ip() {
     fi
     make_tmp
     local dir port config ip="" saved_bin="${BIN_PATH}"
-    dir="$(mktemp -d "${TMP_DIR}/outbound-test.XXXXXX")" || return 1
+    # 先切到实际找到的二进制，版本检测（modern dns）才读对版本
+    BIN_PATH="${bin}"
+    dir="$(mktemp -d "${TMP_DIR}/outbound-test.XXXXXX")" \
+        || { BIN_PATH="${saved_bin}"; return 1; }
     chmod 700 "${dir}"
-    port="$(pick_free_port "${RANDOM_PORT_MIN}" "${RANDOM_PORT_MAX}" tcp)" || { rm -rf "${dir}"; return 1; }
+    port="$(pick_free_port "${RANDOM_PORT_MIN}" "${RANDOM_PORT_MAX}" tcp)" \
+        || { BIN_PATH="${saved_bin}"; rm -rf "${dir}"; return 1; }
     config="${dir}/client.json"
     local dns_line="" resolver_part=""
     if singbox_supports_modern_dns; then
@@ -13730,7 +13738,6 @@ outbound_egress_ip() {
         } > "${config}"
     fi
     chmod 600 "${config}"
-    BIN_PATH="${bin}"
     ip="$(run_temp_singbox_client "${config}" "${port}" || true)"
     BIN_PATH="${saved_bin}"
     rm -rf "${dir}"
@@ -14258,10 +14265,18 @@ ensure_cf_for_feature() {
             CFG_CAMO_ZONE="${CFG_ZONE}"
         fi
     fi
-    [ -n "${CFG_TOKEN}" ] && [ -n "${CFG_ZONE}" ] \
+    [ -n "${CFG_TOKEN}" ] \
         || die "启用 ${feature} 需要 Cloudflare 域名，请提供 CLOUDFLARE_TOKEN 与 ZONE_NAME，或在交互终端运行。"
     cf_verify_token || die "Cloudflare Token 验证失败：可能无效/过期，或缺 Zone Read 权限。"
     cf_list_zones >/dev/null || die "列出 Cloudflare 域名失败：Token 可能缺 Zone Read 权限。"
+    if [ -z "${CFG_ZONE}" ] && [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ]; then
+        # Token 已存但 zone 被清（如删 camo 后）：交互补选主域名
+        CFG_ZONE="$(choose_zone "")" \
+            || die "已取消，未做改动。"
+        [ -n "${CFG_CAMO_ZONE}" ] || CFG_CAMO_ZONE="${CFG_ZONE}"
+    fi
+    [ -n "${CFG_ZONE}" ] \
+        || die "启用 ${feature} 需要 Cloudflare 域名，请提供 CLOUDFLARE_TOKEN 与 ZONE_NAME，或在交互终端运行。"
     CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
     local need_origin=0
     [ "${feature}" = "cdn" ] && need_origin=1

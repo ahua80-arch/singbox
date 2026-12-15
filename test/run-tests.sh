@@ -4002,10 +4002,10 @@ if grep -q '无公网 IP 记录，跳过' <<< "${P3_TN_OUT}" \
     ok "P3 test-nodes无公网IP跳过不测127"
 else bad "P3 test-nodes无IP: ${P3_TN_OUT}"; fi
 # README/菜单同步静态检查
-for pat in '4) 健康自检（doctor）' '5) 节点连通性自测' '6) 查看日志' \
-           '只出链接' '注册在二进制就位后' '主端口(默认 443)' \
-           '已存中转可在修改菜单出站管理改名' \
-           '入口机可启用' '80 跳转' 'DDNS/续期定时器'; do
+for pat in '健康自检（doctor）' '节点连通性自测' '查看日志' \
+           'show yaml' '注册失败不阻断' '主端口（默认 443）' \
+           '已存中转可在出站管理改名' \
+           '中转机同样全功能安装' '80 跳转' 'DDNS：定时器每 5 分钟'; do
     grep -qF "${pat}" "${SCRIPT_DIR}/README.md" \
         && ok "P3 README同步: ${pat}" || bad "P3 README缺: ${pat}"
 done
@@ -4136,9 +4136,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.8.13"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.8.13' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.8.13" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.8.14"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.8.14' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.8.14" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -8245,7 +8245,7 @@ else bad "v2.8.6 实际端口显示: summary=${V286_SUMMARY} status=${V286_STATU
 # README：精简后保留必备内容，新增抗封锁设计；
 # 正常说明默认随机/自定/存量不迁移/改端口重新导入，
 # 不写默认随机高位的原因解释
-if grep -q '当前版本 v2.8.13' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.14' "${SCRIPT_DIR}/README.md" \
     && grep -q 'AnyTLS 端口 TCP（默认随机 20000–59999）' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量 AnyTLS 端口不迁移' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量 AnyTLS 端口不迁移' "${SCRIPT_DIR}/README.md" \
@@ -8482,7 +8482,7 @@ CFG_CDN_DOMAIN="${V287_SAVED_CDN_DOMAIN}"
 CFG_CDN_ORIGIN_PORT="${V287_SAVED_CDN_ORIGIN}"
 CFG_FEATURES="reality,anytls,hy2,cdn,camo"; write_env_file
 # README 同步两项新功能且保持精简/抗封锁节不动
-if grep -q '当前版本 v2.8.13' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.14' "${SCRIPT_DIR}/README.md" \
     && grep -q '裸格式代理' "${SCRIPT_DIR}/README.md" \
     && grep -q 'IP:端口:用户:密码' "${SCRIPT_DIR}/README.md" \
     && grep -q '自动探测 socks5/http' "${SCRIPT_DIR}/README.md" \
@@ -9075,6 +9075,50 @@ if ! awk '/^test_nodes_run\(\)/,/^}/' "${SCRIPT_DIR}/install.sh" | grep -q 'nnam
     && ! grep -q 'CFG_HY2_OBFS_PASSWORD="$(openssl rand -base64' "${SCRIPT_DIR}/install.sh"; then
     ok "v2.8.13 死代码删除+混淆密码统一gen_password"
 else bad "v2.8.13 死代码/密码统一"; fi
+
+# ---- v2.8.14 三处边界：zone补选/版本检测时序/doctor文案 ----
+reset_cfg
+V2814_OUT="$(script -qec "/bin/bash -c '
+source \"${SCRIPT_DIR}/install.sh\"
+ASSUME_YES=0; CFG_TOKEN=dummy-token; CFG_ZONE=\"\"; CFG_CAMO_ZONE=\"\"
+cf_verify_token() { return 0; }
+cf_list_zones() { CF_ZONES_JSON=\"[]\"; printf \"[]\"; }
+choose_zone() { printf \"example.com\"; }
+cf_zone_id_for() { printf \"id-%s\" \"\$1\"; }
+cf_probe_zone() { return 0; }
+CF_OPTIONAL_MISSING=\"\"
+ensure_cf_for_feature anytls
+printf \"ZONE=%s CAMO=%s\" \"\${CFG_ZONE}\" \"\${CFG_CAMO_ZONE}\"
+'" /dev/null 2>&1)"
+if grep -q 'ZONE=example.com CAMO=example.com' <<< "${V2814_OUT}"; then
+    ok "v2.8.14 Token已存zone为空时交互补选主域名"
+else bad "v2.8.14 zone补选: ${V2814_OUT}"; fi
+reset_cfg
+mkdir -p "${TMP}/v2814bin"
+printf '#!/bin/sh\nexit 0\n' > "${TMP}/v2814bin/sing-box"
+chmod +x "${TMP}/v2814bin/sing-box"
+printf '{"type":"socks","server":"127.0.0.1","server_port":1080}' \
+    > "${TMP}/v2814-out.json"
+V2814_SEEN=""
+V2814_IP="$( PATH="${TMP}/v2814bin:${PATH}"; BIN_PATH="/nonexistent/sing-box"
+  singbox_supports_modern_dns() { printf '%s' "${BIN_PATH}" > "${TMP}/v2814-seen"; return 0; }
+  run_temp_singbox_client() { printf '1.2.3.4'; }
+  outbound_egress_ip "${TMP}/v2814-out.json"
+  printf '|%s' "${BIN_PATH}" )"
+if [ "${V2814_IP}" = "1.2.3.4|/nonexistent/sing-box" ] \
+    && [ "$(cat "${TMP}/v2814-seen")" = "${TMP}/v2814bin/sing-box" ]; then
+    ok "v2.8.14 outbound版本检测读回退二进制且还原BIN_PATH"
+else bad "v2.8.14 版本时序: ip=${V2814_IP} seen=$(cat "${TMP}/v2814-seen" 2>/dev/null)"; fi
+reset_cfg
+CFG_FEATURES="reality,tunnel"
+V2814_DOC="$(doctor_yellow_cloud 2>&1)"
+CFG_FEATURES="reality"
+V2814_DOC2="$(doctor_yellow_cloud 2>&1)"
+if grep -q '仅启用 Tunnel（黄云状态见下方 Tunnel 项）' <<< "${V2814_DOC}" \
+    && grep -q '无域名功能，不需要' <<< "${V2814_DOC2}"; then
+    ok "v2.8.14 doctor仅Tunnel时黄云文案不矛盾"
+else bad "v2.8.14 doctor文案: ${V2814_DOC} / ${V2814_DOC2}"; fi
+reset_cfg
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]
