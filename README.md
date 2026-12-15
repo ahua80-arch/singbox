@@ -7,7 +7,7 @@
 
 本项目主要由 Muse AI 协助设计、编写与测试，需求与取舍由作者决定。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.8.7（稳定版）
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.8.8（稳定版）
 - 支持 Debian / Ubuntu + systemd、amd64 / arm64，需要 root；
   **必须有 Cloudflare 托管域名**，无域名无法使用，也没有无域名
   中转入口；中转机同样全功能安装、任选协议作中转。
@@ -66,6 +66,7 @@ WARP 注册在二进制就位后，失败不阻断，`singbox warp rebuild` 重�
 5) 节点连通性自测
 6) 查看日志
 7) 查看脚本设置/状态
+8) 修复（repair）
 0) 退出
 ```
 
@@ -91,7 +92,11 @@ WARP 注册在二进制就位后，失败不阻断，`singbox warp rebuild` 重�
   合并检查脚本 / sing-box / nginx / acme.sh（启用 Tunnel 时另含
   cloudflared），拒绝降级、失败保留旧版；cloudflared 与 acme.sh
   从官方发布下载并校验，也可单独 `singbox update-cloudflared` /
-  `singbox update-acme`。残缺安装进「修复 / 卸载清理」菜单。
+  `singbox update-acme`。更新内容需要 repair 才生效的版本，
+  更新完成后会询问是否立即 repair（会短暂重启服务，`--yes`
+  自动执行）；选稍后或更新后节点不能使用时，先运行
+  `singbox repair`（或主菜单 8) 修复）一次，再重新导入
+  节点。残缺安装进「修复 / 卸载清理」菜单。
 
 ## 协议与端口
 

@@ -273,41 +273,41 @@ CFG_FEATURES="reality,anytls,hy2,cdn,camo"
 
 # ---- 节点输出：IP 地址、绑定组合、CDN 优选域名 ----
 INFO="$(print_client_info)"
-printf '%s' "${INFO}" | grep -q '@203.0.113.10:443.*#hk1-Reality-v4' \
+grep -q '@203.0.113.10:443.*#hk1-Reality-v4' <<< "${INFO}" \
     && ok "Reality 节点用 IPv4 地址" || bad "Reality 节点用 IPv4 地址"
-printf '%s' "${INFO}" | grep -q '@\[2001:db8::10\]:8443/?sni=www.example.com.*#hk1-AnyTLS-v6' \
+grep -q '@\[2001:db8::10\]:8443/?sni=www.example.com.*#hk1-AnyTLS-v6' <<< "${INFO}" \
     && ok "AnyTLS 节点 IPv6+8443+伪装SNI" || bad "AnyTLS 节点 IPv6+8443+伪装SNI"
-printf '%s' "${INFO}" | grep -q 'hysteria2://.*@203.0.113.10:443/?sni=www.example.com' \
+grep -q 'hysteria2://.*@203.0.113.10:443/?sni=www.example.com' <<< "${INFO}" \
     && ok "Hy2 节点伪装SNI" || bad "Hy2 节点伪装SNI"
-printf '%s' "${INFO}" | grep -q '#hk1-AnyTLS-relay-hk-v4' \
+grep -q '#hk1-AnyTLS-relay-hk-v4' <<< "${INFO}" \
     && ok "绑定组合节点存在" || bad "绑定组合节点存在"
-if printf '%s' "${INFO}" | grep -q 'Reality-relay-hk'; then
+if grep -q 'Reality-relay-hk' <<< "${INFO}"; then
     bad "未绑定组合不应出现 Reality-relay-hk"
 else
     ok "未绑定组合不出现"
 fi
-printf '%s' "${INFO}" | grep -q '@cf.877774.xyz:443.*sni=cdn.example.com.*#hk1-CDN' \
+grep -q '@cf.877774.xyz:443.*sni=cdn.example.com.*#hk1-CDN' <<< "${INFO}" \
     && ok "CDN 节点优选域名:443" || bad "CDN 节点优选域名:443"
-if printf '%s' "${INFO}" | grep -q 'CDN-relay-hk'; then
+if grep -q 'CDN-relay-hk' <<< "${INFO}"; then
     bad "未绑定 CDN 不应出现 CDN-relay-hk"
 else
     ok "未绑定 CDN 不出现"
 fi
 YAML_INFO="$(print_client_info yaml)"
-printf '%s' "${YAML_INFO}" | grep -q 'server: 203.0.113.10' \
-    && printf '%s' "${YAML_INFO}" | grep -q 'server: cf.877774.xyz' \
+grep -q 'server: 203.0.113.10' <<< "${YAML_INFO}" \
+    && grep -q 'server: cf.877774.xyz' <<< "${YAML_INFO}" \
     && ok "Clash YAML 地址 IP/CDN 优选域名" || bad "Clash YAML 地址"
 # 显示分层：links 默认不含 YAML，yaml 不含链接行，outbound 未启用 SS2022 时提示
-if printf '%s' "${INFO}" | grep -q 'proxies:'; then
+if grep -q 'proxies:' <<< "${INFO}"; then
     bad "links 模式不应含 YAML proxies:"
 else
     ok "links 模式不含 YAML"
 fi
-printf '%s' "${INFO}" | grep -q 'singbox show yaml' \
+grep -q 'singbox show yaml' <<< "${INFO}" \
     && ok "links 模式提示按需显示命令" || bad "links 模式提示按需显示命令"
-printf '%s' "${YAML_INFO}" | grep -q 'proxies:' \
+grep -q 'proxies:' <<< "${YAML_INFO}" \
     && ok "yaml 模式含 proxies:" || bad "yaml 模式含 proxies:"
-if printf '%s' "${YAML_INFO}" | grep -qE '^(vless|anytls|hysteria2|ss)://'; then
+if grep -qE '^(vless|anytls|hysteria2|ss)://' <<< "${YAML_INFO}"; then
     bad "yaml 模式不应含节点链接行"
 else
     ok "yaml 模式不含节点链接"
@@ -315,8 +315,8 @@ fi
 print_client_info outbound | grep -q '未启用 SS2022' \
     && ok "未启用SS2022不显示中转 JSON" || bad "未启用SS2022不显示中转 JSON"
 ALL_INFO="$(print_client_info all)"
-printf '%s' "${ALL_INFO}" | grep -q 'proxies:' \
-    && printf '%s' "${ALL_INFO}" | grep -q 'vless://' \
+grep -q 'proxies:' <<< "${ALL_INFO}" \
+    && grep -q 'vless://' <<< "${ALL_INFO}" \
     && ok "all 模式含链接与 YAML" || bad "all 模式含链接与 YAML"
 # v2.6.0 节点链接每条之间空一行（links/all），YAML 不受影响；
 # v2.8.2 起组间另有分组标题（空行+标题+空行）
@@ -1751,13 +1751,13 @@ else bad "restart_service 容错"; cat "${RESTART_LOG}"; fi
     && bad "wait_service_active 超时应失败" || ok "wait_service_active 超时失败"
 # status 独立命令 + help 补齐
 STATUS_OUT="$(cmd_status 2>/dev/null)"
-printf '%s' "${STATUS_OUT}" | grep -q '已装协议' \
+grep -q '已装协议' <<< "${STATUS_OUT}" \
     && ok "singbox status 输出状态摘要" || bad "cmd_status"
 HELP_OUT="$(usage)"
-if printf '%s' "${HELP_OUT}" | grep -q 'install.sh status' \
-    && printf '%s' "${HELP_OUT}" | grep -q 'install.sh ddns' \
-    && printf '%s' "${HELP_OUT}" | grep -q 'install.sh renew-cert' \
-    && printf '%s' "${HELP_OUT}" | grep -q 'install.sh repair'; then
+if grep -q 'install.sh status' <<< "${HELP_OUT}" \
+    && grep -q 'install.sh ddns' <<< "${HELP_OUT}" \
+    && grep -q 'install.sh renew-cert' <<< "${HELP_OUT}" \
+    && grep -q 'install.sh repair' <<< "${HELP_OUT}"; then
     ok "help 含 status/ddns/renew-cert/repair"
 else bad "help 命令补齐"; fi
 # update 先查后下：已最新不下载
@@ -3912,7 +3912,7 @@ grep -q 'su root www-data' "${LOGROTATE_PATH}" \
 P2_YN_OUT="$(printf 'junk\ny\n' | ask_yes_no "q" n 2>&1)"
 P2_YN_RC=$?
 if [ "${P2_YN_RC}" -eq 0 ] \
-    && printf '%s' "${P2_YN_OUT}" | grep -q '请输入 y 或 n'; then
+    && grep -q '请输入 y 或 n' <<< "${P2_YN_OUT}"; then
     ok "ask_yes_no非法输入重问"
 else
     bad "ask重问: rc=${P2_YN_RC} ${P2_YN_OUT}"
@@ -4137,9 +4137,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.8.7"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.8.7' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.8.7" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.8.8"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.8.8' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.8.8" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -8248,7 +8248,7 @@ else bad "v2.8.6 实际端口显示: summary=${V286_SUMMARY} status=${V286_STATU
 # README：精简后保留必备内容，新增抗封锁设计；
 # 正常说明默认随机/自定/存量不迁移/改端口重新导入，
 # 不写默认随机高位的原因解释
-if grep -q '当前版本 v2.8.7' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.8' "${SCRIPT_DIR}/README.md" \
     && grep -q 'AnyTLS 端口 TCP（默认随机 20000–59999，可自定）' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量安装保持现有 AnyTLS' "${SCRIPT_DIR}/README.md" \
     && grep -q '端口不迁移，更新/`repair` 不改端口' "${SCRIPT_DIR}/README.md" \
@@ -8486,7 +8486,7 @@ CFG_CDN_DOMAIN="${V287_SAVED_CDN_DOMAIN}"
 CFG_CDN_ORIGIN_PORT="${V287_SAVED_CDN_ORIGIN}"
 CFG_FEATURES="reality,anytls,hy2,cdn,camo"; write_env_file
 # README 同步两项新功能且保持精简/抗封锁节不动
-if grep -q '当前版本 v2.8.7' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.8' "${SCRIPT_DIR}/README.md" \
     && grep -q '裸格式代理' "${SCRIPT_DIR}/README.md" \
     && grep -q 'IP:端口:用户:密码' "${SCRIPT_DIR}/README.md" \
     && grep -q '自动真连探测 socks5/http' "${SCRIPT_DIR}/README.md" \
@@ -8499,6 +8499,99 @@ if grep -q '当前版本 v2.8.7' "${SCRIPT_DIR}/README.md" \
     && ! grep -qE 'alt-https|测绘|必扫|被发现概率|索引.*证书|8443.*扫描|扫描.*8443' "${SCRIPT_DIR}/README.md"; then
     ok "v2.8.7 README同步裸格式/真连测试/重置凭据"
 else bad "v2.8.7 README同步"; fi
+
+# v2.8.8 更新完成提示 repair 说明（offer 函数内 + README）
+if [ "$(grep -c '更新后如节点不能使用，先运行 singbox repair 一次，再重新导入节点' "${SCRIPT_DIR}/install.sh")" -ge 2 ] \
+    && grep -q '节点不能使用' "${SCRIPT_DIR}/README.md"; then
+    ok "v2.8.8 更新后repair说明"
+else bad "v2.8.8 更新后repair说明"; fi
+
+# v2.8.8 更新跨 repair 界线询问 + 主菜单修复入口
+# 界线判断：跨界线/已在界线/已过界线/界线为空/三段版本号大小
+if update_crosses_repair_since 2.8.6 2.8.8 2.8.7 \
+    && update_crosses_repair_since 2.8.6 2.8.7 2.8.7 \
+    && ! update_crosses_repair_since 2.8.7 2.8.8 2.8.7 \
+    && ! update_crosses_repair_since 2.8.8 2.8.9 2.8.7 \
+    && ! update_crosses_repair_since 2.8.6 2.8.8 "" \
+    && update_crosses_repair_since 2.9.9 2.10.0 2.10.0 \
+    && ! update_crosses_repair_since 2.10.0 2.10.1 2.10.0; then
+    ok "v2.8.8 repair界线判断"
+else bad "v2.8.8 repair界线判断"; fi
+# 界线从新脚本文件读
+printf 'SCRIPT_VERSION="9.9.9"\nREPAIR_SINCE="2.8.7"\n' > "${TMP}/v288-new.sh"
+if [ "$(script_repair_since_of "${TMP}/v288-new.sh")" = "2.8.7" ] \
+    && [ -z "$(script_repair_since_of "${TMP}/v288-new.sh.missing" 2>/dev/null)" ]; then
+    ok "v2.8.8 界线从新脚本读"
+else bad "v2.8.8 界线从新脚本读"; fi
+# 跨界线询问：选 1 立即 repair（子 shell 变量不回传，用标记文件）
+V288_REPAIR_RC=0
+run_repair_after_update() { : > "${TMP}/v288-repair-called"; return "${V288_REPAIR_RC:-0}"; }
+rm -f "${TMP}/v288-repair-called"
+V288_OUT="$(printf '1\n' | SINGBOX_LITE_UPDATE_ASK_REPAIR=1 ASSUME_YES=1 offer_repair_after_update 2.8.6 2.8.8 2.8.7 2>&1)"
+if [ -f "${TMP}/v288-repair-called" ] \
+    && printf '%s' "${V288_OUT}" | grep -q '需要 repair 才生效' \
+    && printf '%s' "${V288_OUT}" | grep -q '短暂重启'; then
+    ok "v2.8.8 跨界线询问选立即repair"
+else bad "v2.8.8 跨界线询问选立即: ${V288_OUT}"; fi
+# 回车默认立即
+rm -f "${TMP}/v288-repair-called"
+printf '\n' | SINGBOX_LITE_UPDATE_ASK_REPAIR=1 ASSUME_YES=1 offer_repair_after_update 2.8.6 2.8.8 2.8.7 >/dev/null 2>&1
+[ -f "${TMP}/v288-repair-called" ] \
+    && ok "v2.8.8 跨界线询问回车默认repair" || bad "v2.8.8 回车默认repair"
+# 选 2 稍后：不 repair，打印说明
+rm -f "${TMP}/v288-repair-called"
+V288_OUT="$(printf '2\n' | SINGBOX_LITE_UPDATE_ASK_REPAIR=1 ASSUME_YES=1 offer_repair_after_update 2.8.6 2.8.8 2.8.7 2>&1)"
+if [ ! -f "${TMP}/v288-repair-called" ] \
+    && printf '%s' "${V288_OUT}" | grep -q '先运行 singbox repair 一次'; then
+    ok "v2.8.8 跨界线选稍后只说明"
+else bad "v2.8.8 选稍后: ${V288_OUT}"; fi
+# 不跨界线：不询问（无输入也不挂起）、不 repair、打印说明
+rm -f "${TMP}/v288-repair-called"
+V288_OUT="$(SINGBOX_LITE_UPDATE_ASK_REPAIR=1 ASSUME_YES=0 offer_repair_after_update 2.8.7 2.8.8 2.8.7 </dev/null 2>&1)"
+if [ ! -f "${TMP}/v288-repair-called" ] \
+    && ! printf '%s' "${V288_OUT}" | grep -q '立即 repair' \
+    && printf '%s' "${V288_OUT}" | grep -q '先运行 singbox repair 一次'; then
+    ok "v2.8.8 不跨界线不询问"
+else bad "v2.8.8 不跨界线: ${V288_OUT}"; fi
+# --yes 跨界线自动 repair 并明示
+rm -f "${TMP}/v288-repair-called"
+V288_OUT="$(SINGBOX_LITE_UPDATE_ASK_REPAIR=0 ASSUME_YES=1 offer_repair_after_update 2.8.6 2.8.8 2.8.7 </dev/null 2>&1)"
+if [ -f "${TMP}/v288-repair-called" ] \
+    && printf '%s' "${V288_OUT}" | grep -q -- '--yes 自动执行 repair'; then
+    ok "v2.8.8 --yes跨界线自动repair"
+else bad "v2.8.8 --yes自动: ${V288_OUT}"; fi
+# 非交互无 --yes：不执行、不挂起、只说明
+rm -f "${TMP}/v288-repair-called"
+V288_OUT="$(SINGBOX_LITE_UPDATE_ASK_REPAIR=0 ASSUME_YES=0 offer_repair_after_update 2.8.6 2.8.8 2.8.7 </dev/null 2>&1)"
+if [ ! -f "${TMP}/v288-repair-called" ] \
+    && printf '%s' "${V288_OUT}" | grep -q '先运行 singbox repair 一次'; then
+    ok "v2.8.8 非交互无--yes只说明不挂起"
+else bad "v2.8.8 非交互: ${V288_OUT}"; fi
+# repair 失败：明确报告、不回滚、函数返回 0
+V288_REPAIR_RC=1
+V288_OUT="$(printf '1\n' | SINGBOX_LITE_UPDATE_ASK_REPAIR=1 ASSUME_YES=1 offer_repair_after_update 2.8.6 2.8.8 2.8.7 2>&1)"; V288_RC=$?
+V288_REPAIR_RC=0
+if [ "${V288_RC}" -eq 0 ] \
+    && printf '%s' "${V288_OUT}" | grep -q 'repair 失败（未回滚脚本）。请手动运行 singbox repair'; then
+    ok "v2.8.8 repair失败报告不回滚"
+else bad "v2.8.8 repair失败: rc=${V288_RC} ${V288_OUT}"; fi
+# 主菜单含 8) 修复且现有编号不变；选 8 后取消回菜单
+ASSUME_YES=0
+# confirm_numbered 要求 tty，管道测试里打桩为取消（其本身另有覆盖）
+confirm_numbered() { printf '%s\n' "$1"; return 1; }
+V288_MENU="$(printf '8\n0\n' | menu_installed 2>&1)"
+unset -f confirm_numbered
+if printf '%s' "${V288_MENU}" | grep -q '7) 查看脚本设置/状态' \
+    && printf '%s' "${V288_MENU}" | grep -q '8) 修复（repair）' \
+    && printf '%s' "${V288_MENU}" | grep -q '1) 查看现有节点' \
+    && printf '%s' "${V288_MENU}" | grep -q '确认执行修复（repair）'; then
+    ok "v2.8.8 主菜单修复入口编号不变"
+else bad "v2.8.8 主菜单修复入口"; fi
+# README 同步菜单与跨界线询问
+if grep -q '^8) 修复（repair）' "${SCRIPT_DIR}/README.md" \
+    && grep -q '更新完成后会询问是否立即 repair' "${SCRIPT_DIR}/README.md"; then
+    ok "v2.8.8 README菜单与询问repair"
+else bad "v2.8.8 README菜单与询问repair"; fi
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]

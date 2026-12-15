@@ -41,7 +41,13 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.8.7"
+SCRIPT_VERSION="2.8.8"
+# 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
+# 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
+# 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
+# 纯文案/菜单改动不抬。更新时从下载到的新脚本读此值判断，
+# 旧脚本没有此常量也不影响（判断逻辑在新版更新流程里）。
+REPAIR_SINCE="2.8.7"
 STATE_VERSION="2"
 REPO_URL="https://github.com/ahua80-arch/singbox"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh"
@@ -6856,6 +6862,76 @@ check_acme_latest() {
 
 script_version_of() {
     sed -n 's/^SCRIPT_VERSION="\([^"]*\)".*/\1/p' "$1" | head -n 1
+}
+
+script_repair_since_of() {
+    # 从下载到的新脚本读 REPAIR_SINCE 界线（旧脚本可能没有
+    # 此常量，不能只看自己这份）。读不到输出空。
+    sed -n 's/^REPAIR_SINCE="\([^"]*\)".*/\1/p' "$1" | head -n 1
+}
+
+update_crosses_repair_since() {
+    # $1 旧版本 $2 新版本 $3 界线：旧 < 界线 <= 新 才算跨界线
+    # （已在界线版本或更高不问；界线为空不问）。
+    [ -n "${1:-}" ] && [ -n "${2:-}" ] && [ -n "${3:-}" ] || return 1
+    version_newer "$3" "$1" || return 1
+    ! version_newer "$3" "$2"
+}
+
+run_repair_after_update() {
+    # 用新脚本子进程执行 repair。父进程（更新流程）正持有运行
+    # 锁，子进程带 SINGBOX_LITE_PARENT_LOCK=1 不再取锁（同
+    # __migrate-state 模式），其余进程仍被父锁挡住。
+    SINGBOX_LITE_PARENT_LOCK=1 bash "${OPT_DIR}/install.sh" repair --yes
+}
+
+offer_repair_after_update() {
+    # $1 旧版本 $2 新版本 $3 新脚本的 REPAIR_SINCE 界线。
+    # 跨界线才询问/自动 repair；未跨或选稍后只打印说明。
+    # 返回值恒 0：repair 失败不回滚脚本，更新本身算成功。
+    local old_version="$1" new_version="$2" since="$3"
+    if ! update_crosses_repair_since "${old_version}" "${new_version}" "${since}"; then
+        log "更新后如节点不能使用，先运行 singbox repair 一次，再重新导入节点。"
+        return 0
+    fi
+    local do_repair=0
+    if [ "${SINGBOX_LITE_UPDATE_ASK_REPAIR:-0}" = "1" ] \
+        || { [ "${ASSUME_YES}" -eq 0 ] && [ -t 0 ]; }; then
+        # 交互询问（菜单多选更新内部强制 ASSUME_YES=1，靠
+        # SINGBOX_LITE_UPDATE_ASK_REPAIR 标记保留询问）。
+        local answer=""
+        while :; do
+            printf '本次更新（%s -> %s）的内容需要 repair 才生效。\n\n  1) 立即 repair（会短暂重启 sing-box/nginx 服务，默认）\n\n  2) 稍后手动 repair\n\n选择（回车=1）: ' \
+                "${old_version}" "${new_version}"
+            if ! prompt_read answer; then
+                answer="2"
+                break
+            fi
+            answer="$(normalize_number "${answer}")"
+            case "${answer}" in
+                1|'') do_repair=1; break ;;
+                2) break ;;
+                *) printf '输入不合法，请选 1 或 2（回车=1）。\n\n' ;;
+            esac
+        done
+    elif [ "${ASSUME_YES}" -eq 1 ]; then
+        log "本次更新（${old_version} -> ${new_version}）的内容需要 repair 才生效，--yes 自动执行 repair（会短暂重启 sing-box/nginx 服务）。"
+        do_repair=1
+    else
+        log "更新后如节点不能使用，先运行 singbox repair 一次，再重新导入节点。"
+        return 0
+    fi
+    if [ "${do_repair}" -eq 0 ]; then
+        log "已跳过 repair。更新后如节点不能使用，先运行 singbox repair 一次，再重新导入节点。"
+        return 0
+    fi
+    log "正在执行 repair（会短暂重启 sing-box/nginx 服务）..."
+    if run_repair_after_update; then
+        log "repair 完成，新版改动已生效。如节点链接有变，请重新导入节点。"
+    else
+        warn "脚本已更新到 ${new_version}，但 repair 失败（未回滚脚本）。请手动运行 singbox repair，完成后重新导入节点。"
+    fi
+    return 0
 }
 
 download_script_update() {
@@ -15482,6 +15558,14 @@ execute_update_items() {
     # 换脚本）。单项失败不中断其余项,
     # 全部跑完汇总；有失败返回 1。
     local items=" $* " item failed="" saved_yes="${ASSUME_YES}"
+    # 内部强制 ASSUME_YES=1 免逐项确认；但交互更新跨 repair
+    # 界线时仍要询问，标记给 offer_repair_after_update。
+    if [ -t 0 ] && [ "${saved_yes}" -eq 0 ]; then
+        SINGBOX_LITE_UPDATE_ASK_REPAIR=1
+    else
+        SINGBOX_LITE_UPDATE_ASK_REPAIR=0
+    fi
+    export SINGBOX_LITE_UPDATE_ASK_REPAIR
     ASSUME_YES=1
     for item in singbox nginx acme cloudflared script; do
         case "${items}" in *" ${item} "*) ;; *) continue ;; esac
@@ -15508,8 +15592,10 @@ execute_update_items() {
         return 1
     fi
     log "所选更新全部完成。"
-    [ "${SCRIPT_UPDATED}" -eq 1 ] \
-        && log "脚本已更新，请退出后重新运行 singbox 使用新版菜单。"
+    if [ "${SCRIPT_UPDATED}" -eq 1 ]; then
+        # repair 询问/说明已在 cmd_update_script 内处理，这里不重复。
+        log "脚本已更新，请退出后重新运行 singbox 使用新版菜单。"
+    fi
     return 0
 }
 
@@ -15711,6 +15797,9 @@ cmd_update_script() {
         # 子进程只读写状态文件）；失败恢复旧脚本。
         if SINGBOX_LITE_MIGRATE=1 bash "${OPT_DIR}/install.sh" __migrate-state; then
             log "脚本已更新到 ${new_version}。重新运行 singbox 使用新版菜单。"
+            # 界线从下载到的新脚本读；跨界线询问/自动 repair。
+            offer_repair_after_update "${SCRIPT_VERSION}" "${new_version}" \
+                "$(script_repair_since_of "${TMP_DIR}/install.sh.new")"
         else
             warn "新脚本状态迁移失败，正在恢复旧脚本..."
             install -m 0700 "${TMP_DIR}/install.sh.old" "${OPT_DIR}/install.sh"
@@ -17076,6 +17165,18 @@ EOF
     done
 }
 
+menu_repair() {
+    # 主菜单修复入口：编号确认后执行 repair（cmd_repair 自带
+    # confirm，菜单层已确认故子 shell 内 ASSUME_YES=1 免二次
+    # 确认）；完成后回主菜单。
+    confirm_numbered "确认执行修复（repair）？将按保存状态重生成配置并短暂重启 sing-box/nginx 服务。" || return 0
+    local saved_yes="${ASSUME_YES}"
+    ASSUME_YES=1
+    menu_run cmd_repair
+    ASSUME_YES="${saved_yes}"
+    return 0
+}
+
 menu_installed() {
     read_env_file
     # 每次运行 singbox 自动检查更新（交互终端才查；菜单里
@@ -17111,6 +17212,8 @@ menu_installed() {
 
   7) 查看脚本设置/状态
 
+  8) 修复（repair）
+
   0) 退出
 
 EOF
@@ -17128,6 +17231,7 @@ EOF
             5) test_nodes_run || true ;;
             6) menu_logs || true ;;
             7) status_summary ;;
+            8) menu_repair || true ;;
             0|'') return 0 ;;
             *) printf '输入不合法，请重选。\n\n' ;;
         esac
@@ -17598,6 +17702,12 @@ main() {
             if [ "${cmd_arg}" != "status" ]; then
                 require_root; acquire_lock
             fi ;;
+        repair)
+            require_root
+            # 更新后自动 repair 的子进程：父进程（更新流程）已
+            # 持运行锁，带标记时不再取锁，避免等锁超时。
+            [ "${SINGBOX_LITE_PARENT_LOCK:-0}" = "1" ] || acquire_lock
+            ;;
         ddns|renew-cert)
             # 定时器入口：撞上安装/修改持锁时跳过本轮、正常
             # 退出（下个周期自动重试），不记 systemd failed。
