@@ -41,7 +41,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.8.12"
+SCRIPT_VERSION="2.8.13"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -4027,7 +4027,7 @@ remove_install_dirs() {
     # 死循环）：全部尝试完汇总失败并返回 1，调用方继续收尾
     # （删服务用户等）后明示。
     local failures=""
-    remove_managed_dir "${OPT_DIR}/bin" sing-box \
+    remove_managed_dir "${OPT_DIR}/bin" sing-box cloudflared \
         || failures="${failures} ${OPT_DIR}/bin"
     remove_managed_dir "${ACME_HOME}" acme.sh account.conf ca \
         dnsapi deploy notify '*_ecc' http.header acme.sh.env \
@@ -4046,6 +4046,7 @@ remove_install_dirs() {
         nodes.txt nodes.txt.tmp ddns-status renew-status \
         update-check-cache update-check-cache.tmp \
         warp.json warp.json.tmp ssl-quiet-main ssl-quiet-camo \
+        cloudflared-token \
         '.config.*' '.config-bak.*' \
         || failures="${failures} ${ETC_DIR}"
     remove_managed_dir "${WEB_ROOT}" index.html notice.html \
@@ -4534,6 +4535,19 @@ detect_public_ipv4() {
         fi
     done
     return 1
+}
+
+ipv6_stack_available() {
+    # 内核禁用 IPv6（disable_ipv6=1/无协议栈）时 /proc/net/if_inet6
+    # 不存在或为空；此时 nginx listen [::] 与 sing-box listen "::"
+    # 都会启动失败，配置生成须只写 IPv4 监听。
+    # SINGBOX_LITE_IPV6_STACK=0/1 仅供测试模拟。
+    case "${SINGBOX_LITE_IPV6_STACK:-}" in
+        0) return 1 ;;
+        1) return 0 ;;
+    esac
+    # proc 文件大小恒为 0，不能用 -s，须读内容判断。
+    [ -r /proc/net/if_inet6 ] && grep -q . /proc/net/if_inet6
 }
 
 detect_public_ipv6() {
@@ -7694,7 +7708,8 @@ write_singbox_config() {
         sep=","
     fi
 
-    local inbounds="" isep=""
+    local inbounds="" isep="" listen_addr="::"
+    ipv6_stack_available || listen_addr="0.0.0.0"
     if feature_enabled reality; then
         inbounds="${inbounds}${isep}
     {
@@ -7723,7 +7738,7 @@ write_singbox_config() {
     {
       \"type\": \"anytls\",
       \"tag\": \"anytls-in\",
-      \"listen\": \"::\",
+      \"listen\": \"${listen_addr}\",
       \"listen_port\": ${CFG_ANYTLS_PORT},
       \"users\": [$(users_json_for anytls anytls_password)
       ],
@@ -7742,7 +7757,7 @@ write_singbox_config() {
     {
       \"type\": \"hysteria2\",
       \"tag\": \"hysteria2-in\",
-      \"listen\": \"::\",
+      \"listen\": \"${listen_addr}\",
       \"listen_port\": ${CFG_PORT},
       ${obfs_block}
       \"users\": [$(users_json_for hy2 hy2_password)
@@ -7794,7 +7809,7 @@ write_singbox_config() {
     {
       \"type\": \"shadowsocks\",
       \"tag\": \"ss2022-in\",
-      \"listen\": \"::\",
+      \"listen\": \"${listen_addr}\",
       \"listen_port\": ${CFG_SS_PORT},
       \"method\": \"2022-blake3-aes-128-gcm\",
       \"password\": \"$(json_escape "${CFG_SS_SERVER_PSK}")\",
@@ -7988,10 +8003,12 @@ write_nginx_config() {
         fi
         local redirect_block=""
         if feature_enabled camo && [ -n "${CFG_CAMO_DOMAIN}" ]; then
+            local http_listen6=""
+            ipv6_stack_available && http_listen6="
+        listen [::]:${HTTP_PORT};"
             redirect_block="
     server {
-        listen ${HTTP_PORT};
-        listen [::]:${HTTP_PORT};
+        listen ${HTTP_PORT};${http_listen6}
         server_name _;
         return 301 https://${CFG_CAMO_DOMAIN}\$request_uri;
     }"
@@ -8018,9 +8035,15 @@ ${servers}${redirect_block}
     if feature_enabled cdn && [ -n "${CFG_CDN_ORIGIN_PORT}" ] \
         && [ "${CFG_CDN_ORIGIN_PORT}" != "${CFG_PORT}" ]; then
         cdn_listen="
-        listen ${CFG_CDN_ORIGIN_PORT};
+        listen ${CFG_CDN_ORIGIN_PORT};"
+        if ipv6_stack_available; then
+            cdn_listen="${cdn_listen}
         listen [::]:${CFG_CDN_ORIGIN_PORT};"
+        fi
     fi
+    local main_listen6=""
+    ipv6_stack_available && main_listen6="
+        listen [::]:${CFG_PORT};"
     cat > "$1" <<EOF
 # singbox-lite 专用 nginx 实例，由 install.sh 生成，勿手改（重装会覆盖）。
 ${module_line}
@@ -8038,8 +8061,7 @@ stream {
         default             ${default_backend};
     }
     server {
-        listen ${CFG_PORT};
-        listen [::]:${CFG_PORT};${cdn_listen}
+        listen ${CFG_PORT};${main_listen6}${cdn_listen}
         ssl_preread on;
         proxy_pass \$singbox_lite_backend;
         proxy_connect_timeout 5s;
@@ -9430,7 +9452,7 @@ ${link_url}"
             nname="$(node_name CDN "${name}" "")"
             local nname_link nname_yaml
             nname_link="$(url_encode "${nname}")"
-            nname_yaml="\"$(yaml_dq_escape "${nname}")\"" 
+            nname_yaml="\"$(yaml_dq_escape "${nname}")\""
             links_cdn="${links_cdn}
 
 vless://${cdn_uuid}@${CFG_CDN_PREFERRED_DOMAIN}:443?encryption=none&security=tls&sni=${CFG_CDN_DOMAIN}&fp=chrome&type=ws&host=${CFG_CDN_DOMAIN}&path=${enc_path}#${nname_link}"
@@ -13809,9 +13831,6 @@ test_nodes_run() {
     if feature_enabled cdn; then
         for name in $(bound_outbounds_for cdn); do
             nname="$(node_name CDN "${name}" "")"
-            local nname_link nname_yaml
-            nname_link="$(url_encode "${nname}")"
-            nname_yaml="\"$(yaml_dq_escape "${nname}")\"" 
             total=$((total + 1))
             if test_one_node cdn "${name}" "${CFG_CDN_PREFERRED_DOMAIN}" "${nname}"; then
                 passed=$((passed + 1))
@@ -15140,7 +15159,7 @@ cmd_set_hy2_obfs() {
         ensure_hy2_obfs
         # 从关切回开时旧密码已被清，补生成（prepare_secrets 同口径）
         [ -n "${CFG_HY2_OBFS_PASSWORD}" ] \
-            || CFG_HY2_OBFS_PASSWORD="$(openssl rand -base64 24 | tr -d '\n')"
+            || CFG_HY2_OBFS_PASSWORD="$(gen_password)"
     fi
     finish_change
     log "Hy2 混淆已改为 $(hy2_obfs_display)，请重新导入 Hy2 节点。"

@@ -4137,9 +4137,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.8.12"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.8.12' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.8.12" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.8.13"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.8.13' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.8.13" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -8247,7 +8247,7 @@ else bad "v2.8.6 实际端口显示: summary=${V286_SUMMARY} status=${V286_STATU
 # README：精简后保留必备内容，新增抗封锁设计；
 # 正常说明默认随机/自定/存量不迁移/改端口重新导入，
 # 不写默认随机高位的原因解释
-if grep -q '当前版本 v2.8.12' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.13' "${SCRIPT_DIR}/README.md" \
     && grep -q 'AnyTLS 端口 TCP（默认随机 20000–59999，可自定）' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量安装保持现有 AnyTLS' "${SCRIPT_DIR}/README.md" \
     && grep -q '端口不迁移，更新/`repair` 不改端口' "${SCRIPT_DIR}/README.md" \
@@ -8485,7 +8485,7 @@ CFG_CDN_DOMAIN="${V287_SAVED_CDN_DOMAIN}"
 CFG_CDN_ORIGIN_PORT="${V287_SAVED_CDN_ORIGIN}"
 CFG_FEATURES="reality,anytls,hy2,cdn,camo"; write_env_file
 # README 同步两项新功能且保持精简/抗封锁节不动
-if grep -q '当前版本 v2.8.12' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.13' "${SCRIPT_DIR}/README.md" \
     && grep -q '裸格式代理' "${SCRIPT_DIR}/README.md" \
     && grep -q 'IP:端口:用户:密码' "${SCRIPT_DIR}/README.md" \
     && grep -q '自动真连探测 socks5/http' "${SCRIPT_DIR}/README.md" \
@@ -9045,6 +9045,39 @@ fi
 ENV_PATH="${V2812_ENV_SAVED}"
 reset_cfg
 
+
+
+# ---- v2.8.13 Gemini 小修：IPv6 禁用监听/白名单补漏/死代码与密码统一 ----
+reset_cfg
+CFG_FEATURES="reality,anytls,hy2,ss2022,cdn,camo"
+CFG_PORT=443; CFG_HTTP_PORT=80; CFG_CDN_ORIGIN_PORT=8443
+CFG_CAMO_DOMAIN="camo.example.com"; CFG_CDN_DOMAIN="cdn.example.com"
+CFG_REALITY_TARGET="www.debian.org"
+CFG_ANYTLS_PORT=23456; CFG_SS_PORT=34567
+SINGBOX_LITE_IPV6_STACK=0 write_nginx_config "${TMP}/nginx-noipv6.conf"
+SINGBOX_LITE_IPV6_STACK=0 write_singbox_config "${TMP}/sb-noipv6.json"
+SINGBOX_LITE_IPV6_STACK=1 write_nginx_config "${TMP}/nginx-ipv6.conf"
+SINGBOX_LITE_IPV6_STACK=1 write_singbox_config "${TMP}/sb-ipv6.json"
+if ! grep -q 'listen \[::\]' "${TMP}/nginx-noipv6.conf" \
+    && grep -q 'listen 443;' "${TMP}/nginx-noipv6.conf" \
+    && grep -q 'listen 8443;' "${TMP}/nginx-noipv6.conf" \
+    && ! grep -q '"listen": "::"' "${TMP}/sb-noipv6.json" \
+    && [ "$(grep -c '"listen": "0.0.0.0"' "${TMP}/sb-noipv6.json")" = "3" ]; then
+    ok "v2.8.13 无IPv6时nginx/sing-box只写IPv4监听"
+else bad "v2.8.13 无IPv6监听"; fi
+if [ "$(grep -c 'listen \[::\]' "${TMP}/nginx-ipv6.conf")" = "3" ] \
+    && [ "$(grep -c '"listen": "::"' "${TMP}/sb-ipv6.json")" = "3" ]; then
+    ok "v2.8.13 有IPv6时双栈监听不变"
+else bad "v2.8.13 有IPv6监听"; fi
+reset_cfg
+if grep -q 'remove_managed_dir "${OPT_DIR}/bin" sing-box cloudflared' "${SCRIPT_DIR}/install.sh" \
+    && awk '/^remove_install_dirs\(\)/,/^}/' "${SCRIPT_DIR}/install.sh" | grep -q 'cloudflared-token'; then
+    ok "v2.8.13 remove_install_dirs白名单含cloudflared与token"
+else bad "v2.8.13 白名单补漏"; fi
+if ! awk '/^test_nodes_run\(\)/,/^}/' "${SCRIPT_DIR}/install.sh" | grep -q 'nname_link' \
+    && ! grep -q 'CFG_HY2_OBFS_PASSWORD="$(openssl rand -base64' "${SCRIPT_DIR}/install.sh"; then
+    ok "v2.8.13 死代码删除+混淆密码统一gen_password"
+else bad "v2.8.13 死代码/密码统一"; fi
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]
