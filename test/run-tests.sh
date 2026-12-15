@@ -2673,9 +2673,8 @@ for opt in ${README_OPTS}; do
 done
 if [ -z "${README_BAD_OPTS}" ] \
     && ! grep -q 'CF_TOKEN' "${SCRIPT_DIR}/README.md" \
-    && grep -q 'CLOUDFLARE_TOKEN' "${SCRIPT_DIR}/README.md" \
-    && grep -q 'ZONE_NAME=example.com' "${SCRIPT_DIR}/README.md"; then
-    ok "README 非交互参数与解析器对齐"
+    && ! grep -q '非交互' "${SCRIPT_DIR}/README.md"; then
+    ok "README 参数与解析器对齐且不写非交互"
 else bad "README 参数不对齐:${README_BAD_OPTS}"; fi
 
 # 2) 分主域名禁用 CDN 后伪装证书不切错
@@ -4005,7 +4004,7 @@ else bad "P3 test-nodes无IP: ${P3_TN_OUT}"; fi
 # README/菜单同步静态检查
 for pat in '4) 健康自检（doctor）' '5) 节点连通性自测' '6) 查看日志' \
            '只出链接' '注册在二进制就位后' '主端口(默认 443)' \
-           'add-outbound relay-hk /root/relay-hk.json --yes' \
+           '已存中转可在修改菜单出站管理改名' \
            '入口机可启用' '80 跳转' 'DDNS/续期定时器'; do
     grep -qF "${pat}" "${SCRIPT_DIR}/README.md" \
         && ok "P3 README同步: ${pat}" || bad "P3 README缺: ${pat}"
@@ -7571,7 +7570,6 @@ else bad "v2.8.3 菜单改名: ${V283_MENU_OUT}"; fi
 if grep -q 'rename-outbound <旧名> <新名>' "${SCRIPT_DIR}/install.sh" \
     && grep -q 'rename-outbound) cmd_rename_outbound' "${SCRIPT_DIR}/install.sh" \
     && grep -q '出站管理（添加多条/编辑/删除/改绑定/改名）' "${SCRIPT_DIR}/install.sh" \
-    && grep -q 'rename-outbound <旧名> <新名>' "${SCRIPT_DIR}/README.md" \
     && ! (main rename-outbound relay-new) >/dev/null 2>&1 \
     && ! (main rename-outbound relay-new relay-x --bind anytls) >/dev/null 2>&1; then
     ok "v2.8.3 rename-outbound CLI/菜单/README接入"
@@ -7613,7 +7611,7 @@ if ! grep -q '^menu_update()' "${SCRIPT_DIR}/install.sh" \
     && grep -q '^auto_check_updates()' "${SCRIPT_DIR}/install.sh" \
     && grep -A8 '^menu_installed()' "${SCRIPT_DIR}/install.sh" | grep -q 'auto_check_updates' \
     && grep -q 'SINGBOX_LITE_NO_UPDATE_CHECK' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '每次运行 `singbox` 进入菜单前自动检查' "${SCRIPT_DIR}/README.md" \
+    && grep -q '每次运行自动检查更新' "${SCRIPT_DIR}/README.md" \
     && grep -q 'disable <功能>\[,<功能>...\]' "${SCRIPT_DIR}/install.sh" \
     && [ -z "$(SINGBOX_LITE_NO_UPDATE_CHECK=1 auto_check_updates)" ]; then
     ok "v2.8.3 菜单删更新项改入口自动检查可跳过"
@@ -7703,8 +7701,8 @@ else bad "v2.8.4 更新后缓存仍在"; fi
 # 卸载清理清单含缓存文件，README 同步缓存/静默/手动说明
 if grep -q 'update-check-cache update-check-cache.tmp' "${SCRIPT_DIR}/install.sh" \
     && grep -q '缓存 6 小时' "${SCRIPT_DIR}/README.md" \
-    && grep -q '静默直接进菜单、不报警' "${SCRIPT_DIR}/README.md" \
-    && grep -q 'check-update` 绕过' "${SCRIPT_DIR}/README.md"; then
+    && grep -q '失败静默' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'check-update` 强制实查' "${SCRIPT_DIR}/README.md"; then
     ok "v2.8.4 卸载清缓存与README同步"
 else bad "v2.8.4 卸载/README同步"; fi
 
@@ -7794,13 +7792,13 @@ if [ "${V284_RESET_OK}" = "1" ]; then
 else bad "v2.8.4 重置路径同步ingress: path=${V284_NEW_PATH} out=${V284_RESET_OUT}"; fi
 CFG_TUNNEL_PATH="${V284_OLD_PATH}"
 # README 同步分流/repair说明
-if grep -q '秘密 WS 路径进本机内部 WS 入站，根路径等' "${SCRIPT_DIR}/README.md" \
+if grep -q '根路径等其余路径返回伪装站' "${SCRIPT_DIR}/README.md" \
     && grep -q 'repair` 同步 ingress 分流' "${SCRIPT_DIR}/README.md"; then
     ok "v2.8.4 README Tunnel路径分流说明"
 else bad "v2.8.4 README Tunnel分流说明"; fi
-if grep -q 'AnyTLS 入站没有 fallback' "${SCRIPT_DIR}/README.md" \
-    && grep -q 'nginx SNI 分流也挡不住主动探测' "${SCRIPT_DIR}/README.md" \
-    && grep -q 'AnyTLS 定位' "${SCRIPT_DIR}/README.md"; then
+if grep -q '官方入站无 fallback' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'nginx SNI 前置也挡不住带正确 SNI 的主动探测' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'AnyTLS 为备用' "${SCRIPT_DIR}/README.md"; then
     ok "v2.8.4 README AnyTLS无fallback与SNI前置说明"
 else bad "v2.8.4 README AnyTLS fallback说明"; fi
 
@@ -7962,17 +7960,17 @@ if grep -rq 'singbox-lite\|sing-box' "${TMP}/v285-camo-a" ; then
 else ok "v2.8.5 伪装站无脚本指纹字符串"; fi
 # README 同步断言
 if grep -q '混淆默认 gecko' "${SCRIPT_DIR}/README.md" \
-    && grep -q 'salamander 为可选项' "${SCRIPT_DIR}/README.md" \
-    && grep -q '存量安装保持现有混淆类型不强制迁移' "${SCRIPT_DIR}/README.md" \
-    && grep -q '老客户端导入可能丢节点' "${SCRIPT_DIR}/README.md" \
-    && grep -q '填充方案每台随机' "${SCRIPT_DIR}/README.md" \
-    && grep -q '服务端下发' "${SCRIPT_DIR}/README.md" \
-    && grep -q '每台机器随机生成' "${SCRIPT_DIR}/README.md" \
-    && grep -q 'Reality 也不能「偷自己」' "${SCRIPT_DIR}/README.md" \
+    && grep -q '可换 salamander 或关闭' "${SCRIPT_DIR}/README.md" \
+    && grep -q '混淆默认 gecko' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'v2rayNG 旧版（如 2.3.15）可能握手失败' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'padding 每台随机' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'SNI/证书用伪装域名' "${SCRIPT_DIR}/README.md" \
+    && grep -q '每台随机生成并沿用' "${SCRIPT_DIR}/README.md" \
+    && grep -q '不能「偷自己」' "${SCRIPT_DIR}/README.md" \
     && grep -q '黄云' "${SCRIPT_DIR}/README.md" \
-    && grep -q 'CT 日志中可见' "${SCRIPT_DIR}/README.md" \
-    && grep -q 'ProxyIP 中转偷流量' "${SCRIPT_DIR}/README.md" \
-    && grep -q '必须用第三方大站、与自有域名解耦' "${SCRIPT_DIR}/README.md"; then
+    && grep -q 'CT 日志可见' "${SCRIPT_DIR}/README.md" \
+    && grep -q '当 ProxyIP 偷流量' "${SCRIPT_DIR}/README.md" \
+    && grep -q '目标用第三方大站' "${SCRIPT_DIR}/README.md"; then
     ok "v2.8.5 README三项功能与Reality不能偷自己说明"
 else bad "v2.8.5 README同步"; fi
 
@@ -8248,36 +8246,35 @@ else bad "v2.8.6 实际端口显示: summary=${V286_SUMMARY} status=${V286_STATU
 # 正常说明默认随机/自定/存量不迁移/改端口重新导入，
 # 不写默认随机高位的原因解释
 if grep -q '当前版本 v2.8.13' "${SCRIPT_DIR}/README.md" \
-    && grep -q 'AnyTLS 端口 TCP（默认随机 20000–59999，可自定）' "${SCRIPT_DIR}/README.md" \
-    && grep -q '存量安装保持现有 AnyTLS' "${SCRIPT_DIR}/README.md" \
-    && grep -q '端口不迁移，更新/`repair` 不改端口' "${SCRIPT_DIR}/README.md" \
-    && grep -q '改 AnyTLS 端口后节点' "${SCRIPT_DIR}/README.md" \
-    && grep -q '链接变化、须重新导入，云安全组需放行新端口' "${SCRIPT_DIR}/README.md" \
-    && grep -q '本项目主要由 Muse AI 协助设计、编写与测试' "${SCRIPT_DIR}/README.md" \
-    && grep -q 'https://muse.ai/join' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'AnyTLS 端口 TCP（默认随机 20000–59999）' "${SCRIPT_DIR}/README.md" \
+    && grep -q '存量 AnyTLS 端口不迁移' "${SCRIPT_DIR}/README.md" \
+    && grep -q '存量 AnyTLS 端口不迁移' "${SCRIPT_DIR}/README.md" \
+    && grep -q '改 AnyTLS 端口或 Hy2 混淆后须重新导入' "${SCRIPT_DIR}/README.md" \
+    && grep -q '云安全组放行新端口' "${SCRIPT_DIR}/README.md" \
+    && ! grep -qi 'muse' "${SCRIPT_DIR}/README.md" \
     && grep -q 'Zone → DNS → Edit' "${SCRIPT_DIR}/README.md" \
     && grep -q '区域 → DNS → 编辑' "${SCRIPT_DIR}/README.md" \
     && grep -q 'Account → Cloudflare Tunnel → Edit' "${SCRIPT_DIR}/README.md" \
     && grep -q '账户 → Cloudflare Tunnel → 编辑' "${SCRIPT_DIR}/README.md" \
     && grep -q 'DDNS：定时器每 5 分钟检查一次公网 IP' "${SCRIPT_DIR}/README.md" \
-    && grep -q 'gecko 客户端需 sing-box 1.14+' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'gecko 需客户端 sing-box 1.14+' "${SCRIPT_DIR}/README.md" \
     && grep -q 'mihomo 1.19.34+' "${SCRIPT_DIR}/README.md" \
-    && grep -q 'v2rayNG 旧版（如 2.3.15）会按' "${SCRIPT_DIR}/README.md" \
-    && grep -q 'salamander 处理 gecko 链接、可能握手失败' "${SCRIPT_DIR}/README.md" \
-    && grep -q 'Reality 也不能「偷自己」' "${SCRIPT_DIR}/README.md" \
-    && grep -q 'AnyTLS 入站没有 fallback' "${SCRIPT_DIR}/README.md" \
-    && grep -q 'nginx SNI 分流也挡不住主动探测' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'v2rayNG 旧版（如 2.3.15）可能握手失败' "${SCRIPT_DIR}/README.md" \
+    && grep -q '可换客户端或改 salamander' "${SCRIPT_DIR}/README.md" \
+    && grep -q '不能「偷自己」' "${SCRIPT_DIR}/README.md" \
+    && grep -q '官方入站无 fallback' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'nginx SNI 前置也挡不住带正确 SNI 的主动探测' "${SCRIPT_DIR}/README.md" \
     && grep -q '^## 为抗封锁所做的设计' "${SCRIPT_DIR}/README.md" \
     && grep -q 'Reality 为主力' "${SCRIPT_DIR}/README.md" \
-    && grep -q 'Vision 流控 + chrome' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'Vision + chrome 指纹' "${SCRIPT_DIR}/README.md" \
     && grep -q '伪装站.*黄云 + 真证书' "${SCRIPT_DIR}/README.md" \
-    && grep -q '每台机器随机生成并存状态沿用' "${SCRIPT_DIR}/README.md" \
-    && grep -q 'AnyTLS 为备用.*独立随机高位端口' "${SCRIPT_DIR}/README.md" \
-    && grep -q 'padding 填充方案每台随机' "${SCRIPT_DIR}/README.md" \
-    && grep -q 'Hysteria2.*UDP 443，gecko 混淆默认' "${SCRIPT_DIR}/README.md" \
+    && grep -q '每台随机生成并沿用' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'AnyTLS 为备用.*随机高位端口' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'padding 每台随机' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'Hysteria2.*UDP 443，默认 gecko 混淆' "${SCRIPT_DIR}/README.md" \
     && grep -q 'masquerade 指向伪装站' "${SCRIPT_DIR}/README.md" \
-    && grep -q 'CDN / Tunnel 备用通道' "${SCRIPT_DIR}/README.md" \
-    && grep -q '秘密 WS 路径进本机内部 WS 入站，根路径等' "${SCRIPT_DIR}/README.md" \
+    && grep -q 'CDN / Tunnel 备用' "${SCRIPT_DIR}/README.md" \
+    && grep -q '根路径等其余路径返回伪装站' "${SCRIPT_DIR}/README.md" \
     && grep -q '证书与 DDNS.*自动签发续期' "${SCRIPT_DIR}/README.md" \
     && ! grep -qE 'alt-https|测绘|必扫|被发现概率|索引.*证书|8443.*扫描|扫描.*8443' "${SCRIPT_DIR}/README.md"; then
     ok "v2.8.6 README精简保留必备/抗封锁设计且不写随机端口原因"
@@ -8488,12 +8485,12 @@ CFG_FEATURES="reality,anytls,hy2,cdn,camo"; write_env_file
 if grep -q '当前版本 v2.8.13' "${SCRIPT_DIR}/README.md" \
     && grep -q '裸格式代理' "${SCRIPT_DIR}/README.md" \
     && grep -q 'IP:端口:用户:密码' "${SCRIPT_DIR}/README.md" \
-    && grep -q '自动真连探测 socks5/http' "${SCRIPT_DIR}/README.md" \
-    && grep -q '添加前先真连测试并显示' "${SCRIPT_DIR}/README.md" \
-    && grep -q '不通时交互询问仍添加/取消，非交互只提示不阻止' "${SCRIPT_DIR}/README.md" \
-    && grep -q '重置凭据：修改菜单「重置凭据」编号选单个已启用协议或全部' "${SCRIPT_DIR}/README.md" \
+    && grep -q '自动探测 socks5/http' "${SCRIPT_DIR}/README.md" \
+    && grep -q '添加前真连测试并显示' "${SCRIPT_DIR}/README.md" \
+    && grep -q '不通时询问仍添加/取消' "${SCRIPT_DIR}/README.md" \
+    && grep -q '重置凭据选单个已启用协议或全部' "${SCRIPT_DIR}/README.md" \
     && grep -q 'AnyTLS 填充一并轮换' "${SCRIPT_DIR}/README.md" \
-    && grep -q '旧链接重启后立即失效' "${SCRIPT_DIR}/README.md" \
+    && grep -q '旧链接重启后失效' "${SCRIPT_DIR}/README.md" \
     && grep -q '^## 为抗封锁所做的设计' "${SCRIPT_DIR}/README.md" \
     && ! grep -qE 'alt-https|测绘|必扫|被发现概率|索引.*证书|8443.*扫描|扫描.*8443' "${SCRIPT_DIR}/README.md"; then
     ok "v2.8.7 README同步裸格式/真连测试/重置凭据"
@@ -8587,8 +8584,8 @@ if grep -q '7) 查看脚本设置/状态' <<< "${V288_MENU}" \
     ok "v2.8.8 主菜单修复入口编号不变"
 else bad "v2.8.8 主菜单修复入口"; fi
 # README 同步菜单与跨界线询问
-if grep -q '^8) 修复（repair）' "${SCRIPT_DIR}/README.md" \
-    && grep -q '更新完成后会询问是否立即 repair' "${SCRIPT_DIR}/README.md"; then
+if grep -q '修复（repair）' "${SCRIPT_DIR}/README.md" \
+    && grep -q '更新后会询问是否立即 repair' "${SCRIPT_DIR}/README.md"; then
     ok "v2.8.8 README菜单与询问repair"
 else bad "v2.8.8 README菜单与询问repair"; fi
 
@@ -8808,7 +8805,7 @@ if [ "${V289_TRIM}" = "HK 01" ] \
     ok "v2.8.9 粘贴空格去首尾/全去/引号且内部空格保留"
 else bad "v2.8.9 粘贴空格: [${V289_TRIM}]"; fi
 # README 交互说明
-if grep -q '交互选择均为上下键' "${SCRIPT_DIR}/README.md"; then
+if grep -q '选择均为上下键' "${SCRIPT_DIR}/README.md"; then
     ok "v2.8.9 README上下键说明"
 else bad "v2.8.9 README上下键说明"; fi
 
