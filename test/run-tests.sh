@@ -360,15 +360,15 @@ assert all(i > hc for i in cdn), cdn
 assert len(idx) == len(v4) + len(v6) + len(cdn)
 PYEOF
 V282_V4ONLY="$(CFG_PUBLIC_IPV6=""; print_client_info links)"
-if printf '%s' "${V282_V4ONLY}" | grep -q '^IPv4 节点:' \
-    && ! printf '%s' "${V282_V4ONLY}" | grep -q '^IPv6 节点:' \
-    && ! printf '%s' "${V282_V4ONLY}" | grep -q -- '-v6'; then
+if grep -q '^IPv4 节点:' <<< "${V282_V4ONLY}" \
+    && ! grep -q '^IPv6 节点:' <<< "${V282_V4ONLY}" \
+    && ! grep -q -- '-v6' <<< "${V282_V4ONLY}"; then
     ok "v2.8.2 只有IPv4时不显示IPv6组"
 else bad "v2.8.2 只有IPv4分组"; fi
 V282_V6ONLY="$(CFG_PUBLIC_IPV4=""; print_client_info links)"
-if printf '%s' "${V282_V6ONLY}" | grep -q '^IPv6 节点:' \
-    && ! printf '%s' "${V282_V6ONLY}" | grep -q '^IPv4 节点:' \
-    && ! printf '%s' "${V282_V6ONLY}" | grep -q -- '-v4'; then
+if grep -q '^IPv6 节点:' <<< "${V282_V6ONLY}" \
+    && ! grep -q '^IPv4 节点:' <<< "${V282_V6ONLY}" \
+    && ! grep -q -- '-v4' <<< "${V282_V6ONLY}"; then
     ok "v2.8.2 只有IPv6时不显示IPv4组"
 else bad "v2.8.2 只有IPv6分组"; fi
 save_client_info
@@ -539,11 +539,11 @@ for _ in $(seq 1 20); do
         gap=$((cur - prev)); prev="${cur}"
         [ "${gap}" -ge 4 ] && [ "${gap}" -le 10 ] || rand_ok=0
     done
-    printf '%s' "${CFG_CAMO_UPTIME}" | grep -qE '^99\.(8[0-9]|9[0-9])$' || rand_ok=0
+    grep -qE '^99\.(8[0-9]|9[0-9])$' <<< "${CFG_CAMO_UPTIME}" || rand_ok=0
     [ "${CFG_CAMO_EMPLOYEES}" -ge 800 ] && [ "${CFG_CAMO_EMPLOYEES}" -le 5000 ] \
         && [ $((CFG_CAMO_EMPLOYEES % 100)) -eq 0 ] || rand_ok=0
     [ "${CFG_CAMO_OFFICES}" -ge 3 ] && [ "${CFG_CAMO_OFFICES}" -le 12 ] || rand_ok=0
-    printf '%s' "${CFG_CAMO_EXT}" | grep -qE '^[0-9]{4}$' || rand_ok=0
+    grep -qE '^[0-9]{4}$' <<< "${CFG_CAMO_EXT}" || rand_ok=0
 done
 [ "${rand_ok}" = "1" ] \
     && ok "公告间隔/指标随机范围合法" || bad "公告间隔/指标随机范围合法"
@@ -816,15 +816,15 @@ cmd_add_outbound relay-store "${TMP}/jp.json" none >/dev/null
     && [ -z "$(cred_field relay-store anytls_password)" ] \
     && ok "零绑定添加不生成凭据" || bad "零绑定添加凭据"
 STORE_INFO="$(print_client_info)"
-if printf '%s' "${STORE_INFO}" | grep -q 'relay-store-\|-relay-store'; then
+if grep -q 'relay-store-\|-relay-store' <<< "${STORE_INFO}"; then
     bad "零绑定出站不应进节点池"
 else
     ok "零绑定出站不进节点池"
 fi
-printf '%s' "${STORE_INFO}" | grep -q 'relay-store -> 未绑定（仅存储）' \
+grep -q 'relay-store -> 未绑定（仅存储）' <<< "${STORE_INFO}" \
     && ok "节点池标注未绑定（仅存储）" || bad "未绑定标注"
 LIST_OUT="$(cmd_list_outbounds)"
-printf '%s' "${LIST_OUT}" | grep -q 'relay-store.*未绑定（仅存储）' \
+grep -q 'relay-store.*未绑定（仅存储）' <<< "${LIST_OUT}" \
     && ok "list-outbounds 标注未绑定" || bad "list-outbounds 未绑定标注"
 write_singbox_config "${TMP}/config-store.json"
 python3 - "${TMP}/config-store.json" <<'PYEOF' && ok "零绑定不生成入站用户/路由" || bad "零绑定入站用户/路由"
@@ -839,14 +839,14 @@ PYEOF
 cmd_set_binding relay-store anytls >/dev/null
 STORE_PW="$(cred_field relay-store anytls_password)"
 STORE_INFO="$(print_client_info)"
-[ -n "${STORE_PW}" ] && printf '%s' "${STORE_INFO}" | grep -q '#hk1-AnyTLS-relay-store-v4' \
+[ -n "${STORE_PW}" ] && grep -q '#hk1-AnyTLS-relay-store-v4' <<< "${STORE_INFO}" \
     && ok "零绑定后绑定出现节点" || bad "绑定后出现节点"
 cmd_set_binding relay-store none >/dev/null
 [ -z "$(outbound_bindings relay-store)" ] \
     && [ "$(cred_field relay-store anytls_password)" = "${STORE_PW}" ] \
     && ok "set-binding none 清空且凭据保留" || bad "set-binding none"
 STORE_INFO="$(print_client_info)"
-if printf '%s' "${STORE_INFO}" | grep -q 'AnyTLS-relay-store'; then
+if grep -q 'AnyTLS-relay-store' <<< "${STORE_INFO}"; then
     bad "解绑后节点应消失"
 else
     ok "解绑后节点消失"
@@ -948,23 +948,23 @@ fi
 # 已安装菜单第一项查看节点（进子菜单选链接，再返回退出）
 write_env_file
 MENU_OUT="$(printf '1\n1\n0\n0\n' | menu_installed 2>&1)"
-printf '%s' "${MENU_OUT}" | grep -q '1) 查看现有节点' \
-    && printf '%s' "${MENU_OUT}" | grep -q '1) 节点链接' \
-    && printf '%s' "${MENU_OUT}" | grep -q '2) Clash YAML' \
-    && printf '%s' "${MENU_OUT}" | grep -q '节点池' \
+grep -q '1) 查看现有节点' <<< "${MENU_OUT}" \
+    && grep -q '1) 节点链接' <<< "${MENU_OUT}" \
+    && grep -q '2) Clash YAML' <<< "${MENU_OUT}" \
+    && grep -q '节点池' <<< "${MENU_OUT}" \
     && ok "已安装菜单第一项查看现有节点" || bad "已安装菜单第一项查看现有节点"
 
 # v2.6.0 菜单首页只一行版本+协议，完整状态选 7 才显示
 V260_MENU_HOME="$(printf '0\n' | menu_installed 2>&1)"
 V260_MENU_STATUS="$(printf '7\n0\n' | menu_installed 2>&1)"
-if printf '%s' "${V260_MENU_HOME}" | grep -q 'singbox-lite .*，协议:' \
-    && printf '%s' "${V260_MENU_HOME}" | grep -q '7) 查看脚本设置/状态' \
-    && ! printf '%s' "${V260_MENU_HOME}" | grep -q '已装协议:' \
-    && ! printf '%s' "${V260_MENU_HOME}" | grep -q '节点名前缀:'; then
+if grep -q 'singbox-lite .*，协议:' <<< "${V260_MENU_HOME}" \
+    && grep -q '7) 查看脚本设置/状态' <<< "${V260_MENU_HOME}" \
+    && ! grep -q '已装协议:' <<< "${V260_MENU_HOME}" \
+    && ! grep -q '节点名前缀:' <<< "${V260_MENU_HOME}"; then
     ok "v2.6.0 菜单首页只一行不刷状态"
 else bad "v2.6.0 菜单首页: ${V260_MENU_HOME}"; fi
-printf '%s' "${V260_MENU_STATUS}" | grep -q '已装协议:' \
-    && printf '%s' "${V260_MENU_STATUS}" | grep -q '节点名前缀:' \
+grep -q '已装协议:' <<< "${V260_MENU_STATUS}" \
+    && grep -q '节点名前缀:' <<< "${V260_MENU_STATUS}" \
     && ok "v2.6.0 菜单7显示完整状态汇总" || bad "v2.6.0 菜单7状态"
 
 # v2.6.1 子菜单提示行间空行 + 增删协议拆开（增加只列未安装并
@@ -992,21 +992,21 @@ PYEOF
 V261_LIST_OK=1
 for f in reality anytls hy2 cdn ss2022; do
     if feature_enabled "${f}"; then
-        printf '%s' "${V261_ADD}" | grep -qE "^  [0-9]+\) ${f}（" && V261_LIST_OK=0
-        printf '%s' "${V261_DEL}" | grep -qE "^  [0-9]+\) ${f}（" || V261_LIST_OK=0
+        grep -qE "^  [0-9]+\) ${f}（" <<< "${V261_ADD}" && V261_LIST_OK=0
+        grep -qE "^  [0-9]+\) ${f}（" <<< "${V261_DEL}" || V261_LIST_OK=0
     else
-        printf '%s' "${V261_ADD}" | grep -qE "^  [0-9]+\) ${f}（" || V261_LIST_OK=0
-        printf '%s' "${V261_DEL}" | grep -qE "^  [0-9]+\) ${f}（" && V261_LIST_OK=0
+        grep -qE "^  [0-9]+\) ${f}（" <<< "${V261_ADD}" || V261_LIST_OK=0
+        grep -qE "^  [0-9]+\) ${f}（" <<< "${V261_DEL}" && V261_LIST_OK=0
     fi
 done
 [ "${V261_LIST_OK}" -eq 1 ] \
     && ok "v2.6.1 增加只列未安装/删除只列已安装" \
     || bad "v2.6.1 增删列表: add=${V261_ADD} del=${V261_DEL}"
 # v2.6.2 伪装站不进增删列表，协议行只注明含伪装站
-if ! printf '%s' "${V261_ADD}" | grep -qE '^  [0-9]+\) camo（' \
-    && ! printf '%s' "${V261_DEL}" | grep -qE '^  [0-9]+\) camo（' \
-    && ! printf '%s' "${V261_DEL}" | grep -q '伪装站 https://' \
-    && printf '%s' "${V261_ADD}" | grep -q '已安装: reality,anytls,hy2,cdn（含伪装站）' \
+if ! grep -qE '^  [0-9]+\) camo（' <<< "${V261_ADD}" \
+    && ! grep -qE '^  [0-9]+\) camo（' <<< "${V261_DEL}" \
+    && ! grep -q '伪装站 https://' <<< "${V261_DEL}" \
+    && grep -q '已安装: reality,anytls,hy2,cdn（含伪装站）' <<< "${V261_ADD}" \
     && [ "$(protocols_display)" = "reality,anytls,hy2,cdn（含伪装站）" ]; then
     ok "v2.6.2 增删列表移除camo且协议行注明含伪装站"
 else bad "v2.6.2 camo列表: add=${V261_ADD} del=${V261_DEL} display=$(protocols_display)"; fi
@@ -1032,10 +1032,10 @@ esac
 CFG_FEATURES="reality,anytls,hy2,cdn,camo"
 CFG_PORT=443 CFG_CDN_ORIGIN_PORT=23456
 RULES="$(needed_firewall_rules | sort -u | tr '\n' ' ')"
-if printf '%s' "${RULES}" | grep -q '443/tcp' \
-    && printf '%s' "${RULES}" | grep -q '443/udp' \
-    && printf '%s' "${RULES}" | grep -q '23456/tcp' \
-    && printf '%s' "${RULES}" | grep -q '80/tcp'; then
+if grep -q '443/tcp' <<< "${RULES}" \
+    && grep -q '443/udp' <<< "${RULES}" \
+    && grep -q '23456/tcp' <<< "${RULES}" \
+    && grep -q '80/tcp' <<< "${RULES}"; then
     ok "防火墙规则清单 TCP/UDP 分开"
 else
     bad "防火墙规则清单: ${RULES}"
@@ -1111,9 +1111,9 @@ check_updates >"${TMP}/check.log" 2>&1
     && ok "v2.7.8 统一检查四项可更新" \
     || bad "统一检查四项: ${UPD_SCRIPT_STATE}/${UPD_SINGBOX_STATE}/${UPD_NGINX_STATE}/${UPD_ACME_STATE} ${UPD_SELECTABLE[*]}"
 TABLE_OUT="$(print_update_table)"
-printf '%s' "${TABLE_OUT}" | grep -q "\[1\] 脚本.*${SCRIPT_VERSION} -> 9.9.9.*可更新" \
-    && printf '%s' "${TABLE_OUT}" | grep -q '\[3\] nginx.*1.24.0-2ubuntu7 -> 1.26.3-3ubuntu1.*可更新' \
-    && printf '%s' "${TABLE_OUT}" | grep -q '\[4\] acme.sh.*3.1.8 -> 3.1.9.*可更新' \
+grep -q "\[1\] 脚本.*${SCRIPT_VERSION} -> 9.9.9.*可更新" <<< "${TABLE_OUT}" \
+    && grep -q '\[3\] nginx.*1.24.0-2ubuntu7 -> 1.26.3-3ubuntu1.*可更新' <<< "${TABLE_OUT}" \
+    && grep -q '\[4\] acme.sh.*3.1.8 -> 3.1.9.*可更新' <<< "${TABLE_OUT}" \
     && ok "更新对照表编号与版本" || bad "更新对照表: ${TABLE_OUT}"
 # 纯中转机不用 nginx：即使装有/未装都显示不需要跳过且不可选（P2）
 CFG_FEATURES="ss2022"
@@ -1122,8 +1122,8 @@ check_updates >"${TMP}/check2.log" 2>&1
 TABLE2_OUT="$(print_update_table)"
 [ "${UPD_NGINX_STATE}" = "not-needed" ] && [ "${UPD_ACME_STATE}" = "not-needed" ] \
     && [ "${UPD_SELECTABLE[*]}" = "script singbox" ] \
-    && printf '%s' "${TABLE2_OUT}" | grep -q 'nginx.*不需要（跳过）' \
-    && printf '%s' "${TABLE2_OUT}" | grep -q 'acme.sh.*不需要（跳过）' \
+    && grep -q 'nginx.*不需要（跳过）' <<< "${TABLE2_OUT}" \
+    && grep -q 'acme.sh.*不需要（跳过）' <<< "${TABLE2_OUT}" \
     && ok "纯中转 nginx/acme 不需要跳过" || bad "纯中转 nginx/acme 状态: ${UPD_NGINX_STATE}/${UPD_ACME_STATE}"
 rm -f "${TMP}/nginx-absent"
 
@@ -1145,7 +1145,7 @@ CFG_FEATURES="reality,camo" CFG_VERSION="1.14.9"
 write_env_file
 rm -f "${NGINX_CONF}"
 MENU_UPD_OUT="$(printf '1\ny\n' | auto_check_updates 2>&1)"
-printf '%s' "${MENU_UPD_OUT}" | grep -q '更新完成: nginx 1.26.3-3ubuntu1' \
+grep -q '更新完成: nginx 1.26.3-3ubuntu1' <<< "${MENU_UPD_OUT}" \
     && grep -q 'apt-get install -y --only-upgrade nginx libnginx-mod-stream' "${TMP}/apt.log" \
     && ok "自动检查多选更新 nginx" || bad "自动检查多选更新 nginx: ${MENU_UPD_OUT}"
 export PATH="${OLD_PATH}"
@@ -1156,10 +1156,10 @@ unset SINGBOX_LITE_ALLOW_FILE_UPDATE SINGBOX_LITE_UPDATE_URL SINGBOX_LITE_GITHUB
 # 缺依赖检测：PATH 只剩空目录时应列出 curl/jq/ss 等
 mkdir -p "${TMP}/emptybin"
 MISSING_OUT="$(PATH="${TMP}/emptybin" missing_basic_tools)"
-printf '%s' "${MISSING_OUT}" | grep -q '^curl curl$' \
-    && printf '%s' "${MISSING_OUT}" | grep -q '^jq jq$' \
-    && printf '%s' "${MISSING_OUT}" | grep -q '^ss(iproute2) iproute2$' \
-    && printf '%s' "${MISSING_OUT}" | grep -q '^ca-certificates ca-certificates$' \
+grep -q '^curl curl$' <<< "${MISSING_OUT}" \
+    && grep -q '^jq jq$' <<< "${MISSING_OUT}" \
+    && grep -q '^ss(iproute2) iproute2$' <<< "${MISSING_OUT}" \
+    && grep -q '^ca-certificates ca-certificates$' <<< "${MISSING_OUT}" \
     && ok "缺基础依赖检测列出工具与包名" || bad "缺基础依赖检测: ${MISSING_OUT}"
 # 工具齐全时不报缺失（当前环境）
 if [ -z "$(missing_basic_tools)" ]; then
@@ -1171,14 +1171,14 @@ fi
 REFUSE_OUT="$(PATH="${TMP}/emptybin" ASSUME_YES=0 ensure_basic_tools </dev/null 2>&1)"
 REFUSE_RC=$?
 [ "${REFUSE_RC}" -ne 0 ] \
-    && printf '%s' "${REFUSE_OUT}" | grep -q 'apt-get install -y curl jq' \
+    && grep -q 'apt-get install -y curl jq' <<< "${REFUSE_OUT}" \
     && ok "缺依赖非交互拒绝退出" || bad "缺依赖非交互拒绝: rc=${REFUSE_RC} ${REFUSE_OUT}"
 # 交互拒绝（pty 输入 n）：退出不留文件
 if command -v script >/dev/null 2>&1; then
     PTY_OUT="$(printf 'n\n' | script -qec "/bin/bash -c 'source \"${SCRIPT_DIR}/install.sh\"; ASSUME_YES=0; PATH=\"${TMP}/emptybin\"; ensure_basic_tools'" /dev/null 2>&1)"
     PTY_RC=$?
     [ "${PTY_RC}" -ne 0 ] \
-        && printf '%s' "${PTY_OUT}" | grep -q '已取消，未做任何改动' \
+        && grep -q '已取消，未做任何改动' <<< "${PTY_OUT}" \
         && ok "缺依赖交互拒绝退出" || bad "缺依赖交互拒绝: rc=${PTY_RC} ${PTY_OUT}"
 else
     ok "缺依赖交互拒绝退出（无 script 命令，跳过）"
@@ -1225,7 +1225,7 @@ rm -f "${TMP}/stubbin/curl"
 APTFAIL_OUT="$(PATH="${TMP}/stubbin" ASSUME_YES=1 APT_UPDATED=0 ensure_basic_tools 2>&1)"
 APTFAIL_RC=$?
 [ "${APTFAIL_RC}" -ne 0 ] \
-    && printf '%s' "${APTFAIL_OUT}" | grep -q 'apt 锁被占用' \
+    && grep -q 'apt 锁被占用' <<< "${APTFAIL_OUT}" \
     && ok "apt 失败友好报错" || bad "apt 失败报错: rc=${APTFAIL_RC} ${APTFAIL_OUT}"
 
 # ---- v2.3.0 独立端口架构 ----
@@ -1769,7 +1769,7 @@ UPDATE_OUT="$(
     cmd_update_singbox 2>&1
 )"
 if [ ! -e "${TMP}/download-called" ] \
-    && printf '%s' "${UPDATE_OUT}" | grep -q '已是最新版.*未下载'; then
+    && grep -q '已是最新版.*未下载' <<< "${UPDATE_OUT}"; then
     ok "update 已最新先查后下不下载"
 else bad "update 先查后下: ${UPDATE_OUT}"; fi
 # remove-outbound 失败报具体原因/服务状态/回滚结果，恢复后可重试成功
@@ -1787,9 +1787,9 @@ cmd_add_outbound relay-rmtest "${TMP}/jp.json" none >/dev/null 2>&1
 export FAIL_FLAG="${TMP}/fail-flag"; touch "${FAIL_FLAG}"
 RM_OUT="$( (cmd_remove_outbound relay-rmtest) 2>&1 )"
 rm -f "${FAIL_FLAG}"
-if printf '%s' "${RM_OUT}" | grep -q '删除中转出站 relay-rmtest 失败' \
-    && printf '%s' "${RM_OUT}" | grep -q '服务状态' \
-    && printf '%s' "${RM_OUT}" | grep -q '已随回滚恢复' \
+if grep -q '删除中转出站 relay-rmtest 失败' <<< "${RM_OUT}" \
+    && grep -q '服务状态' <<< "${RM_OUT}" \
+    && grep -q '已随回滚恢复' <<< "${RM_OUT}" \
     && [ -f "${OUTBOUNDS_DIR}/relay-rmtest.json" ]; then
     ok "remove-outbound 失败报原因/服务状态/回滚恢复"
 else bad "remove-outbound 失败信息: ${RM_OUT}"; fi
@@ -1803,8 +1803,8 @@ printf 'CERT4' > "${UN_TMP}/etc/singbox-lite/cert.pem"
 printf '{}' > "${UN_TMP}/etc/singbox-lite/config.json"
 printf 'KEY4' > "${UN_TMP}/etc/singbox-lite/key.pem"
 UN_OUT="$(bash "${TMP}/uninstall-driver.sh" "${UN_TMP}" "${SCRIPT_DIR}" 0 2>&1)"
-if printf '%s' "${UN_OUT}" | grep -q '证书已保留在备份目录' \
-    && printf '%s' "${UN_OUT}" | grep -q '重装时需重新准备并输入 CF Token'; then
+if grep -q '证书已保留在备份目录' <<< "${UN_OUT}" \
+    && grep -q '重装时需重新准备并输入 CF Token' <<< "${UN_OUT}"; then
     ok "普通卸载提示证书保留+重装备 Token"
 else bad "普通卸载完成提示: ${UN_OUT}"; fi
 ASSUME_YES=0
@@ -1905,7 +1905,7 @@ cmd_set_node_name_prefix none >/dev/null 2>&1
 # status 显示当前前缀
 CFG_NODE_NAME_PREFIX="SG-ZENIX"
 STATUS_OUT="$(status_summary 2>/dev/null)"
-printf '%s' "${STATUS_OUT}" | grep -q '节点名前缀: SG-ZENIX' \
+grep -q '节点名前缀: SG-ZENIX' <<< "${STATUS_OUT}" \
     && ok "status 显示节点名前缀" || bad "status 前缀行"
 CFG_NODE_NAME_PREFIX="hk1"; write_env_file
 
@@ -1963,33 +1963,33 @@ sys.stdout.write(out.decode(errors="replace"))
 PYEOF
 }
 PTY_OUT="$(run_prefix_pty install '')"
-printf '%s' "${PTY_OUT}" | grep -q '1) 自动生成（SG-ZENIX）' \
-    && printf '%s' "${PTY_OUT}" | grep -q 'RESULT:SG-ZENIX' \
+grep -q '1) 自动生成（SG-ZENIX）' <<< "${PTY_OUT}" \
+    && grep -q 'RESULT:SG-ZENIX' <<< "${PTY_OUT}" \
     && ok "安装前缀回车默认自动生成" || bad "安装前缀默认: ${PTY_OUT}"
 PTY_OUT="$(run_prefix_pty install '2\nHK-01')"
-printf '%s' "${PTY_OUT}" | grep -q 'RESULT:HK-01' \
+grep -q 'RESULT:HK-01' <<< "${PTY_OUT}" \
     && ok "安装前缀选 2 自定义" || bad "安装前缀自定义: ${PTY_OUT}"
 PTY_OUT="$(run_prefix_pty install '3')"
-printf '%s' "${PTY_OUT}" | tr -d '\r' | grep -q 'RESULT:$' \
+grep -q 'RESULT:$' <<< "${PTY_OUT//$'\r'/}" \
     && ok "安装前缀选 3 无前缀" || bad "安装前缀无前缀: ${PTY_OUT}"
 PTY_OUT="$(run_prefix_pty install '9\n1')"
-printf '%s' "${PTY_OUT}" | grep -q '输入不合法' \
-    && printf '%s' "${PTY_OUT}" | grep -q 'RESULT:SG-ZENIX' \
+grep -q '输入不合法' <<< "${PTY_OUT}" \
+    && grep -q 'RESULT:SG-ZENIX' <<< "${PTY_OUT}" \
     && ok "安装前缀非法重选" || bad "安装前缀非法: ${PTY_OUT}"
 PTY_OUT="$(run_prefix_pty menu '1')"
-printf '%s' "${PTY_OUT}" | grep -q '改节点名前缀（当前 OLD）' \
-    && printf '%s' "${PTY_OUT}" | grep -q 'SET:auto' \
+grep -q '改节点名前缀（当前 OLD）' <<< "${PTY_OUT}" \
+    && grep -q 'SET:auto' <<< "${PTY_OUT}" \
     && ok "修改菜单前缀选 1 自动生成" || bad "菜单前缀自动: ${PTY_OUT}"
 PTY_OUT="$(run_prefix_pty menu '2\nJP-02')"
-printf '%s' "${PTY_OUT}" | grep -q 'SET:JP-02' \
+grep -q 'SET:JP-02' <<< "${PTY_OUT}" \
     && ok "修改菜单前缀选 2 自定义" || bad "菜单前缀自定义: ${PTY_OUT}"
 PTY_OUT="$(run_prefix_pty menu '3')"
-printf '%s' "${PTY_OUT}" | grep -q 'SET:none' \
+grep -q 'SET:none' <<< "${PTY_OUT}" \
     && ok "修改菜单前缀选 3 无前缀" || bad "菜单前缀无前缀: ${PTY_OUT}"
 PTY_OUT="$(run_prefix_pty menu '9\n0')"
-printf '%s' "${PTY_OUT}" | grep -q '输入不合法' \
-    && ! printf '%s' "${PTY_OUT}" | grep -q 'SET:' \
-    && printf '%s' "${PTY_OUT}" | grep -q 'DONE' \
+grep -q '输入不合法' <<< "${PTY_OUT}" \
+    && ! grep -q 'SET:' <<< "${PTY_OUT}" \
+    && grep -q 'DONE' <<< "${PTY_OUT}" \
     && ok "修改菜单前缀非法重选、0 返回不改" || bad "菜单前缀返回: ${PTY_OUT}"
 
 
@@ -2012,7 +2012,7 @@ if grep -q '新前缀（只输前缀，回车=%s，0 返回）' "${SCRIPT_DIR}/i
     && grep -q '名称前缀（只输前缀，回车=%s' "${SCRIPT_DIR}/install.sh" \
     && grep -q "printf '%s（回车=%s，0 返回）" "${SCRIPT_DIR}/install.sh" \
     && grep -q '选择（回车=1）' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '选择（回车=%d）' "${SCRIPT_DIR}/install.sh" \
+    && grep -qF '选择（回车=${#reset_opts[@]}）' "${SCRIPT_DIR}/install.sh" \
     && grep -q '出站名（回车=%s' "${SCRIPT_DIR}/install.sh"; then
     ok "v2.6.3 默认值输入提示体现回车采用"
 else bad "v2.6.3 默认值提示"; fi
@@ -2021,9 +2021,9 @@ CFG_CAMO_DOMAIN="www.example.com"; CFG_CDN_DOMAIN="cdn.example.com"
 CFG_REALITY_TARGET="www.microsoft.com"
 V263_RAND="$(random_cdn_prefix example.com)"
 V263_CDN_IN="$(prompt_cdn_prefix example.com <<<"" 2>"${TMP}/cdn-prompt.log")"
-if printf '%s' "${V263_RAND}" | grep -Eq '^cdn[0-9a-f]{8}$' \
+if grep -Eq '^cdn[0-9a-f]{8}$' <<< "${V263_RAND}" \
     && [ "${V263_RAND}.example.com" != "${CFG_CAMO_DOMAIN}" ] \
-    && printf '%s' "${V263_CDN_IN}" | grep -Eq '^cdn[0-9a-f]{8}$' \
+    && grep -Eq '^cdn[0-9a-f]{8}$' <<< "${V263_CDN_IN}" \
     && grep -q '回车=随机 cdn' "${TMP}/cdn-prompt.log" \
     && [ "$(prompt_cdn_prefix example.com <<<"mycdn" 2>/dev/null)" = "mycdn" ]; then
     ok "v2.6.3 CDN前缀回车随机且提示体现"
@@ -2056,7 +2056,7 @@ prompt_camo_prefix example.com <<<"portal" 2>/dev/null
     && [ "${CFG_CAMO_COMPANY}" = "Harborlight Technologies" ] \
     && ok "交互伪装前缀自定义不影响公司名" || bad "交互自定义前缀: ${CFG_CAMO_PREFIX}"
 prompt_camo_prefix example.com <<EOF 2>/dev/null
-bad prefix
+bad_prefix
 intranet
 EOF
 [ "${CFG_CAMO_PREFIX}" = "intranet" ] \
@@ -2220,8 +2220,8 @@ printf 'FEATURES=ss2022\nWARP_MODE=zero-trust\nWARP_DOMAINS=example.org\n' \
     > "${TMP}/warp-zt.env"
 V260_ZT_OUT="$( (SINGBOX_ENV_FILE="${TMP}/warp-zt.env" load_input) 2>&1 )"; V260_ZT_RC=$?
 if [ "${V260_ZT_RC}" -ne 0 ] \
-    && printf '%s' "${V260_ZT_OUT}" | grep -q '该模式已在 v2.6.0 取消' \
-    && printf '%s' "${V260_ZT_OUT}" | grep -q '改用 free'; then
+    && grep -q '该模式已在 v2.6.0 取消' <<< "${V260_ZT_OUT}" \
+    && grep -q '改用 free' <<< "${V260_ZT_OUT}"; then
     ok "v2.6.0 load_input ZT模式明确拒绝并提示改free"
 else bad "v2.6.0 load_input ZT: rc=${V260_ZT_RC} ${V260_ZT_OUT}"; fi
 
@@ -2525,22 +2525,22 @@ port_in_use() { return 0; }
 udp_port_in_use() { return 0; }
 DOCTOR_OUT="$(doctor_run 2>&1)"; DOCTOR_RC=$?
 if [ "${DOCTOR_RC}" -eq 0 ] \
-    && printf '%s' "${DOCTOR_OUT}" | grep -q '✓ sing-box 服务' \
-    && printf '%s' "${DOCTOR_OUT}" | grep -q '✓ AnyTLS 端口：8443/TCP' \
-    && printf '%s' "${DOCTOR_OUT}" | grep -q '✓ Hy2 端口：443/UDP' \
-    && printf '%s' "${DOCTOR_OUT}" | grep -q '✓ 主证书：剩余' \
-    && printf '%s' "${DOCTOR_OUT}" | grep -q '✓ DDNS 最近结果' \
-    && printf '%s' "${DOCTOR_OUT}" | grep -q '✓ 伪装域名黄云' \
-    && printf '%s' "${DOCTOR_OUT}" | grep -q '✓ CDN 域名黄云' \
-    && printf '%s' "${DOCTOR_OUT}" | grep -q '✓ 伪装站：本地 HTTPS 200' \
-    && printf '%s' "${DOCTOR_OUT}" | grep -q '汇总: ✓'; then
+    && grep -q '✓ sing-box 服务' <<< "${DOCTOR_OUT}" \
+    && grep -q '✓ AnyTLS 端口：8443/TCP' <<< "${DOCTOR_OUT}" \
+    && grep -q '✓ Hy2 端口：443/UDP' <<< "${DOCTOR_OUT}" \
+    && grep -q '✓ 主证书：剩余' <<< "${DOCTOR_OUT}" \
+    && grep -q '✓ DDNS 最近结果' <<< "${DOCTOR_OUT}" \
+    && grep -q '✓ 伪装域名黄云' <<< "${DOCTOR_OUT}" \
+    && grep -q '✓ CDN 域名黄云' <<< "${DOCTOR_OUT}" \
+    && grep -q '✓ 伪装站：本地 HTTPS 200' <<< "${DOCTOR_OUT}" \
+    && grep -q '汇总: ✓' <<< "${DOCTOR_OUT}"; then
     ok "doctor 全项通过汇总"
 else bad "doctor 全项通过 rc=${DOCTOR_RC}"; printf '%s\n' "${DOCTOR_OUT}"; fi
 # doctor 有 ✗ 时退出码非零
 port_in_use() { [ "$1" != "8443" ]; }
 DOCTOR_OUT="$(doctor_run 2>&1)"; DOCTOR_RC=$?
 if [ "${DOCTOR_RC}" -ne 0 ] \
-    && printf '%s' "${DOCTOR_OUT}" | grep -q '✗ AnyTLS 端口：8443/TCP 未监听'; then
+    && grep -q '✗ AnyTLS 端口：8443/TCP 未监听' <<< "${DOCTOR_OUT}"; then
     ok "doctor 失败项退出码非零"
 else bad "doctor 失败退出码 rc=${DOCTOR_RC}"; fi
 # 恢复真实 port_in_use（test-nodes 选空闲端口要用）
@@ -2562,27 +2562,27 @@ udp_port_in_use() {
 make_test_cert "${TMP}/short-cert.pem" "${TMP}/short-key.pem" 1 www.example.com
 DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
 DOCTOR_CERT_OUT="$(doctor_cert "${TMP}/short-cert.pem" 测试证书 www.example.com)"
-printf '%s' "${DOCTOR_CERT_OUT}" | grep -q '⚠ 测试证书：剩余' \
+grep -q '⚠ 测试证书：剩余' <<< "${DOCTOR_CERT_OUT}" \
     && ok "doctor 证书临期警告" || bad "doctor 证书临期: ${DOCTOR_CERT_OUT}"
 # WARP 启用时经出口查 IP
 CFG_WARP_ENABLED=1; CFG_WARP_READY=1; CFG_WARP_MODE="$(jq -r .mode "${WARP_CRED_PATH}")"
 CFG_WARP_DOMAINS="example.org"
 DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
 DOCTOR_WARP_OUT="$(doctor_warp)"
-printf '%s' "${DOCTOR_WARP_OUT}" | grep -q '✓ WARP：.*出口 IP 203.0.113.99' \
+grep -q '✓ WARP：.*出口 IP 203.0.113.99' <<< "${DOCTOR_WARP_OUT}" \
     && ok "doctor WARP 出口连通" || bad "doctor WARP: ${DOCTOR_WARP_OUT}"
 CFG_WARP_ENABLED=0; CFG_WARP_READY=0
 # 节点自测：全协议 + 绑定中转组合，出口 IP/耗时，不回显凭据
 TEST_PW="$(cred_field direct anytls_password)"
 TEST_NODES_OUT="$(test_nodes_run 2>&1)"; TEST_NODES_RC=$?
 if [ "${TEST_NODES_RC}" -eq 0 ] \
-    && printf '%s' "${TEST_NODES_OUT}" | grep -q '✓ hk1-Reality-v4：通，出口 IP 203.0.113.99' \
-    && printf '%s' "${TEST_NODES_OUT}" | grep -q '✓ hk1-AnyTLS-relay-hk-v4' \
-    && printf '%s' "${TEST_NODES_OUT}" | grep -q '✓ hk1-Hy2-relay-hk-v4' \
-    && printf '%s' "${TEST_NODES_OUT}" | grep -q '✓ hk1-CDN' \
-    && printf '%s' "${TEST_NODES_OUT}" | grep -q '✓ hk1-SS2022-v4' \
-    && printf '%s' "${TEST_NODES_OUT}" | grep -q '汇总: 7/7 个节点通' \
-    && ! printf '%s' "${TEST_NODES_OUT}" | grep -qF "${TEST_PW}"; then
+    && grep -q '✓ hk1-Reality-v4：通，出口 IP 203.0.113.99' <<< "${TEST_NODES_OUT}" \
+    && grep -q '✓ hk1-AnyTLS-relay-hk-v4' <<< "${TEST_NODES_OUT}" \
+    && grep -q '✓ hk1-Hy2-relay-hk-v4' <<< "${TEST_NODES_OUT}" \
+    && grep -q '✓ hk1-CDN' <<< "${TEST_NODES_OUT}" \
+    && grep -q '✓ hk1-SS2022-v4' <<< "${TEST_NODES_OUT}" \
+    && grep -q '汇总: 7/7 个节点通' <<< "${TEST_NODES_OUT}" \
+    && ! grep -qF "${TEST_PW}" <<< "${TEST_NODES_OUT}"; then
     ok "test-nodes 全节点通且不回显凭据"
 else bad "test-nodes rc=${TEST_NODES_RC}"; printf '%s\n' "${TEST_NODES_OUT}"; fi
 # 客户端 outbound JSON 各协议合法
@@ -2596,7 +2596,7 @@ ok "node_client_outbound_json 五协议合法"
 curl() { return 1; }
 TEST_NODES_OUT="$(test_nodes_run 2>&1)"; TEST_NODES_RC=$?
 if [ "${TEST_NODES_RC}" -ne 0 ] \
-    && printf '%s' "${TEST_NODES_OUT}" | grep -q '汇总: 0/7 个节点通'; then
+    && grep -q '汇总: 0/7 个节点通' <<< "${TEST_NODES_OUT}"; then
     ok "test-nodes 不通退出码非零"
 else bad "test-nodes 不通 rc=${TEST_NODES_RC}"; fi
 unset -f curl
@@ -2622,25 +2622,25 @@ mkdir -p "$(dirname "${ENV_PATH}")" "$(dirname "${BIN_PATH}")" "${UNIT_DIR}"
 [ -f "${UNIT_DIR}/singbox-lite.service" ] || : > "${UNIT_DIR}/singbox-lite.service"
 journalctl() { printf 'journalctl %s\n' "$*"; }
 LOGS_OUT="$(cmd_logs nginx 20)"
-printf '%s' "${LOGS_OUT}" | grep -q -- '-n 20 -u singbox-lite-nginx.service' \
+grep -q -- '-n 20 -u singbox-lite-nginx.service' <<< "${LOGS_OUT}" \
     && ok "logs nginx 指定行数" || bad "logs nginx: ${LOGS_OUT}"
 LOGS_OUT="$(cmd_logs timers)"
-printf '%s' "${LOGS_OUT}" | grep -q 'singbox-lite-ddns.service' \
-    && printf '%s' "${LOGS_OUT}" | grep -q 'singbox-lite-renew.service' \
+grep -q 'singbox-lite-ddns.service' <<< "${LOGS_OUT}" \
+    && grep -q 'singbox-lite-renew.service' <<< "${LOGS_OUT}" \
     && ok "logs timers 默认 50 行" || bad "logs timers: ${LOGS_OUT}"
 if (cmd_logs bogus) >/dev/null 2>&1; then bad "logs 拒绝非法目标"; else ok "logs 拒绝非法目标"; fi
 if (cmd_logs singbox 0) >/dev/null 2>&1; then bad "logs 拒绝 0 行"; else ok "logs 拒绝 0 行"; fi
 MENU_LOGS_OUT="$(printf '2\n20\n0\n' | menu_logs 2>&1)"
-printf '%s' "${MENU_LOGS_OUT}" | grep -q '1) sing-box' \
-    && printf '%s' "${MENU_LOGS_OUT}" | grep -q 'singbox-lite-nginx.service' \
+grep -q '1) sing-box' <<< "${MENU_LOGS_OUT}" \
+    && grep -q 'singbox-lite-nginx.service' <<< "${MENU_LOGS_OUT}" \
     && ok "日志菜单选项式" || bad "日志菜单: ${MENU_LOGS_OUT}"
 unset -f journalctl
 # 主菜单含 doctor/test-nodes/logs 入口，help 同步
 MENU_OUT="$(printf '0\n' | menu_installed 2>&1)"
-printf '%s' "${MENU_OUT}" | grep -q '4) 健康自检（doctor）' \
-    && printf '%s' "${MENU_OUT}" | grep -q '5) 节点连通性自测' \
-    && printf '%s' "${MENU_OUT}" | grep -q '6) 查看日志' \
-    && ! printf '%s' "${MENU_OUT}" | grep -q '2) 更新' \
+grep -q '4) 健康自检（doctor）' <<< "${MENU_OUT}" \
+    && grep -q '5) 节点连通性自测' <<< "${MENU_OUT}" \
+    && grep -q '6) 查看日志' <<< "${MENU_OUT}" \
+    && ! grep -q '2) 更新' <<< "${MENU_OUT}" \
     && ok "主菜单 doctor/test-nodes/logs 入口" || bad "主菜单新入口"
 HELP_OUT="$(usage)"
 # 字符串匹配不用 grep -q：大文本 pipefail 下 grep 早退 SIGPIPE 会误报
@@ -2652,7 +2652,7 @@ case "${HELP_OUT}" in *'install.sh logs'*) ;; *) HELP_OK=0 ;; esac
 # 安装/修改完成提示：--yes 只提示不跑，抑制开关无输出
 ASSUME_YES=1
 OFFER_OUT="$(offer_test_nodes)"
-printf '%s' "${OFFER_OUT}" | grep -q 'singbox test-nodes' \
+grep -q 'singbox test-nodes' <<< "${OFFER_OUT}" \
     && ok "完成提示 test-nodes（--yes 不自动跑）" || bad "offer 提示"
 [ -z "$(SINGBOX_LITE_NO_TEST_NODES_PROMPT=1 offer_test_nodes)" ] \
     && ok "offer 抑制开关" || bad "offer 抑制"
@@ -2668,7 +2668,7 @@ PARSER_OPTS="$(sed -n '/^cli_validate_opts()/,/^}/p' "${SCRIPT_DIR}/install.sh" 
 README_BAD_OPTS=""
 for opt in ${README_OPTS}; do
     case "${opt}" in --only-upgrade|--help|--version|--token-file) continue ;; esac
-    printf '%s\n' "${PARSER_OPTS}" | grep -qx -- "${opt}" \
+    grep -qx -- "${opt}" <<< "${PARSER_OPTS}" \
         || README_BAD_OPTS="${README_BAD_OPTS} ${opt}"
 done
 if [ -z "${README_BAD_OPTS}" ] \
@@ -2778,19 +2778,19 @@ DRIVER
 TRAP_OUT="$(bash "${TMP}/trap-driver.sh" "${SCRIPT_DIR}" int 2>&1)"; TRAP_RC=$?
 if [ "${TRAP_RC}" -eq 130 ] \
     && [ "$(printf '%s' "${TRAP_OUT}" | grep -c ROLLED_INSTALL)" = "1" ] \
-    && ! printf '%s' "${TRAP_OUT}" | grep -q SHOULD_NOT_REACH; then
+    && ! grep -q SHOULD_NOT_REACH <<< "${TRAP_OUT}"; then
     ok "INT trap 回滚后 exit 130"
 else bad "INT trap rc=${TRAP_RC}: ${TRAP_OUT}"; fi
 TRAP_OUT="$(bash "${TMP}/trap-driver.sh" "${SCRIPT_DIR}" term 2>&1)"; TRAP_RC=$?
 if [ "${TRAP_RC}" -eq 143 ] \
-    && printf '%s' "${TRAP_OUT}" | grep -q ROLLED_CHANGE \
-    && ! printf '%s' "${TRAP_OUT}" | grep -q SHOULD_NOT_REACH; then
+    && grep -q ROLLED_CHANGE <<< "${TRAP_OUT}" \
+    && ! grep -q SHOULD_NOT_REACH <<< "${TRAP_OUT}"; then
     ok "TERM trap 回滚后 exit 143"
 else bad "TERM trap rc=${TRAP_RC}: ${TRAP_OUT}"; fi
 TRAP_OUT="$(bash "${TMP}/trap-driver.sh" "${SCRIPT_DIR}" reenter 2>&1)"; TRAP_RC=$?
 if [ "${TRAP_RC}" -eq 130 ] \
     && [ "$(printf '%s' "${TRAP_OUT}" | grep -c ROLLED_INSTALL)" = "1" ] \
-    && ! printf '%s' "${TRAP_OUT}" | grep -q SHOULD_NOT_REACH; then
+    && ! grep -q SHOULD_NOT_REACH <<< "${TRAP_OUT}"; then
     ok "trap 防重入（回滚中再来信号不二次回滚）"
 else bad "trap 防重入 rc=${TRAP_RC}: ${TRAP_OUT}"; fi
 
@@ -2942,7 +2942,7 @@ else
 fi
 # 修改菜单启用展示端口
 MENU_MOD_OUT="$(printf '1\n2\n0\n0\n' | menu_modify 2>&1)"
-printf '%s' "${MENU_MOD_OUT}" | grep -q 'anytls（独立端口 8443/TCP）' \
+grep -q 'anytls（独立端口 8443/TCP）' <<< "${MENU_MOD_OUT}" \
     && ok "菜单增删协议展示各协议端口" || bad "菜单启用展示端口"
 
 # 11) CLI 参数带入交互默认值 + 非交互一次性预校验
@@ -2966,9 +2966,9 @@ PREVAL_OUT="$(CLI_OUTBOUND_SPECS=(); WITH_FEATURES="anytls,cdn"; \
     SINGBOX_ENV_FILE="${TMP}/empty.env"; install_prevalidate_noninteractive 2>&1)"
 PREVAL_RC=$?
 if [ "${PREVAL_RC}" -ne 0 ] \
-    && printf '%s' "${PREVAL_OUT}" | grep -q 'CLOUDFLARE_TOKEN' \
-    && printf '%s' "${PREVAL_OUT}" | grep -q 'ZONE_NAME' \
-    && ! printf '%s' "${PREVAL_OUT}" | grep -q 'CDN_PREFIX'; then
+    && grep -q 'CLOUDFLARE_TOKEN' <<< "${PREVAL_OUT}" \
+    && grep -q 'ZONE_NAME' <<< "${PREVAL_OUT}" \
+    && ! grep -q 'CDN_PREFIX' <<< "${PREVAL_OUT}"; then
     ok "非交互预校验一次性列全缺失"
 else
     bad "非交互预校验列全: rc=${PREVAL_RC} ${PREVAL_OUT}"
@@ -2982,7 +2982,7 @@ PREVAL_OUT="$(CLI_OUTBOUND_SPECS=("bad=${TMP}/nonexistent.json:anytls"); \
     WITH_FEATURES="anytls"; SINGBOX_ENV_FILE="${TMP}/preval.env"; \
     install_prevalidate_noninteractive 2>&1)"
 PREVAL_RC=$?
-if [ "${PREVAL_RC}" -ne 0 ] && printf '%s' "${PREVAL_OUT}" | grep -q '出站'; then
+if [ "${PREVAL_RC}" -ne 0 ] && grep -q '出站' <<< "${PREVAL_OUT}"; then
     ok "非交互预校验出站提前报错"
 else
     bad "非交互预校验出站: rc=${PREVAL_RC} ${PREVAL_OUT}"
@@ -3631,7 +3631,7 @@ P2_UPD_OUT="$(
     cmd_update_singbox 2>&1
 )"
 if [ ! -e "${TMP}/p2-download-called" ] \
-    && printf '%s' "${P2_UPD_OUT}" | grep -q '拒绝降级'; then
+    && grep -q '拒绝降级' <<< "${P2_UPD_OUT}"; then
     ok "sing-box源版本旧拒绝降级不下载"
 else
     bad "sing-box降级: ${P2_UPD_OUT}"
@@ -3641,7 +3641,7 @@ P2_UPD_OUT="$(
     download_singbox() { DOWNLOADED_VERSION="1.0.0"; printf 'x' > "$2"; }
     cmd_update_singbox 2>&1
 )"
-printf '%s' "${P2_UPD_OUT}" | grep -q '拒绝降级' \
+grep -q '拒绝降级' <<< "${P2_UPD_OUT}" \
     && ok "sing-box下载版本旧拒绝替换" || bad "sing-box下载降级: ${P2_UPD_OUT}"
 UPD_SINGBOX_LATEST=""
 # 21) 纯中转不更新 nginx
@@ -3848,11 +3848,11 @@ cat > "${TMP}/p2-danger.json" <<'EOF'
  "certificate_path":"/etc/passwd"},"bogus_field":1}
 EOF
 P2_DANGERS="$(outbound_json_dangers "${TMP}/p2-danger.json")"
-if printf '%s' "${P2_DANGERS}" | grep -q 'detour' \
-    && printf '%s' "${P2_DANGERS}" | grep -q 'tls.insecure' \
-    && printf '%s' "${P2_DANGERS}" | grep -q 'certificate_path' \
-    && printf '%s' "${P2_DANGERS}" | grep -q '私网' \
-    && printf '%s' "${P2_DANGERS}" | grep -q '未知顶层字段 bogus_field'; then
+if grep -q 'detour' <<< "${P2_DANGERS}" \
+    && grep -q 'tls.insecure' <<< "${P2_DANGERS}" \
+    && grep -q 'certificate_path' <<< "${P2_DANGERS}" \
+    && grep -q '私网' <<< "${P2_DANGERS}" \
+    && grep -q '未知顶层字段 bogus_field' <<< "${P2_DANGERS}"; then
     ok "outbound危险字段逐项检出"
 else
     bad "危险字段检出: ${P2_DANGERS}"
@@ -3978,12 +3978,12 @@ grep -q 'grep -qxF' "${SCRIPT_DIR}/install.sh" \
 # 枚举大小写
 reset_cfg; CFG_FEATURES="ss2022"; CFG_SS_PORT=23456
 P3_YAML_OUT="$(print_client_info YAML 2>&1)"
-printf '%s' "${P3_YAML_OUT}" | grep -q '未知显示模式' \
+grep -q '未知显示模式' <<< "${P3_YAML_OUT}" \
     && bad "P3 show YAML大写应接受" || ok "P3 枚举大小写统一(show YAML)"
 # 协议多选混入未知编号整组重问
 reset_cfg
 P3_FEAT_OUT="$(printf '1 9\n2\n' | prompt_features_interactive 2>&1)"
-if printf '%s' "${P3_FEAT_OUT}" | grep -q '本组选择已作废'; then
+if grep -q '本组选择已作废' <<< "${P3_FEAT_OUT}"; then
     ok "P3 协议多选未知编号整组重问"
 else bad "P3 协议多选重问: ${P3_FEAT_OUT}"; fi
 # 28) 状态摘要已禁用域名/纯SS2022主端口
@@ -3991,15 +3991,15 @@ reset_cfg; CFG_FEATURES="ss2022"; CFG_SS_PORT=23456; CFG_PORT=443
 CFG_CAMO_DOMAIN="www.example.com"; CFG_CDN_DOMAIN="cdn.example.com"
 CFG_PUBLIC_IPV4="203.0.113.10"
 P3_STATUS="$(status_summary 2>/dev/null)"
-if printf '%s' "${P3_STATUS}" | grep -q '伪装域名\|CDN 域名\|主端口'; then
+if grep -q '伪装域名\|CDN 域名\|主端口' <<< "${P3_STATUS}"; then
     bad "P3 状态摘要不应显示已禁用域名/纯SS主端口: ${P3_STATUS}"
 else ok "P3 状态摘要隐藏已禁用域名与纯SS主端口"; fi
-printf '%s' "${P3_STATUS}" | grep -q 'SS2022 端口: 23456' \
+grep -q 'SS2022 端口: 23456' <<< "${P3_STATUS}" \
     && ok "P3 状态摘要显示SS2022端口" || bad "P3 状态SS端口"
 # test-nodes 无公网IP不测127
 P3_TN_OUT="$(CFG_PUBLIC_IPV4=""; CFG_PUBLIC_IPV6=""; test_nodes_run 2>&1)"
-if printf '%s' "${P3_TN_OUT}" | grep -q '无公网 IP 记录，跳过' \
-    && ! printf '%s' "${P3_TN_OUT}" | grep -q '127.0.0.1.*通'; then
+if grep -q '无公网 IP 记录，跳过' <<< "${P3_TN_OUT}" \
+    && ! grep -q '127.0.0.1.*通' <<< "${P3_TN_OUT}"; then
     ok "P3 test-nodes无公网IP跳过不测127"
 else bad "P3 test-nodes无IP: ${P3_TN_OUT}"; fi
 # README/菜单同步静态检查
@@ -4013,17 +4013,17 @@ done
 grep -q 'ss/socks/http/vless/vmess/trojan/hy2/tuic/anytls' "${SCRIPT_DIR}/install.sh" \
     && ok "P3 出站提示列全类型" || bad "P3 出站提示类型"
 grep -q '1) 增加协议' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '  1) 添加出站' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '  4) 改绑定（仅中转出站）' "${SCRIPT_DIR}/install.sh" \
+    && grep -q "'1) 添加出站'" "${SCRIPT_DIR}/install.sh" \
+    && grep -q "'4) 改绑定（仅中转出站）'" "${SCRIPT_DIR}/install.sh" \
     && ok "P3 修改菜单增删协议/出站编号化" || bad "P3 菜单编号化"
 grep -q 'cert_reissue_needed' "${SCRIPT_DIR}/install.sh" \
     && ok "P3 启用协议重签警告按需" || bad "P3 重签警告"
 # 29) CDN 防火墙提示
 reset_cfg; CFG_FEATURES="cdn,camo"; CFG_PORT=443; CFG_CDN_ORIGIN_PORT=23456
 P3_FW="$(firewall_reminder 2>&1)"
-printf '%s' "${P3_FW}" | grep -q 'CDN 回源端口全网开放' \
-    && printf '%s' "${P3_FW}" | grep -q '秘密 WS 路径' \
-    && ! printf '%s' "${P3_FW}" | grep -q '只放行 CF IP 段' \
+grep -q 'CDN 回源端口全网开放' <<< "${P3_FW}" \
+    && grep -q '秘密 WS 路径' <<< "${P3_FW}" \
+    && ! grep -q '只放行 CF IP 段' <<< "${P3_FW}" \
     && ok "v2.6.0 CDN回源全网开放+秘密路径说明" || bad "v2.6.0 CDN防火墙说明"
 # CDN 私钥属主不过宽
 reset_cfg; CFG_FEATURES="anytls,cdn,camo"
@@ -4033,7 +4033,7 @@ if key_needs_service_user "${KEY_PATH}"; then
     bad "P3 CDN私钥不应归服务用户"
 else ok "P3 CDN私钥保持root"; fi
 check "P3 伪装私钥归服务用户" key_needs_service_user "${CAMO_KEY_PATH}"
-printf '%s' "$(cert_reload_cmd "${KEY_PATH}")" | grep -q 'chown root:root' \
+grep -q 'chown root:root' <<< "$(cert_reload_cmd "${KEY_PATH}")" \
     && ok "P3 CDN私钥续期收回root" || bad "P3 CDN私钥reload属主"
 # unit 沙箱
 write_units
@@ -4132,14 +4132,14 @@ else ok "v2.6.0 ZT登录/OTP/token代码已移除"; fi
 # json_escape C0
 P3_JSON="\"$(json_escape "$(printf 'a\x01\x08\x0c\x1fb')")\""
 if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
-    && printf '%s' "${P3_JSON}" | grep -q 'u0001' \
-    && printf '%s' "${P3_JSON}" | grep -q 'u001f'; then
+    && grep -q 'u0001' <<< "${P3_JSON}" \
+    && grep -q 'u001f' <<< "${P3_JSON}"; then
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.8.8"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.8.8' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.8.8" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.8.9"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.8.9' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.8.9" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -4317,11 +4317,11 @@ except ChildProcessError:
 sys.stdout.write(out.decode(errors="replace"))
 PYEOF
 )"
-if printf '%s' "${P1_OB_OUT}" | grep -q 'detour' \
-    && printf '%s' "${P1_OB_OUT}" | grep -q 'tls.insecure' \
-    && printf '%s' "${P1_OB_OUT}" | grep -q '私网' \
-    && printf '%s' "${P1_OB_OUT}" | grep -q '确认仍要使用这条出站' \
-    && printf '%s' "${P1_OB_OUT}" | grep -q 'PROMPT_OK name=relay-danger type=socks'; then
+if grep -q 'detour' <<< "${P1_OB_OUT}" \
+    && grep -q 'tls.insecure' <<< "${P1_OB_OUT}" \
+    && grep -q '私网' <<< "${P1_OB_OUT}" \
+    && grep -q '确认仍要使用这条出站' <<< "${P1_OB_OUT}" \
+    && grep -q 'PROMPT_OK name=relay-danger type=socks' <<< "${P1_OB_OUT}"; then
     ok "P1交互出站危险清单与确认提示终端可见"
 else
     bad "P1交互出站危险确认可见: ${P1_OB_OUT}"
@@ -4363,8 +4363,8 @@ except ChildProcessError:
 sys.stdout.write(out.decode(errors="replace"))
 PYEOF
 )"
-if printf '%s' "${P1_OB_OUT2}" | grep -q '危险字段未确认' \
-    && printf '%s' "${P1_OB_OUT2}" | grep -q 'PROMPT_SKIP'; then
+if grep -q '危险字段未确认' <<< "${P1_OB_OUT2}" \
+    && grep -q 'PROMPT_SKIP' <<< "${P1_OB_OUT2}"; then
     ok "P1危险确认选n回重输可跳过不退出"
 else
     bad "P1危险确认选n: ${P1_OB_OUT2}"
@@ -4390,13 +4390,13 @@ P1_GLOB_OUT="$(
     printf 'backup=%s\n' "$(backup_cert_pairs | head -n 1 | cut -d'|' -f1)"
 )"
 rm -f "${OUTBOUNDS_DIR}/globtest.json"
-if printf '%s' "${P1_GLOB_OUT}" | grep -qx 'warp=\*.example.com' \
-    && printf '%s' "${P1_GLOB_OUT}" | grep -qx 'query=\*.example.com' \
-    && printf '%s' "${P1_GLOB_OUT}" | grep -qx 'feat=reality,ss2022' \
-    && printf '%s' "${P1_GLOB_OUT}" | grep -qx 'ipv4=rejected' \
-    && printf '%s' "${P1_GLOB_OUT}" | grep -qx 'star=rejected' \
-    && printf '%s' "${P1_GLOB_OUT}" | grep -q 'globtest' \
-    && printf '%s' "${P1_GLOB_OUT}" | grep -q 'backup=.*cert.pem'; then
+if grep -qx 'warp=\*.example.com' <<< "${P1_GLOB_OUT}" \
+    && grep -qx 'query=\*.example.com' <<< "${P1_GLOB_OUT}" \
+    && grep -qx 'feat=reality,ss2022' <<< "${P1_GLOB_OUT}" \
+    && grep -qx 'ipv4=rejected' <<< "${P1_GLOB_OUT}" \
+    && grep -qx 'star=rejected' <<< "${P1_GLOB_OUT}" \
+    && grep -q 'globtest' <<< "${P1_GLOB_OUT}" \
+    && grep -q 'backup=.*cert.pem' <<< "${P1_GLOB_OUT}"; then
     ok "P1 glob不改写输入且意向glob仍可用"
 else
     bad "P1 glob: ${P1_GLOB_OUT}"
@@ -4529,7 +4529,7 @@ for snap_mode in change-absent change-present install-present install-absent; do
         install-absent) SNAP_WANT="INSTALL_ABSENT_OK" ;;
         *) SNAP_WANT="PRESENT_OK" ;;
     esac
-    if printf '%s' "${SNAP_OUT}" | grep -qx "${SNAP_WANT}"; then
+    if grep -qx "${SNAP_WANT}" <<< "${SNAP_OUT}"; then
         ok "P1快照对称回滚 ${snap_mode}"
     else
         bad "P1快照对称回滚 ${snap_mode}: ${SNAP_OUT}"
@@ -4544,10 +4544,10 @@ printf 'UNKNOWN_FUTURE_FIELD=xyz\nMALFORMED_LINE_NO_EQUALS\n' >> "${ENV_PATH}"
 P1_ENV_BOTH="$(READ_ENV_WARNED_KEYS=" "; read_env_file 2>&1; printf 'features=%s\n---SECOND---\n' "${CFG_FEATURES}"; read_env_file 2>&1)"
 P1_ENV_OUT="${P1_ENV_BOTH%%---SECOND---*}"
 P1_ENV_OUT2="${P1_ENV_BOTH##*---SECOND---}"
-if printf '%s' "${P1_ENV_OUT}" | grep -q '未知字段 UNKNOWN_FUTURE_FIELD' \
-    && printf '%s' "${P1_ENV_OUT}" | grep -q '无法解析的行' \
-    && printf '%s' "${P1_ENV_OUT}" | grep -q 'features=' \
-    && ! printf '%s' "${P1_ENV_OUT2}" | grep -q 'UNKNOWN_FUTURE_FIELD'; then
+if grep -q '未知字段 UNKNOWN_FUTURE_FIELD' <<< "${P1_ENV_OUT}" \
+    && grep -q '无法解析的行' <<< "${P1_ENV_OUT}" \
+    && grep -q 'features=' <<< "${P1_ENV_OUT}" \
+    && ! grep -q 'UNKNOWN_FUTURE_FIELD' <<< "${P1_ENV_OUT2}"; then
     ok "审查1未知状态字段告警忽略且只告警一次"
 else
     bad "审查1未知字段: ${P1_ENV_OUT} / ${P1_ENV_OUT2}"
@@ -4637,8 +4637,8 @@ P1_SAVED_GETENT="$(declare -f getent 2>/dev/null || true)"
 getent() { return 2; }
 P1_DOCTOR_OUT="$(doctor_cdn_preferred 2>&1)"
 if [ -n "${P1_SAVED_GETENT}" ]; then eval "${P1_SAVED_GETENT}"; else unset -f getent; fi
-if printf '%s' "${P1_DOCTOR_OUT}" | grep -q 'CDN 优选域名' \
-    && printf '%s' "${P1_DOCTOR_OUT}" | grep -q '解析失败'; then
+if grep -q 'CDN 优选域名' <<< "${P1_DOCTOR_OUT}" \
+    && grep -q '解析失败' <<< "${P1_DOCTOR_OUT}"; then
     ok "审查8 doctor优选域名解析失败警告"
 else
     bad "审查8 doctor优选域名: ${P1_DOCTOR_OUT}"
@@ -4647,7 +4647,7 @@ fi
 # 子进程新 source（本进程 port_in_use 已被前文 stub 覆盖）
 P1_SS_OUT="$(bash -c 'source "$1/install.sh"; set +e; hash -r; PATH=/nonexistent-none; port_in_use 443' _ "${SCRIPT_DIR}" 2>&1)"; P1_SS_RC=$?
 if [ "${P1_SS_RC}" -ne 0 ] \
-    && printf '%s' "${P1_SS_OUT}" | grep -q '缺少 ss' \
+    && grep -q '缺少 ss' <<< "${P1_SS_OUT}" \
     && ! grep -q 'exec 3<>/dev/tcp' "${SCRIPT_DIR}/install.sh"; then
     ok "审查9无ss明示不回退/dev/tcp"
 else
@@ -4670,7 +4670,7 @@ P1_LOG_OUT="$(
     ASSUME_YES=1 validate_outbound_json "${TMP}/sentinel-ob.json" 2>&1
     printf '\n'
 )"
-if printf '%s' "${P1_LOG_OUT}" | grep -q 'SENTINEL-'; then
+if grep -q 'SENTINEL-' <<< "${P1_LOG_OUT}"; then
     bad "审查10日志泄漏凭据样值"
 elif grep -E '(log|warn) "[^"]*\$\{(CFG_TOKEN|CFG_REALITY_PRIVATE_KEY|CFG_HY2_OBFS_PASSWORD|CFG_SS_SERVER_PSK)' \
         "${SCRIPT_DIR}/install.sh" >/dev/null; then
@@ -4704,11 +4704,11 @@ cat > "${TMP}/p2b-wg.json" <<'EOF'
    "allowed_ips":["10.0.0.0/8","0.0.0.0/0"]}]}
 EOF
 P2B_DANGERS="$(outbound_json_dangers "${TMP}/p2b-wg.json")"
-if printf '%s' "${P2B_DANGERS}" | grep -q 'system_interface' \
-    && printf '%s' "${P2B_DANGERS}" | grep -q 'interface_name' \
-    && printf '%s' "${P2B_DANGERS}" | grep -q 'listen_port' \
-    && printf '%s' "${P2B_DANGERS}" | grep -q 'allowed_ips=10.0.0.0/8' \
-    && printf '%s' "${P2B_DANGERS}" | grep -q '::ffff:7f00:1'; then
+if grep -q 'system_interface' <<< "${P2B_DANGERS}" \
+    && grep -q 'interface_name' <<< "${P2B_DANGERS}" \
+    && grep -q 'listen_port' <<< "${P2B_DANGERS}" \
+    && grep -q 'allowed_ips=10.0.0.0/8' <<< "${P2B_DANGERS}" \
+    && grep -q '::ffff:7f00:1' <<< "${P2B_DANGERS}"; then
     ok "P2 WG危险字段进确认清单"
 else
     bad "P2 WG危险字段: ${P2B_DANGERS}"
@@ -4716,8 +4716,8 @@ fi
 printf '{"type":"shadowsocks","server":"127.1","server_port":8388,"method":"aes-256-gcm","password":"x","plugin":"/bin/sh"}' \
     > "${TMP}/p2b-ss.json"
 P2B_DANGERS="$(outbound_json_dangers "${TMP}/p2b-ss.json")"
-printf '%s' "${P2B_DANGERS}" | grep -q 'plugin' \
-    && printf '%s' "${P2B_DANGERS}" | grep -q '127.1' \
+grep -q 'plugin' <<< "${P2B_DANGERS}" \
+    && grep -q '127.1' <<< "${P2B_DANGERS}" \
     && ok "P2 SS plugin与127.1检出" || bad "P2 SS plugin: ${P2B_DANGERS}"
 printf '{"type":"vless","server":"203.0.113.1","server_port":"443","uuid":"x"}' \
     > "${TMP}/p2b-type.json"
@@ -4832,15 +4832,15 @@ if cert_reusable "${TMP}/p2b-self-cert.pem" "${TMP}/p2b-self-key.pem" \
 else ok "P2 自签证书不复用"; fi
 DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
 P2B_DOC="$(doctor_cert "${TMP}/p2b-self-cert.pem" 测试证书 www.example.com)"
-printf '%s' "${P2B_DOC}" | grep -q '✗ 测试证书：自签' \
+grep -q '✗ 测试证书：自签' <<< "${P2B_DOC}" \
     && ok "P2 doctor自签判失败" || bad "P2 doctor自签: ${P2B_DOC}"
 make_test_cert "${TMP}/p2b-ca-cert.pem" "${TMP}/p2b-ca-key.pem" 90 www.example.com
 DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
 P2B_DOC="$(doctor_cert "${TMP}/p2b-ca-cert.pem" 测试证书 cdn.example.com)"
-printf '%s' "${P2B_DOC}" | grep -q '✗ 测试证书：SAN 不精确覆盖' \
+grep -q '✗ 测试证书：SAN 不精确覆盖' <<< "${P2B_DOC}" \
     && ok "P2 doctor SAN不覆盖判失败" || bad "P2 doctor SAN: ${P2B_DOC}"
 P2B_DOC="$(doctor_cert "${TMP}/p2b-ca-cert.pem" 测试证书 www.example.com)"
-printf '%s' "${P2B_DOC}" | grep -q '✓ 测试证书：.*issuer.*Test CA' \
+grep -q '✓ 测试证书：.*issuer.*Test CA' <<< "${P2B_DOC}" \
     && ok "P2 doctor CA证书报issuer通过" || bad "P2 doctor issuer: ${P2B_DOC}"
 
 # 5) 修改路径：enable camo 查 80、set-port DDNS 失败非零、预校验列全
@@ -4869,7 +4869,7 @@ P2B_SETPORT_OUT="$(
 )"
 P2B_SETPORT_RC=$?
 if [ "${P2B_SETPORT_RC}" -eq 7 ] \
-    && printf '%s' "${P2B_SETPORT_OUT}" | grep -q '同步失败.*singbox ddns'; then
+    && grep -q '同步失败.*singbox ddns' <<< "${P2B_SETPORT_OUT}"; then
     ok "P2 set-port DDNS失败报部分成功非零退出"
 else
     bad "P2 set-port DDNS失败: rc=${P2B_SETPORT_RC} ${P2B_SETPORT_OUT}"
@@ -4894,7 +4894,7 @@ P2B_PREVAL_RC=$?
 P2B_PREVAL_OK=1
 for pat in CLOUDFLARE_TOKEN ZONE_NAME 前缀 REALITY_DOMAIN PUBLIC_IPV4 \
         HY2_OBFS SS_PORT FIREWALL_AUTO WARP; do
-    printf '%s' "${P2B_PREVAL_OUT}" | grep -q "${pat}" || P2B_PREVAL_OK=0
+    grep -q "${pat}" <<< "${P2B_PREVAL_OUT}" || P2B_PREVAL_OK=0
 done
 if [ "${P2B_PREVAL_RC}" -ne 0 ] && [ "${P2B_PREVAL_OK}" -eq 1 ]; then
     ok "P2 非交互预校验一次性列全字段问题"
@@ -4980,8 +4980,8 @@ chmod 600 "${WARP_CRED_PATH}"
 P2B_WARP_STATUS="$(warp_status_text)"
 DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
 P2B_WARP_DOC="$(doctor_warp)"
-if printf '%s' "${P2B_WARP_STATUS}" | grep -q '凭据字段损坏' \
-    && printf '%s' "${P2B_WARP_DOC}" | grep -q '实际未生效' \
+if grep -q '凭据字段损坏' <<< "${P2B_WARP_STATUS}" \
+    && grep -q '实际未生效' <<< "${P2B_WARP_DOC}" \
     && ! warp_active; then
     ok "P2 WARP READY与实际不一致如实展示"
 else
@@ -5076,8 +5076,8 @@ systemctl() { printf 'inactive\n'; return 3; }
     && ok "P3 service_state inactive单行" || bad "P3 service_state: $(service_state x)"
 DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
 P3_DOC_SVC="$(doctor_service singbox-lite.service sing-box服务 1)"
-if printf '%s' "${P3_DOC_SVC}" | grep -q '状态 inactive' \
-    && ! printf '%s' "${P3_DOC_SVC}" | grep -qx '未知'; then
+if grep -q '状态 inactive' <<< "${P3_DOC_SVC}" \
+    && ! grep -qx '未知' <<< "${P3_DOC_SVC}"; then
     ok "P3 doctor服务inactive无裸未知行"
 else bad "P3 doctor服务状态: ${P3_DOC_SVC}"; fi
 
@@ -5088,11 +5088,11 @@ CFG_PUBLIC_IPV4_SOURCE="auto"; CFG_PUBLIC_IPV6_SOURCE="manual"
 CFG_NODE_NAME_PREFIX=""; CFG_WARP_ENABLED=0
 curl() { printf '203.0.113.20'; }
 P3_STATUS="$(status_summary 2>&1)"
-printf '%s' "${P3_STATUS}" | grep -q '公网 IP 已变化.*203.0.113.20' \
+grep -q '公网 IP 已变化.*203.0.113.20' <<< "${P3_STATUS}" \
     && ok "P3 状态摘要IP变化提示真探测" || bad "P3 IP变化提示: ${P3_STATUS}"
 CFG_PUBLIC_IPV4_SOURCE="manual"
 P3_STATUS="$(status_summary 2>&1)"
-if printf '%s' "${P3_STATUS}" | grep -q '公网 IP 已变化'; then
+if grep -q '公网 IP 已变化' <<< "${P3_STATUS}"; then
     bad "P3 手动IP不应报变化"
 else ok "P3 手动IP不比对探测值"; fi
 curl() { return 1; }
@@ -5210,13 +5210,13 @@ cf_get_ssl_mode() { return 1; }
 cf_api_raw() { return 1; }
 P3_SSL1="$(cf_set_ssl_strict zone1 example.com main quiet 2>&1)"
 P3_SSL2="$(cf_set_ssl_strict zone1 example.com main quiet 2>&1)"
-if printf '%s' "${P3_SSL1}" | grep -q '只提示这一次' && [ -z "${P3_SSL2}" ]; then
+if grep -q '只提示这一次' <<< "${P3_SSL1}" && [ -z "${P3_SSL2}" ]; then
     ok "P3 DDNS SSL quiet失败只警告一次"
 else bad "P3 DDNS SSL降噪: 1=${P3_SSL1} 2=${P3_SSL2}"; fi
 cf_api_raw() { printf '{"success":true}'; }
 P3_SSL1="$(cf_set_ssl_strict zone1 example.com main quiet 2>&1)"
 P3_SSL2="$(cf_set_ssl_strict zone1 example.com main quiet 2>&1)"
-if printf '%s' "${P3_SSL1}" | grep -q '已确保为 Full' && [ -z "${P3_SSL2}" ]; then
+if grep -q '已确保为 Full' <<< "${P3_SSL1}" && [ -z "${P3_SSL2}" ]; then
     ok "P3 DDNS SSL quiet成功只报一次"
 else bad "P3 DDNS SSL成功降噪: 1=${P3_SSL1} 2=${P3_SSL2}"; fi
 cf_get_ssl_mode() { printf 'strict'; }
@@ -5233,8 +5233,8 @@ timedatectl() {
 }
 DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
 P3_CLOCK="$(doctor_clock)"
-if printf '%s' "${P3_CLOCK}" | grep -q '⚠ 时钟同步：NTP 未同步' \
-    && printf '%s' "${P3_CLOCK}" | grep -q 'Offset +1.234s'; then
+if grep -q '⚠ 时钟同步：NTP 未同步' <<< "${P3_CLOCK}" \
+    && grep -q 'Offset +1.234s' <<< "${P3_CLOCK}"; then
     ok "外部 doctor时钟未同步警告带偏差"
 else bad "外部 doctor时钟: ${P3_CLOCK}"; fi
 timedatectl() {
@@ -5248,7 +5248,7 @@ DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
 # 竞态（grep 匹配后先退出，上游 printf 被 SIGPIPE 杀，整条
 # 管道非零），JP 真机实测约五分之一概率误报失败。
 P3_CLOCK_OK="$(doctor_clock)"
-printf '%s' "${P3_CLOCK_OK}" | grep -q '✓ 时钟同步：NTP 已同步' \
+grep -q '✓ 时钟同步：NTP 已同步' <<< "${P3_CLOCK_OK}" \
     && ok "外部 doctor时钟已同步通过" || bad "外部 doctor时钟已同步: ${P3_CLOCK_OK}"
 
 # 外部4 doctor CDN回源暴露警告
@@ -5265,7 +5265,7 @@ doctor_cdn_origin_exposure | grep -q '✓ CDN 回源暴露.*共用.*全网开放
 V260_CLI_OUT="$(bash "${SCRIPT_DIR}/install.sh" warp enable --mode zero-trust --yes 2>&1)"; V260_CLI_RC=$?
 V260_ORG_OUT="$(bash "${SCRIPT_DIR}/install.sh" warp enable --mode free --org testorg --yes 2>&1)"; V260_ORG_RC=$?
 if [ "${V260_CLI_RC}" -ne 0 ] && [ "${V260_ORG_RC}" -ne 0 ] \
-    && printf '%s' "${V260_ORG_OUT}" | grep -q '未知参数: --org'; then
+    && grep -q '未知参数: --org' <<< "${V260_ORG_OUT}"; then
     ok "v2.6.0 ZT模式与--org参数已移除"
 else bad "v2.6.0 ZT CLI: rc=${V260_CLI_RC}/${V260_ORG_RC} ${V260_CLI_OUT} ${V260_ORG_OUT}"; fi
 curl() { return 1; }
@@ -5308,13 +5308,13 @@ CREDENTIALS_DIR="${TMP}/v252-creds"; CFG_FEATURES="reality"
 printf 'sentinel-old-config' > "${TMP}/v252-config.json"
 V252_ERR="$(write_singbox_config "${TMP}/v252-config.json" 2>&1)"; V252_RC=$?
 if [ "${V252_RC}" -ne 0 ] \
-    && printf '%s' "${V252_ERR}" | grep -q '协议 reality.*出站 direct 缺少凭据字段 uuid' \
+    && grep -q '协议 reality.*出站 direct 缺少凭据字段 uuid' <<< "${V252_ERR}" \
     && [ "$(cat "${TMP}/v252-config.json")" = "sentinel-old-config" ]; then
     ok "v2.5.2 users凭据缺失明确报错且不覆盖旧配置"
 else bad "v2.5.2 users凭据缺失 rc=${V252_RC}: ${V252_ERR}"; fi
 V252_ERR2="$( ( bound_outbounds_for() { :; }; CFG_FEATURES="reality"; validate_inbound_users ) 2>&1 )"; V252_RC2=$?
 if [ "${V252_RC2}" -ne 0 ] \
-    && printf '%s' "${V252_ERR2}" | grep -q '协议 reality 已启用但没有任何绑定出站用户'; then
+    && grep -q '协议 reality 已启用但没有任何绑定出站用户' <<< "${V252_ERR2}"; then
     ok "v2.5.2 users为空明确报错定位协议"
 else bad "v2.5.2 users为空 rc=${V252_RC2}: ${V252_ERR2}"; fi
 CREDENTIALS_DIR="${V252_CRED_SAVE}"; CFG_FEATURES="${V252_FEAT_SAVE}"
@@ -5349,7 +5349,7 @@ CREDENTIALS_DIR="${TMP}/v252-creds2"; CFG_FEATURES="ss2022"
 CFG_SS_SERVER_PSK='a"b\c'; CFG_SS_PORT=23456
 CFG_PUBLIC_IPV4="203.0.113.10"; CFG_PUBLIC_IPV6=""; CFG_NODE_NAME_PREFIX=""
 V252_YAML="$(print_client_info yaml)"
-if printf '%s' "${V252_YAML}" | grep -qF 'password: "a\"b\\c:x\"y\\z"'; then
+if grep -qF 'password: "a\"b\\c:x\"y\\z"' <<< "${V252_YAML}"; then
     ok "v2.5.2 YAML SS2022密码转义"
 else bad "v2.5.2 YAML密码转义: ${V252_YAML}"; fi
 CREDENTIALS_DIR="${V252_CRED_SAVE}"; CFG_FEATURES="${V252_FEAT_SAVE}"
@@ -5705,8 +5705,8 @@ EOF
 V256_DANGERS="$(outbound_json_dangers "${TMP}/v256-dangers.json")"
 V256_DCOUNT="$(printf '%s\n' "${V256_DANGERS}" | grep -c 'allowed_ips=')"
 if [ "${V256_DCOUNT}" -eq 2 ] \
-    && printf '%s' "${V256_DANGERS}" | grep -q '128.0.0.0/1' \
-    && printf '%s' "${V256_DANGERS}" | grep -q '8000::/1'; then
+    && grep -q '128.0.0.0/1' <<< "${V256_DANGERS}" \
+    && grep -q '8000::/1' <<< "${V256_DANGERS}"; then
     ok "v2.5.6 宽网段覆盖私网检出且等价全量不报"
 else bad "v2.5.6 宽网段检出数=${V256_DCOUNT}: ${V256_DANGERS}"; fi
 
@@ -5738,8 +5738,8 @@ ASSUME_YES=1 validate_outbound_json "${TMP}/v256-wg2.json" >/dev/null 2>&1 \
 sed -i 's/"public_key":"badkey"/"public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="/; s/^{/{"system":true,/' \
     "${TMP}/v256-wg2.json"
 V256_SYS="$(outbound_json_dangers "${TMP}/v256-wg2.json")"
-if printf '%s' "${V256_SYS}" | grep -q 'system=true' \
-    && ! printf '%s' "${V256_SYS}" | grep -q '未知顶层字段 system'; then
+if grep -q 'system=true' <<< "${V256_SYS}" \
+    && ! grep -q '未知顶层字段 system' <<< "${V256_SYS}"; then
     ok "v2.5.6 wireguard system字段高危识别"
 else bad "v2.5.6 system识别: ${V256_SYS}"; fi
 
@@ -5914,8 +5914,8 @@ make_test_cert "${CERT_PATH}" "${KEY_PATH}" 365 www257.example.com \
     www257.example.com,cdn257.example.com
 make_test_cert "${CAMO_CERT_PATH}" "${CAMO_KEY_PATH}" 365 www257.example.com
 V257_STATUS="$(status_summary 2>/dev/null)"
-if printf '%s' "${V257_STATUS}" | grep -q '证书 cert.pem 到期' \
-    && ! printf '%s' "${V257_STATUS}" | grep -q 'camo-cert.pem'; then
+if grep -q '证书 cert.pem 到期' <<< "${V257_STATUS}" \
+    && ! grep -q 'camo-cert.pem' <<< "${V257_STATUS}"; then
     ok "v2.5.7 status不显示残留旧camo证书"
 else bad "v2.5.7 status证书行: $(printf '%s' "${V257_STATUS}" | grep '证书')"; fi
 
@@ -6188,10 +6188,10 @@ V259_USER_ID="$(cf_find_records zone123 TXT _singbox-lite-probe.example.com \
     && cf_api_raw DELETE "/zones/zone123/dns_records/${V259_USER_ID}" >/dev/null 2>&1
 # 9) 无 ss 明确报错：port_in_use 返回 2、端口校验拒绝、选端口拒绝
 V259_SS_OUT="$(bash -c 'source "$1/install.sh"; set +e; hash -r; PATH=/nonexistent-none; port_in_use 443; echo rc=$?; port_free_error 443 tcp 测试; echo free_rc=$?; pick_free_port 20000 59999 both; echo pick_rc=$?' _ "${SCRIPT_DIR}" 2>&1)"
-if printf '%s' "${V259_SS_OUT}" | grep -q 'rc=2' \
-    && printf '%s' "${V259_SS_OUT}" | grep -q 'free_rc=1' \
-    && printf '%s' "${V259_SS_OUT}" | grep -q 'pick_rc=2' \
-    && printf '%s' "${V259_SS_OUT}" | grep -q '缺少 ss' \
+if grep -q 'rc=2' <<< "${V259_SS_OUT}" \
+    && grep -q 'free_rc=1' <<< "${V259_SS_OUT}" \
+    && grep -q 'pick_rc=2' <<< "${V259_SS_OUT}" \
+    && grep -q '缺少 ss' <<< "${V259_SS_OUT}" \
     && ! grep -qE 'exec [0-9]+<>/dev/tcp' "${SCRIPT_DIR}/install.sh"; then
     ok "v2.5.9无ss明确报错不回退/dev/tcp不当空闲"
 else bad "v2.5.9无ss: ${V259_SS_OUT}"; fi
@@ -6216,7 +6216,7 @@ V259_LOG_OUT="$(
     cf_error_text '{"errors":[{"code":1,"message":"denied"}]}' 2>&1
     printf '\n'
 )"
-if printf '%s' "${V259_LOG_OUT}" | grep -q 'SENTINEL259-'; then
+if grep -q 'SENTINEL259-' <<< "${V259_LOG_OUT}"; then
     bad "v2.5.9日志泄漏凭据样值"
 elif grep -E '(log|warn|die) "[^"]*\$\{?[A-Za-z_]*(TOKEN|PASSWORD|PRIVATE|PSK|SECRET|UUID)' \
         "${SCRIPT_DIR}/install.sh" >/dev/null; then
@@ -6292,11 +6292,11 @@ fi
 
 # v2.6.0 菜单竖排+编号右对齐；WARP 菜单简化
 V260_WARP_MENU="$(printf '0\n' | menu_warp 2>&1)"
-if printf '%s' "${V260_WARP_MENU}" | grep -q '  1) 启用' \
-    && printf '%s' "${V260_WARP_MENU}" | grep -q '  2) 改分流域名' \
-    && printf '%s' "${V260_WARP_MENU}" | grep -q '  3) 重新注册' \
-    && printf '%s' "${V260_WARP_MENU}" | grep -q '  4) 关闭' \
-    && ! printf '%s' "${V260_WARP_MENU}" | grep -q 'wg-quick'; then
+if grep -q '  1) 启用' <<< "${V260_WARP_MENU}" \
+    && grep -q '  2) 改分流域名' <<< "${V260_WARP_MENU}" \
+    && grep -q '  3) 重新注册' <<< "${V260_WARP_MENU}" \
+    && grep -q '  4) 关闭' <<< "${V260_WARP_MENU}" \
+    && ! grep -q 'wg-quick' <<< "${V260_WARP_MENU}"; then
     ok "v2.6.0 WARP菜单简化启用/改域名/重新注册/关闭"
 else bad "v2.6.0 WARP菜单: ${V260_WARP_MENU}"; fi
 if grep -qE '1\) 添加出站  2\)|printf .1\) 改主端口.*2\)|重置范围: 1\)' "${SCRIPT_DIR}/install.sh"; then
@@ -6304,8 +6304,8 @@ if grep -qE '1\) 添加出站  2\)|printf .1\) 改主端口.*2\)|重置范围: 1
 else
     ok "v2.6.0 菜单选项竖排无横排"
 fi
-if grep -q '^ 10) WARP' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '^  1) 增删协议' "${SCRIPT_DIR}/install.sh"; then
+if grep -q "'10) WARP" "${SCRIPT_DIR}/install.sh" \
+    && grep -q "'1) 增删协议'" "${SCRIPT_DIR}/install.sh"; then
     ok "v2.6.0 菜单编号右对齐"
 else
     bad "v2.6.0 菜单编号对齐"
@@ -6355,8 +6355,8 @@ EOF
 V270_PRE="$(SINGBOX_ENV_FILE="${TMP}/v270.env" WITH_FEATURES="" \
     install_prevalidate_noninteractive 2>&1)"; V270_RC=$?
 if [ "${V270_RC}" -ne 0 ] \
-    && printf '%s' "${V270_PRE}" | grep -q '必须有域名' \
-    && printf '%s' "${V270_PRE}" | grep -q 'CLOUDFLARE_TOKEN'; then
+    && grep -q '必须有域名' <<< "${V270_PRE}" \
+    && grep -q 'CLOUDFLARE_TOKEN' <<< "${V270_PRE}"; then
     ok "v2.7.0 非交互无域名无法继续"
 else bad "v2.7.0 非交互无域名: rc=${V270_RC} ${V270_PRE}"; fi
 # 非交互选 CDN 未给前缀随机生成；不选 CDN 不生成 CDN 域名
@@ -6379,7 +6379,7 @@ PUBLIC_IPV4=203.0.113.10
 EOF
 V270_NOCDN="$(SINGBOX_ENV_FILE="${TMP}/v270-nocdn.env" WITH_FEATURES="" \
     bash -c 'source "$1/install.sh"; load_input >/dev/null 2>&1; printf "%s|%s" "${CFG_FEATURES}" "${CFG_CDN_DOMAIN}"' _ "${SCRIPT_DIR}")"
-if printf '%s' "${V270_CDN}" | grep -Eq '^cdn,camo\|cdn[0-9a-f]{8}\.example\.com$' \
+if grep -Eq '^cdn,camo\|cdn[0-9a-f]{8}\.example\.com$' <<< "${V270_CDN}" \
     && [ "${V270_NOCDN}" = "reality,camo|" ]; then
     ok "v2.7.0 CDN选了才建域名不选不建"
 else bad "v2.7.0 CDN按需建: cdn=${V270_CDN} nocdn=${V270_NOCDN}"; fi
@@ -6603,14 +6603,14 @@ V274_MENU="$(printf '0\n' | menu_show_nodes 2>&1)"
 CFG_FEATURES="reality,ss2022,camo"
 V274_MENU_SS="$(printf '0\n' | menu_show_nodes 2>&1)"
 CFG_FEATURES="${V274_SAVED_FEATURES}"
-printf '%s' "${V274_MENU}" | grep -qz '2) Clash YAML
+grep -qz '2) Clash YAML
 
-  0) 返回' \
-    && printf '%s' "${V274_MENU_SS}" | grep -qz '2) Clash YAML
+  0) 返回' <<< "${V274_MENU}" \
+    && grep -qz '2) Clash YAML
 
   3) 中转 outbound JSON
 
-  0) 返回' \
+  0) 返回' <<< "${V274_MENU_SS}" \
     && ok "v2.7.4 查看节点菜单选项空行一致" || bad "v2.7.4 查看节点菜单空行"
 # prompt_read 读完补空行（stderr，不污染捕获）
 V274_PROMPT="$(printf 'x\n' | { prompt_read V274_V; printf 'V=%s' "${V274_V}"; } 2>&1)"
@@ -6621,8 +6621,8 @@ V274_QUIET="$(run_quiet 0 bash -c 'echo acme-detail' 2>&1)"
 V274_QUIET_FAIL="$(run_quiet 0 bash -c 'echo acme-error-detail; exit 3' 2>&1; printf 'rc=%s' "$?")"
 V274_QUIET_RC2="$(run_quiet "0 2" bash -c 'echo renew-skip-detail; exit 2' 2>&1; printf 'rc=%s' "$?")"
 [ -z "${V274_QUIET}" ] \
-    && printf '%s' "${V274_QUIET_FAIL}" | grep -q 'acme-error-detail' \
-    && printf '%s' "${V274_QUIET_FAIL}" | grep -q 'rc=3' \
+    && grep -q 'acme-error-detail' <<< "${V274_QUIET_FAIL}" \
+    && grep -q 'rc=3' <<< "${V274_QUIET_FAIL}" \
     && [ "${V274_QUIET_RC2}" = "rc=2" ] \
     && ok "v2.7.4 run_quiet成功收起失败显示" || bad "v2.7.4 run_quiet"
 # curl 下载无进度条 + acme 静默 + 交互安装直达查看节点（静态）
@@ -6816,9 +6816,9 @@ V276_OUT="$(doctor_status_file "${DDNS_STATUS_PATH}" "DDNS 最近结果" 1 \
     singbox-lite-ddns.timer
 doctor_status_file "${RENEW_STATUS_PATH}" "续期最近结果" 1 \
     singbox-lite-renew.timer 1)"
-if printf '%s' "${V276_OUT}" | grep -q '✓ DDNS 最近结果：暂无记录（定时器尚未首跑' \
-    && printf '%s' "${V276_OUT}" | grep -q '✓ 续期最近结果：暂无记录（定时器尚未首跑，定时器正常，证书剩余' \
-    && ! printf '%s' "${V276_OUT}" | grep -q '⚠'; then
+if grep -q '✓ DDNS 最近结果：暂无记录（定时器尚未首跑' <<< "${V276_OUT}" \
+    && grep -q '✓ 续期最近结果：暂无记录（定时器尚未首跑，定时器正常，证书剩余' <<< "${V276_OUT}" \
+    && ! grep -q '⚠' <<< "${V276_OUT}"; then
     ok "v2.7.6 doctor暂无记录定时器正常证书充足显示✓"
 else bad "v2.7.6 doctor暂无记录✓: ${V276_OUT}"; fi
 # 证书临期（≤30 天）：续期暂无记录 ⚠，DDNS 与证书无关仍 ✓
@@ -6838,8 +6838,8 @@ V276_OUT="$(doctor_status_file "${DDNS_STATUS_PATH}" "DDNS 最近结果" 1 \
     singbox-lite-ddns.timer
 doctor_status_file "${RENEW_STATUS_PATH}" "续期最近结果" 1 \
     singbox-lite-renew.timer 1)"
-if printf '%s' "${V276_OUT}" | grep -q '⚠ DDNS 最近结果：暂无记录，且定时器 singbox-lite-ddns.timer 状态 inactive' \
-    && printf '%s' "${V276_OUT}" | grep -q '⚠ 续期最近结果：暂无记录，且定时器 singbox-lite-renew.timer 状态 inactive'; then
+if grep -q '⚠ DDNS 最近结果：暂无记录，且定时器 singbox-lite-ddns.timer 状态 inactive' <<< "${V276_OUT}" \
+    && grep -q '⚠ 续期最近结果：暂无记录，且定时器 singbox-lite-renew.timer 状态 inactive' <<< "${V276_OUT}"; then
     ok "v2.7.6 doctor定时器异常暂无记录⚠"
 else bad "v2.7.6 doctor定时器异常⚠: ${V276_OUT}"; fi
 V276_TIMER_STATE="active"
@@ -6920,7 +6920,7 @@ PYEOF
 V276_OUT="$(cf_check_dns_conflicts zone123 www.example.com </dev/null 2>&1)"
 V276_RC=$?
 if [ "${V276_RC}" -eq 0 ] \
-    && printf '%s' "${V276_OUT}" | grep -q '已有 DNS 记录且指向本机.*直接使用'; then
+    && grep -q '已有 DNS 记录且指向本机.*直接使用' <<< "${V276_OUT}"; then
     ok "v2.7.6 DNS指向本机直接使用"
 else bad "v2.7.6 指向本机 rc=${V276_RC}: ${V276_OUT}"; fi
 python3 - "${TMP}/cf-state.json" <<'PYEOF'
@@ -7011,7 +7011,7 @@ DNS_OVERWRITE_APPROVED=" "
 V276_OUT="$(ASSUME_YES=1 cf_check_dns_conflicts zone123 www.example.com </dev/null 2>&1)"
 V276_RC=$?
 if [ "${V276_RC}" -eq 0 ] \
-    && printf '%s' "${V276_OUT}" | grep -q -- '--yes 已确认覆盖'; then
+    && grep -q -- '--yes 已确认覆盖' <<< "${V276_OUT}"; then
     ok "v2.7.6 DNS冲突--yes确认覆盖"
 else bad "v2.7.6 --yes覆盖 rc=${V276_RC}: ${V276_OUT}"; fi
 ASSUME_YES=0
@@ -7242,9 +7242,9 @@ assert [u["name"] for u in t["users"]] == ["direct", "relay-tun"], t
 assert t["transport"] == {"type": "ws", "path": "/tunnelsecret"}, t
 PYEOF
 V280_INFO="$(print_client_info all)"
-if printf '%s' "${V280_INFO}" | grep -q 'vless://.*@cf.877774.xyz:443?.*sni=tun.example.com.*host=tun.example.com.*path=%2Ftunnelsecret#US-XTOM-Tunnel' \
-    && printf '%s' "${V280_INFO}" | grep -q 'US-XTOM-Tunnel-relay-tun' \
-    && printf '%s' "${V280_INFO}" | grep -q 'servername: tun.example.com'; then
+if grep -q 'vless://.*@cf.877774.xyz:443?.*sni=tun.example.com.*host=tun.example.com.*path=%2Ftunnelsecret#US-XTOM-Tunnel' <<< "${V280_INFO}" \
+    && grep -q 'US-XTOM-Tunnel-relay-tun' <<< "${V280_INFO}" \
+    && grep -q 'servername: tun.example.com' <<< "${V280_INFO}"; then
     ok "v2.8.0 Tunnel节点链接/YAML/节点名"
 else bad "v2.8.0 Tunnel节点池: ${V280_INFO}"; fi
 # v2.8.1 CDN 与 Tunnel 链接每条空一行（Tunnel 曾误用字面 \n 挤在一起）；
@@ -7322,7 +7322,7 @@ cf_ensure_tunnel >"${TMP}/v280-ensure2.log" 2>&1
     && ok "v2.8.0 Tunnel复用幂等" || bad "v2.8.0 Tunnel幂等: ${CFG_TUNNEL_ID} vs ${V280_TID}"
 DOCTOR_PASS=0 DOCTOR_WARN=0 DOCTOR_FAIL=0
 V280_DOCTOR="$(doctor_tunnel)"
-printf '%s' "${V280_DOCTOR}" | grep -q '✓ Tunnel：US-XTOM healthy' \
+grep -q '✓ Tunnel：US-XTOM healthy' <<< "${V280_DOCTOR}" \
     && ok "v2.8.0 doctor Tunnel healthy+DNS" || bad "v2.8.0 doctor: ${V280_DOCTOR}"
 write_units
 if grep -q 'Description=singbox-lite cloudflared' "${UNIT_DIR}/singbox-lite-cloudflared.service" \
@@ -7337,8 +7337,9 @@ write_units
 if (CFG_TOKEN="token-no-tunnel"; cf_probe_tunnel acct123) >/dev/null 2>&1; then
     bad "v2.8.0 无Tunnel权限应探针失败"
 else
-    (CFG_TOKEN="token-no-tunnel"; cf_probe_tunnel acct123 >/dev/null 2>&1; \
-     printf '%s' "${CF_MISSING_PERMISSIONS}") | grep -q 'Cloudflare Tunnel Edit' \
+    V280_PROBE_OUT="$(CFG_TOKEN="token-no-tunnel"; cf_probe_tunnel acct123 >/dev/null 2>&1; \
+     printf '%s' "${CF_MISSING_PERMISSIONS}")"
+    grep -q 'Cloudflare Tunnel Edit' <<< "${V280_PROBE_OUT}" \
         && ok "v2.8.0 Tunnel权限探针指出缺项" || bad "v2.8.0 Tunnel探针文案"
 fi
 CFG_TOKEN="test-token-dummy"
@@ -7371,7 +7372,7 @@ assert tun["config"]["ingress"][1] == {"hostname": "tunnew.example.com",
 names = [r["name"] for r in st["records"] if r["type"] == "CNAME"]
 assert "tunnew.example.com" in names and "tun.example.com" not in names, names
 PYEOF
-if printf '%s' "${V280_SETDOM_OUT}" | grep -q 'tunnel 域名已更新为 tunnew.example.com' \
+if grep -q 'tunnel 域名已更新为 tunnew.example.com' <<< "${V280_SETDOM_OUT}" \
     && [ "${V280_SETDOM_OK}" = "1" ]; then
     ok "v2.8.0 set-domain tunnel换域名删旧CNAME"
 else bad "v2.8.0 set-domain tunnel: ${V280_SETDOM_OUT}"; fi
@@ -7403,16 +7404,16 @@ CFG_FEATURES="tunnel,camo" CFG_VERSION="1.14.9"
 check_updates >"${TMP}/v280-check.log" 2>&1
 V280_TABLE="$(print_update_table)"
 if [ "${UPD_CLOUDFLARED_STATE}" = "update" ] \
-    && printf '%s' "${UPD_SELECTABLE[*]}" | grep -qw cloudflared \
-    && printf '%s' "${V280_TABLE}" | grep -q 'cloudflared.*2026.1.0 -> 2026.2.0.*可更新'; then
+    && grep -qw cloudflared <<< "${UPD_SELECTABLE[*]}" \
+    && grep -q 'cloudflared.*2026.1.0 -> 2026.2.0.*可更新' <<< "${V280_TABLE}"; then
     ok "v2.8.0 合并更新含cloudflared可选"
 else bad "v2.8.0 合并更新: ${UPD_CLOUDFLARED_STATE} ${UPD_SELECTABLE[*]} ${V280_TABLE}"; fi
 CFG_FEATURES="reality,camo"
 check_updates >"${TMP}/v280-check2.log" 2>&1
 V280_TABLE2="$(print_update_table)"
 if [ "${UPD_CLOUDFLARED_STATE}" = "not-needed" ] \
-    && ! printf '%s' "${UPD_SELECTABLE[*]}" | grep -qw cloudflared \
-    && ! printf '%s' "${V280_TABLE2}" | grep -q cloudflared; then
+    && ! grep -qw cloudflared <<< "${UPD_SELECTABLE[*]}" \
+    && ! grep -q cloudflared <<< "${V280_TABLE2}"; then
     ok "v2.8.0 不选Tunnel合并更新不查cloudflared"
 else bad "v2.8.0 不选Tunnel更新: ${UPD_CLOUDFLARED_STATE} ${UPD_SELECTABLE[*]}"; fi
 if (require_installed() { :; }; CFG_FEATURES="reality,camo" ASSUME_YES=1 cmd_update_cloudflared) \
@@ -7489,8 +7490,8 @@ tags = [o["tag"] for o in cfg["outbounds"]]
 assert "relay-new" in tags and "relay-old" not in tags, tags
 PYEOF
 V283_INFO="$(print_client_info)"
-if printf '%s' "${V283_INFO}" | grep -q '#hk1-AnyTLS-relay-new-v4' \
-    && ! printf '%s' "${V283_INFO}" | grep -q 'relay-old' \
+if grep -q '#hk1-AnyTLS-relay-new-v4' <<< "${V283_INFO}" \
+    && ! grep -q 'relay-old' <<< "${V283_INFO}" \
     && grep -q 'relay-new' "${NODES_PATH}" \
     && ! grep -q 'relay-old' "${NODES_PATH}"; then
     ok "v2.8.3 改名同步节点名与nodes.txt"
@@ -7503,8 +7504,8 @@ V283_INFO="$(print_client_info)"
 if [ -z "$(outbound_bindings relay-store-new)" ] \
     && [ "$(bindings_display relay-store-new)" = "未绑定（仅存储）" ] \
     && ! grep -q 'relay-store-new' "${TMP}/config-v283-store.json" \
-    && printf '%s' "${V283_INFO}" | grep -q 'relay-store-new -> 未绑定（仅存储）' \
-    && ! printf '%s' "${V283_INFO}" | grep -q 'AnyTLS-relay-store-new'; then
+    && grep -q 'relay-store-new -> 未绑定（仅存储）' <<< "${V283_INFO}" \
+    && ! grep -q 'AnyTLS-relay-store-new' <<< "${V283_INFO}"; then
     ok "v2.8.3 零绑定出站改名仍仅存储"
 else bad "v2.8.3 零绑定改名"; fi
 # 重名（含仅剩凭据文件的孤儿名）拒绝且原出站不动
@@ -7560,8 +7561,8 @@ else bad "v2.8.3 改名回滚: outbounds=$(ls "${OUTBOUNDS_DIR}" 2>/dev/null | t
 # 菜单改名：重名提示重输，改对后确认执行
 V283_MENU_OUT="$(printf '2\n5\nrelay-store-new\nrelay-taken\nrelay-store-renamed\n0\n' \
     | menu_modify 2>&1)"
-if printf '%s' "${V283_MENU_OUT}" | grep -q '5) 改名（仅中转出站）' \
-    && printf '%s' "${V283_MENU_OUT}" | grep -q '出站名 relay-taken 已存在，请改名' \
+if grep -q '5) 改名（仅中转出站）' <<< "${V283_MENU_OUT}" \
+    && grep -q '出站名 relay-taken 已存在，请改名' <<< "${V283_MENU_OUT}" \
     && [ -f "${OUTBOUNDS_DIR}/relay-store-renamed.json" ] \
     && [ ! -e "${OUTBOUNDS_DIR}/relay-store-new.json" ]; then
     ok "v2.8.3 出站管理菜单改名重名重输"
@@ -7594,15 +7595,15 @@ if [ "${CFG_FEATURES}" = "reality,anytls,camo" ] \
     && [ -z "$(cred_field direct cdn_uuid)" ] \
     && [ "$(outbound_bindings relay-new)" = "reality,anytls" ] \
     && [ "${CFG_CDN_RETAINED}" = "1" ] && [ -z "${CFG_CDN_PATH}" ] \
-    && ! printf '%s' "${V283_DEL_INFO}" | grep -q 'Hy2-relay-new\|CDN-relay-new'; then
+    && ! grep -q 'Hy2-relay-new\|CDN-relay-new' <<< "${V283_DEL_INFO}"; then
     ok "v2.8.3 多选删除hy2+cdn一次删完保留CDN证书域名"
 else bad "v2.8.3 多选删除: ${CFG_FEATURES} $(cat "${TMP}/v283-del2.log")"; fi
 # 菜单删除多选：非法编号重输、选满全部重选、最后单选删 anytls
 V283_MENU_DEL="$(printf '2\n9\n1 2\n2\n' | menu_add_remove_protocol 2>&1)"
 read_env_file
-if printf '%s' "${V283_MENU_DEL}" | grep -q '可多选' \
-    && printf '%s' "${V283_MENU_DEL}" | grep -q '输入不合法' \
-    && printf '%s' "${V283_MENU_DEL}" | grep -q '不能删除全部协议，至少保留一个' \
+if grep -q '可多选' <<< "${V283_MENU_DEL}" \
+    && grep -q '输入不合法' <<< "${V283_MENU_DEL}" \
+    && grep -q '不能删除全部协议，至少保留一个' <<< "${V283_MENU_DEL}" \
     && [ "${CFG_FEATURES}" = "reality,camo" ] \
     && [ -z "$(cred_field direct anytls_password)" ]; then
     ok "v2.8.3 菜单删除多选非法/删光重选后删除"
@@ -7642,7 +7643,7 @@ if [ -z "${V284_OUT}" ] && [ ! -s "${V284_CALLS}" ] \
 else bad "v2.8.4 跳过开关: out=${V284_OUT} calls=$(cat "${V284_CALLS}")"; fi
 # 无缓存实查并落缓存（600，含 checked_at 与各组件状态）
 V284_OUT="$(auto_check_updates 2>&1)"
-if printf '%s' "${V284_OUT}" | grep -q '全部已最新' \
+if grep -q '全部已最新' <<< "${V284_OUT}" \
     && [ "$(wc -l < "${V284_CALLS}")" -eq 4 ] \
     && grep -q '^checked_at=[0-9]' "${UPDATE_CACHE_PATH}" \
     && grep -q '^script_state=latest$' "${UPDATE_CACHE_PATH}" \
@@ -7661,8 +7662,8 @@ else bad "v2.8.4 缓存命中: out=${V284_OUT} calls=$(cat "${V284_CALLS}")"; fi
 UPD_SCRIPT_LATEST="9.9.9" UPD_SCRIPT_STATE="update" update_cache_save
 : > "${V284_CALLS}"
 V284_OUT="$(printf '0\n' | auto_check_updates 2>&1)"
-if printf '%s' "${V284_OUT}" | grep -q '脚本.*9.9.9.*可更新' \
-    && printf '%s' "${V284_OUT}" | grep -q '已取消，未做更新' \
+if grep -q '脚本.*9.9.9.*可更新' <<< "${V284_OUT}" \
+    && grep -q '已取消，未做更新' <<< "${V284_OUT}" \
     && [ ! -s "${V284_CALLS}" ]; then
     ok "v2.8.4 缓存有更新仍提示多选"
 else bad "v2.8.4 缓存提示更新: out=${V284_OUT} calls=$(cat "${V284_CALLS}")"; fi
@@ -7672,7 +7673,7 @@ sed -i "s/^checked_at=.*/checked_at=${V284_OLD}/" "${UPDATE_CACHE_PATH}"
 : > "${V284_CALLS}"
 V284_OUT="$(auto_check_updates 2>&1)"
 V284_NEW="$(sed -n 's/^checked_at=//p' "${UPDATE_CACHE_PATH}")"
-if printf '%s' "${V284_OUT}" | grep -q '全部已最新' \
+if grep -q '全部已最新' <<< "${V284_OUT}" \
     && [ -s "${V284_CALLS}" ] && [ "${V284_NEW}" -gt "${V284_OLD}" ]; then
     ok "v2.8.4 缓存过期实查并刷新"
 else bad "v2.8.4 缓存过期: out=${V284_OUT} calls=$(cat "${V284_CALLS}") new=${V284_NEW}"; fi
@@ -7681,7 +7682,7 @@ check_singbox_latest() { echo singbox >> "${V284_CALLS}"; return 1; }
 update_cache_clear
 V284_OUT="$(auto_check_updates 2>&1)"
 V284_OUT2="$(auto_check_updates 2>&1)"
-if ! printf '%s' "${V284_OUT}" | grep -q '警告\|检查失败\|部分检查失败' \
+if ! grep -q '警告\|检查失败\|部分检查失败' <<< "${V284_OUT}" \
     && [ -z "${V284_OUT2}" ] \
     && grep -q '^singbox_state=failed$' "${UPDATE_CACHE_PATH}"; then
     ok "v2.8.4 自动检查失败静默进菜单"
@@ -7691,8 +7692,8 @@ require_installed() { read_env_file; }
 : > "${V284_CALLS}"
 V284_OUT="$(cmd_check_update 2>&1)"
 if [ -s "${V284_CALLS}" ] \
-    && printf '%s' "${V284_OUT}" | grep -q '检查失败项: sing-box' \
-    && printf '%s' "${V284_OUT}" | grep -q 'sing-box.*检查失败'; then
+    && grep -q '检查失败项: sing-box' <<< "${V284_OUT}" \
+    && grep -q 'sing-box.*检查失败' <<< "${V284_OUT}"; then
     ok "v2.8.4 手动check-update绕过缓存显示失败"
 else bad "v2.8.4 手动实查: out=${V284_OUT} calls=$(cat "${V284_CALLS}")"; fi
 # 执行更新后缓存失效
@@ -7764,8 +7765,8 @@ V284_DOC_OLD="$(doctor_tunnel)"
 cf_ensure_tunnel >"${TMP}/v284-ensure2.log" 2>&1
 DOCTOR_PASS=0 DOCTOR_WARN=0 DOCTOR_FAIL=0
 V284_DOC_NEW="$(doctor_tunnel)"
-if printf '%s' "${V284_DOC_OLD}" | grep -q '⚠ Tunnel.*ingress 不是路径分流.*repair' \
-    && printf '%s' "${V284_DOC_NEW}" | grep -q '✓ Tunnel.*其余路径回伪装站'; then
+if grep -q '⚠ Tunnel.*ingress 不是路径分流.*repair' <<< "${V284_DOC_OLD}" \
+    && grep -q '✓ Tunnel.*其余路径回伪装站' <<< "${V284_DOC_NEW}"; then
     ok "v2.8.4 doctor旧式ingress提示repair同步后通过"
 else bad "v2.8.4 doctor ingress: old=${V284_DOC_OLD} new=${V284_DOC_NEW}"; fi
 # 重置Tunnel秘密路径同步ingress（新路径进WS、其余仍回伪装站）
@@ -7849,8 +7850,8 @@ CFG_HY2_OBFS=1; CFG_HY2_OBFS_TYPE="gecko"; CFG_HY2_OBFS_PASSWORD="v285-obfs-pw"
 CFG_HY2_GECKO_MIN=""; CFG_HY2_GECKO_MAX=""
 ensure_hy2_obfs
 V285_INFO="$(print_client_info all)"
-if printf '%s' "${V285_INFO}" | grep -q 'anytls://' \
-    && ! printf '%s' "${V285_INFO}" | grep -qi 'padding'; then
+if grep -q 'anytls://' <<< "${V285_INFO}" \
+    && ! grep -qi 'padding' <<< "${V285_INFO}"; then
     ok "v2.8.5 AnyTLS链接/YAML不含padding（客户端零改动）"
 else bad "v2.8.5 AnyTLS链接含padding"; fi
 # gecko 包大小随机/稳定/链接/YAML/配置同步
@@ -7869,18 +7870,18 @@ PYEOF
 if [ -n "${V285_GMIN}" ] && [ "${CFG_HY2_GECKO_MIN}" = "${V285_GMIN}" ] \
     && [ "${V285_GMIN}" -ge 128 ] && [ "${V285_GMIN}" -lt "${V285_GMAX}" ] \
     && [ "${V285_GMAX}" -le 1452 ] && [ "${V285_GECKO_CFG_OK}" = "1" ] \
-    && printf '%s' "${V285_INFO}" | grep -q "obfs=gecko&obfs-password=v285-obfs-pw&minPacketSize=${V285_GMIN}&maxPacketSize=${V285_GMAX}" \
-    && printf '%s' "${V285_INFO}" | grep -q 'obfs: gecko' \
-    && printf '%s' "${V285_INFO}" | grep -q "obfs-min-packet-size: ${V285_GMIN}" \
-    && printf '%s' "${V285_INFO}" | grep -q "obfs-max-packet-size: ${V285_GMAX}"; then
+    && grep -q "obfs=gecko&obfs-password=v285-obfs-pw&minPacketSize=${V285_GMIN}&maxPacketSize=${V285_GMAX}" <<< "${V285_INFO}" \
+    && grep -q 'obfs: gecko' <<< "${V285_INFO}" \
+    && grep -q "obfs-min-packet-size: ${V285_GMIN}" <<< "${V285_INFO}" \
+    && grep -q "obfs-max-packet-size: ${V285_GMAX}" <<< "${V285_INFO}"; then
     ok "v2.8.5 gecko包大小随机稳定且配置/链接/YAML同步"
 else bad "v2.8.5 gecko输出: min=${V285_GMIN} max=${V285_GMAX}"; fi
 # salamander 可选：链接/YAML 回到旧格式
 CFG_HY2_OBFS_TYPE="salamander"
 V285_INFO_SAL="$(print_client_info all)"
-if printf '%s' "${V285_INFO_SAL}" | grep -q 'obfs=salamander&obfs-password=v285-obfs-pw#' \
-    && printf '%s' "${V285_INFO_SAL}" | grep -q 'obfs: salamander' \
-    && ! printf '%s' "${V285_INFO_SAL}" | grep -q 'minPacketSize'; then
+if grep -q 'obfs=salamander&obfs-password=v285-obfs-pw#' <<< "${V285_INFO_SAL}" \
+    && grep -q 'obfs: salamander' <<< "${V285_INFO_SAL}" \
+    && ! grep -q 'minPacketSize' <<< "${V285_INFO_SAL}"; then
     ok "v2.8.5 salamander可选且链接/YAML旧格式"
 else bad "v2.8.5 salamander输出"; fi
 # 存量无类型记录保持 salamander 不迁移；状态往返
@@ -7922,8 +7923,8 @@ V285_SWITCH_OUT="$(
     ASSUME_YES=1 cmd_set_hy2_obfs gecko 2>&1
     printf 'TYPE=%s MIN=%s MAX=%s\n' "${CFG_HY2_OBFS_TYPE}" "${CFG_HY2_GECKO_MIN}" "${CFG_HY2_GECKO_MAX}"
 )"
-if printf '%s' "${V285_SWITCH_OUT}" | grep -q 'TYPE=gecko' \
-    && printf '%s' "${V285_SWITCH_OUT}" | grep -q '重新导入'; then
+if grep -q 'TYPE=gecko' <<< "${V285_SWITCH_OUT}" \
+    && grep -q '重新导入' <<< "${V285_SWITCH_OUT}"; then
     ok "v2.8.5 切换gecko提示重新导入"
 else bad "v2.8.5 切换gecko: ${V285_SWITCH_OUT}"; fi
 grep -q '老客户端可能丢节点' "${SCRIPT_DIR}/install.sh" \
@@ -7954,7 +7955,7 @@ CFG_CAMO_PAGE_SEED=""
 ensure_camo_identity
 V285_SEED1="${CFG_CAMO_PAGE_SEED}"
 ensure_camo_identity
-if printf '%s' "${V285_SEED1}" | grep -qE '^[0-9a-f]{12}$' \
+if grep -qE '^[0-9a-f]{12}$' <<< "${V285_SEED1}" \
     && [ "${CFG_CAMO_PAGE_SEED}" = "${V285_SEED1}" ]; then
     ok "v2.8.5 存量无伪装种子补生成一次并稳定"
 else bad "v2.8.5 伪装种子补生成: ${V285_SEED1}"; fi
@@ -8061,7 +8062,7 @@ V286_PRE_BAD="$(CLI_OUTBOUND_SPECS=(); WITH_FEATURES=""; CLI_ANYTLS_PORT=""; \
     SINGBOX_ENV_FILE="${TMP}/v286-bad.env"; \
     install_prevalidate_noninteractive 2>&1)"
 if [ "${V286_PRE_OK}" = "1" ] \
-    && printf '%s' "${V286_PRE_BAD}" | grep -q 'AnyTLS端口不合法'; then
+    && grep -q 'AnyTLS端口不合法' <<< "${V286_PRE_BAD}"; then
     ok "v2.8.6 非交互预校验AnyTLS随机默认与非法值"
 else bad "v2.8.6 预校验: ok=${V286_PRE_OK} bad=${V286_PRE_BAD}"; fi
 # 交互安装端口：回车用随机候选、自定、random 重抽
@@ -8154,8 +8155,8 @@ chmod +x "${TMP}/v286-enable-pty.sh"
 V286_PTY_OUT="$(printf '\ny\n' | script -qec "bash ${TMP}/v286-enable-pty.sh" /dev/null 2>&1)"
 read_env_file
 if feature_enabled anytls && v286_in_range "${CFG_ANYTLS_PORT}" \
-    && printf '%s' "${V286_PTY_OUT}" | grep -q 'AnyTLS 独立端口（默认随机高位，可自定）' \
-    && printf '%s' "${V286_PTY_OUT}" | grep -q "云安全组需放行 TCP ${CFG_ANYTLS_PORT}"; then
+    && grep -q 'AnyTLS 独立端口（默认随机高位，可自定）' <<< "${V286_PTY_OUT}" \
+    && grep -q "云安全组需放行 TCP ${CFG_ANYTLS_PORT}" <<< "${V286_PTY_OUT}"; then
     ok "v2.8.6 交互新加AnyTLS回车随机候选且提示安全组"
 else bad "v2.8.6 交互新加AnyTLS: port=${CFG_ANYTLS_PORT} out=${V286_PTY_OUT}"; fi
 (ensure_acme() { :; }; issue_certs() { :; }; \
@@ -8179,29 +8180,29 @@ V286_SET_OUT="$(ASSUME_YES=1 cmd_set_anytls_port 18444 2>&1)"
 read_env_file
 if [ "${CFG_ANYTLS_PORT}" = "18444" ] \
     && grep -q '节点链接变化，客户端须重新导入；云安全组需放行新端口 TCP' "${SCRIPT_DIR}/install.sh" \
-    && printf '%s' "${V286_SET_OUT}" | grep -q '节点链接已变化，请重新导入 AnyTLS 节点' \
-    && printf '%s' "${V286_SET_OUT}" | grep -q '云安全组已放行 TCP 18444'; then
+    && grep -q '节点链接已变化，请重新导入 AnyTLS 节点' <<< "${V286_SET_OUT}" \
+    && grep -q '云安全组已放行 TCP 18444' <<< "${V286_SET_OUT}"; then
     ok "v2.8.6 CLI改AnyTLS端口提示重新导入与安全组"
 else bad "v2.8.6 CLI改端口: port=${CFG_ANYTLS_PORT} out=${V286_SET_OUT}"; fi
 V286_SET_RANDOM_OUT="$(ASSUME_YES=1 cmd_set_anytls_port random 2>&1)"
 read_env_file
 if v286_in_range "${CFG_ANYTLS_PORT}" && [ "${CFG_ANYTLS_PORT}" != "18444" ] \
-    && printf '%s' "${V286_SET_RANDOM_OUT}" | grep -q "云安全组已放行 TCP ${CFG_ANYTLS_PORT}"; then
+    && grep -q "云安全组已放行 TCP ${CFG_ANYTLS_PORT}" <<< "${V286_SET_RANDOM_OUT}"; then
     ok "v2.8.6 CLI改AnyTLS端口支持random随机高位"
 else bad "v2.8.6 CLI改random: port=${CFG_ANYTLS_PORT} out=${V286_SET_RANDOM_OUT}"; fi
 # 修改菜单改端口：编号进入，回车随机；自定输入生效
 V286_MENU_OUT="$(printf '3\n2\n\n0\n' | ASSUME_YES=1 menu_modify 2>&1)"
 read_env_file
 if v286_in_range "${CFG_ANYTLS_PORT}" \
-    && printf '%s' "${V286_MENU_OUT}" | grep -q '新 AnyTLS 端口（回车随机高位，可自定，0 返回）' \
-    && printf '%s' "${V286_MENU_OUT}" | grep -q '节点链接已变化，请重新导入 AnyTLS 节点' \
-    && printf '%s' "${V286_MENU_OUT}" | grep -q "云安全组已放行 TCP ${CFG_ANYTLS_PORT}"; then
+    && grep -q '新 AnyTLS 端口（回车随机高位，可自定，0 返回）' <<< "${V286_MENU_OUT}" \
+    && grep -q '节点链接已变化，请重新导入 AnyTLS 节点' <<< "${V286_MENU_OUT}" \
+    && grep -q "云安全组已放行 TCP ${CFG_ANYTLS_PORT}" <<< "${V286_MENU_OUT}"; then
     ok "v2.8.6 修改菜单改AnyTLS端口回车随机并提示"
 else bad "v2.8.6 菜单改端口随机: port=${CFG_ANYTLS_PORT} out=${V286_MENU_OUT}"; fi
 V286_MENU_CUSTOM_OUT="$(printf '3\n2\n18445\n0\n' | ASSUME_YES=1 menu_modify 2>&1)"
 read_env_file
 if [ "${CFG_ANYTLS_PORT}" = "18445" ] \
-    && printf '%s' "${V286_MENU_CUSTOM_OUT}" | grep -q '请重新导入 AnyTLS 节点'; then
+    && grep -q '请重新导入 AnyTLS 节点' <<< "${V286_MENU_CUSTOM_OUT}"; then
     ok "v2.8.6 修改菜单改AnyTLS端口自定生效"
 else bad "v2.8.6 菜单改端口自定: port=${CFG_ANYTLS_PORT} out=${V286_MENU_CUSTOM_OUT}"; fi
 # 存量端口：状态往返与 repair 后保持 8443 不迁移
@@ -8228,7 +8229,7 @@ read_env_file
 V286_REPAIR_CFG_PORT="$(jq -r '.inbounds[] | select(.tag=="anytls-in") | .listen_port' "${CONFIG_PATH}")"
 if [ "${V286_STOCK_BEFORE}" = "8443" ] && [ "${CFG_ANYTLS_PORT}" = "8443" ] \
     && [ "${V286_REPAIR_CFG_PORT}" = "8443" ] \
-    && printf '%s' "${V286_REPAIR_OUT}" | grep -q '修复完成'; then
+    && grep -q '修复完成' <<< "${V286_REPAIR_OUT}"; then
     ok "v2.8.6 存量AnyTLS端口状态往返/repair后不变"
 else bad "v2.8.6 存量repair: before=${V286_STOCK_BEFORE} after=${CFG_ANYTLS_PORT} cfg=${V286_REPAIR_CFG_PORT} out=${V286_REPAIR_OUT}"; fi
 # 汇总/状态/防火墙提醒/节点链接显示实际端口
@@ -8238,17 +8239,17 @@ V286_SUMMARY="$(print_install_summary 2>&1)"
 V286_STATUS="$(status_summary 2>&1)"
 V286_FW="$(firewall_reminder 2>&1)"
 V286_INFO="$(print_client_info links 2>&1)"
-if printf '%s' "${V286_SUMMARY}" | grep -q 'AnyTLS: TCP 23456' \
-    && printf '%s' "${V286_SUMMARY}" | grep -q '云安全组需放行 TCP 23456' \
-    && printf '%s' "${V286_STATUS}" | grep -q 'AnyTLS 端口: 23456' \
-    && printf '%s' "${V286_FW}" | grep -q '23456/TCP' \
-    && printf '%s' "${V286_INFO}" | grep -q '@203.0.113.10:23456/'; then
+if grep -q 'AnyTLS: TCP 23456' <<< "${V286_SUMMARY}" \
+    && grep -q '云安全组需放行 TCP 23456' <<< "${V286_SUMMARY}" \
+    && grep -q 'AnyTLS 端口: 23456' <<< "${V286_STATUS}" \
+    && grep -q '23456/TCP' <<< "${V286_FW}" \
+    && grep -q '@203.0.113.10:23456/' <<< "${V286_INFO}"; then
     ok "v2.8.6 汇总/状态/安全组提醒/节点链接显示AnyTLS实际端口"
 else bad "v2.8.6 实际端口显示: summary=${V286_SUMMARY} status=${V286_STATUS} fw=${V286_FW} info=${V286_INFO}"; fi
 # README：精简后保留必备内容，新增抗封锁设计；
 # 正常说明默认随机/自定/存量不迁移/改端口重新导入，
 # 不写默认随机高位的原因解释
-if grep -q '当前版本 v2.8.8' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.9' "${SCRIPT_DIR}/README.md" \
     && grep -q 'AnyTLS 端口 TCP（默认随机 20000–59999，可自定）' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量安装保持现有 AnyTLS' "${SCRIPT_DIR}/README.md" \
     && grep -q '端口不迁移，更新/`repair` 不改端口' "${SCRIPT_DIR}/README.md" \
@@ -8328,8 +8329,8 @@ V287_BARE_FAIL="$(
 )"
 V287_BARE_FAIL_RC=$?
 if [ "${V287_BARE_FAIL_RC}" -ne 0 ] \
-    && printf '%s' "${V287_BARE_FAIL}" | grep -q '探测不出是 socks5 还是 http' \
-    && ! printf '%s' "${V287_BARE_FAIL}" | grep -q 'secretpw287'; then
+    && grep -q '探测不出是 socks5 还是 http' <<< "${V287_BARE_FAIL}" \
+    && ! grep -q 'secretpw287' <<< "${V287_BARE_FAIL}"; then
     ok "v2.8.7 裸格式探测不出报错不回显密码"
 else bad "v2.8.7 裸格式探测失败: rc=${V287_BARE_FAIL_RC} ${V287_BARE_FAIL}"; fi
 if (outbound_probe_proxy_type() { printf 'socks'; }; \
@@ -8354,8 +8355,8 @@ V287_PRE_PASS="$(
     outbound_preadd_check "${TMP}/v287-ob.json" relay-v287 2>&1
     printf 'RC:%s' "$?"
 )"
-if printf '%s' "${V287_PRE_PASS}" | grep -q '真连测试通过：出口 IP 198.51.100.99（Japan）' \
-    && printf '%s' "${V287_PRE_PASS}" | grep -q 'RC:0'; then
+if grep -q '真连测试通过：出口 IP 198.51.100.99（Japan）' <<< "${V287_PRE_PASS}" \
+    && grep -q 'RC:0' <<< "${V287_PRE_PASS}"; then
     ok "v2.8.7 加入前真连测试通过显示出口IP/地区"
 else bad "v2.8.7 真连通过: ${V287_PRE_PASS}"; fi
 # 不通非交互：只提示不阻止
@@ -8366,9 +8367,9 @@ V287_PRE_FAIL_NI="$(
     outbound_preadd_check "${TMP}/v287-ob.json" relay-v287 2>&1
     printf 'RC:%s' "$?"
 )"
-if printf '%s' "${V287_PRE_FAIL_NI}" | grep -q '真连测试不通' \
-    && printf '%s' "${V287_PRE_FAIL_NI}" | grep -q '非交互模式照常添加' \
-    && printf '%s' "${V287_PRE_FAIL_NI}" | grep -q 'RC:0'; then
+if grep -q '真连测试不通' <<< "${V287_PRE_FAIL_NI}" \
+    && grep -q '非交互模式照常添加' <<< "${V287_PRE_FAIL_NI}" \
+    && grep -q 'RC:0' <<< "${V287_PRE_FAIL_NI}"; then
     ok "v2.8.7 真连不通非交互不阻止添加"
 else bad "v2.8.7 真连不通非交互: ${V287_PRE_FAIL_NI}"; fi
 # 不通交互：编号询问，回车默认取消 / 选 1 仍添加（pty）
@@ -8387,10 +8388,10 @@ if command -v script >/dev/null 2>&1; then
         "bash ${TMP}/v287-driver.sh ${SCRIPT_DIR} ${TMP}/v287-ob.json" /dev/null 2>&1)"
     V287_PTY_ADD="$(printf '1\n' | script -qec \
         "bash ${TMP}/v287-driver.sh ${SCRIPT_DIR} ${TMP}/v287-ob.json" /dev/null 2>&1)"
-    if printf '%s' "${V287_PTY_CANCEL}" | grep -q '1) 仍添加' \
-        && printf '%s' "${V287_PTY_CANCEL}" | grep -q '2) 取消这条出站（默认）' \
-        && printf '%s' "${V287_PTY_CANCEL}" | grep -q 'RC:1' \
-        && printf '%s' "${V287_PTY_ADD}" | grep -q 'RC:0'; then
+    if grep -q '1) 仍添加' <<< "${V287_PTY_CANCEL}" \
+        && grep -q '2) 取消这条出站（默认）' <<< "${V287_PTY_CANCEL}" \
+        && grep -q 'RC:1' <<< "${V287_PTY_CANCEL}" \
+        && grep -q 'RC:0' <<< "${V287_PTY_ADD}"; then
         ok "v2.8.7 真连不通交互编号询问回车取消/选1仍添加"
     else bad "v2.8.7 真连交互: cancel=${V287_PTY_CANCEL} add=${V287_PTY_ADD}"; fi
 else
@@ -8403,7 +8404,7 @@ V287_ADD_FAIL_OUT="$(
     ASSUME_YES=1 cmd_add_outbound relay-v287 "${TMP}/v287-ob.json" none 2>&1
 )"
 if [ -f "${OUTBOUNDS_DIR}/relay-v287.json" ] \
-    && printf '%s' "${V287_ADD_FAIL_OUT}" | grep -q '非交互模式照常添加'; then
+    && grep -q '非交互模式照常添加' <<< "${V287_ADD_FAIL_OUT}"; then
     ok "v2.8.7 add-outbound真连不通非交互照常保存"
 else bad "v2.8.7 add-outbound不通: ${V287_ADD_FAIL_OUT}"; fi
 cmd_remove_outbound relay-v287 >/dev/null 2>&1
@@ -8414,7 +8415,7 @@ V287_ADD_PASS_OUT="$(
     ASSUME_YES=1 cmd_add_outbound relay-v287 "${TMP}/v287-ob.json" none 2>&1
 )"
 if [ -f "${OUTBOUNDS_DIR}/relay-v287.json" ] \
-    && printf '%s' "${V287_ADD_PASS_OUT}" | grep -q '出口 IP 198.51.100.77'; then
+    && grep -q '出口 IP 198.51.100.77' <<< "${V287_ADD_PASS_OUT}"; then
     ok "v2.8.7 add-outbound真连通过显示出口IP"
 else bad "v2.8.7 add-outbound通过: ${V287_ADD_PASS_OUT}"; fi
 cmd_remove_outbound relay-v287 >/dev/null 2>&1
@@ -8463,10 +8464,10 @@ else bad "v2.8.7 重置anytls: padding=${CFG_ANYTLS_PADDING}"; fi
 # 修改菜单重置只列已启用协议
 CFG_FEATURES="anytls,camo"; write_env_file
 V287_MENU_RESET="$(printf '8\n0\n0\n' | ASSUME_YES=1 menu_modify 2>&1)"
-if printf '%s' "${V287_MENU_RESET}" | grep -q '1) anytls' \
-    && printf '%s' "${V287_MENU_RESET}" | grep -q '2) all（全部重置，默认）' \
-    && ! printf '%s' "${V287_MENU_RESET}" | grep -q 'cdn-path' \
-    && ! printf '%s' "${V287_MENU_RESET}" | grep -q '1) reality'; then
+if grep -q '1) anytls' <<< "${V287_MENU_RESET}" \
+    && grep -q '2) all（全部重置，默认）' <<< "${V287_MENU_RESET}" \
+    && ! grep -q 'cdn-path' <<< "${V287_MENU_RESET}" \
+    && ! grep -q '1) reality' <<< "${V287_MENU_RESET}"; then
     ok "v2.8.7 修改菜单重置凭据只列已启用协议编号选择"
 else bad "v2.8.7 菜单重置列表: ${V287_MENU_RESET}"; fi
 CFG_FEATURES="reality,anytls,hy2,cdn,camo"; write_env_file
@@ -8486,7 +8487,7 @@ CFG_CDN_DOMAIN="${V287_SAVED_CDN_DOMAIN}"
 CFG_CDN_ORIGIN_PORT="${V287_SAVED_CDN_ORIGIN}"
 CFG_FEATURES="reality,anytls,hy2,cdn,camo"; write_env_file
 # README 同步两项新功能且保持精简/抗封锁节不动
-if grep -q '当前版本 v2.8.8' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.9' "${SCRIPT_DIR}/README.md" \
     && grep -q '裸格式代理' "${SCRIPT_DIR}/README.md" \
     && grep -q 'IP:端口:用户:密码' "${SCRIPT_DIR}/README.md" \
     && grep -q '自动真连探测 socks5/http' "${SCRIPT_DIR}/README.md" \
@@ -8529,8 +8530,8 @@ run_repair_after_update() { : > "${TMP}/v288-repair-called"; return "${V288_REPA
 rm -f "${TMP}/v288-repair-called"
 V288_OUT="$(printf '1\n' | SINGBOX_LITE_UPDATE_ASK_REPAIR=1 ASSUME_YES=1 offer_repair_after_update 2.8.6 2.8.8 2.8.7 2>&1)"
 if [ -f "${TMP}/v288-repair-called" ] \
-    && printf '%s' "${V288_OUT}" | grep -q '需要 repair 才生效' \
-    && printf '%s' "${V288_OUT}" | grep -q '短暂重启'; then
+    && grep -q '需要 repair 才生效' <<< "${V288_OUT}" \
+    && grep -q '短暂重启' <<< "${V288_OUT}"; then
     ok "v2.8.8 跨界线询问选立即repair"
 else bad "v2.8.8 跨界线询问选立即: ${V288_OUT}"; fi
 # 回车默认立即
@@ -8542,29 +8543,29 @@ printf '\n' | SINGBOX_LITE_UPDATE_ASK_REPAIR=1 ASSUME_YES=1 offer_repair_after_u
 rm -f "${TMP}/v288-repair-called"
 V288_OUT="$(printf '2\n' | SINGBOX_LITE_UPDATE_ASK_REPAIR=1 ASSUME_YES=1 offer_repair_after_update 2.8.6 2.8.8 2.8.7 2>&1)"
 if [ ! -f "${TMP}/v288-repair-called" ] \
-    && printf '%s' "${V288_OUT}" | grep -q '先运行 singbox repair 一次'; then
+    && grep -q '先运行 singbox repair 一次' <<< "${V288_OUT}"; then
     ok "v2.8.8 跨界线选稍后只说明"
 else bad "v2.8.8 选稍后: ${V288_OUT}"; fi
 # 不跨界线：不询问（无输入也不挂起）、不 repair、打印说明
 rm -f "${TMP}/v288-repair-called"
 V288_OUT="$(SINGBOX_LITE_UPDATE_ASK_REPAIR=1 ASSUME_YES=0 offer_repair_after_update 2.8.7 2.8.8 2.8.7 </dev/null 2>&1)"
 if [ ! -f "${TMP}/v288-repair-called" ] \
-    && ! printf '%s' "${V288_OUT}" | grep -q '立即 repair' \
-    && printf '%s' "${V288_OUT}" | grep -q '先运行 singbox repair 一次'; then
+    && ! grep -q '立即 repair' <<< "${V288_OUT}" \
+    && grep -q '先运行 singbox repair 一次' <<< "${V288_OUT}"; then
     ok "v2.8.8 不跨界线不询问"
 else bad "v2.8.8 不跨界线: ${V288_OUT}"; fi
 # --yes 跨界线自动 repair 并明示
 rm -f "${TMP}/v288-repair-called"
 V288_OUT="$(SINGBOX_LITE_UPDATE_ASK_REPAIR=0 ASSUME_YES=1 offer_repair_after_update 2.8.6 2.8.8 2.8.7 </dev/null 2>&1)"
 if [ -f "${TMP}/v288-repair-called" ] \
-    && printf '%s' "${V288_OUT}" | grep -q -- '--yes 自动执行 repair'; then
+    && grep -q -- '--yes 自动执行 repair' <<< "${V288_OUT}"; then
     ok "v2.8.8 --yes跨界线自动repair"
 else bad "v2.8.8 --yes自动: ${V288_OUT}"; fi
 # 非交互无 --yes：不执行、不挂起、只说明
 rm -f "${TMP}/v288-repair-called"
 V288_OUT="$(SINGBOX_LITE_UPDATE_ASK_REPAIR=0 ASSUME_YES=0 offer_repair_after_update 2.8.6 2.8.8 2.8.7 </dev/null 2>&1)"
 if [ ! -f "${TMP}/v288-repair-called" ] \
-    && printf '%s' "${V288_OUT}" | grep -q '先运行 singbox repair 一次'; then
+    && grep -q '先运行 singbox repair 一次' <<< "${V288_OUT}"; then
     ok "v2.8.8 非交互无--yes只说明不挂起"
 else bad "v2.8.8 非交互: ${V288_OUT}"; fi
 # repair 失败：明确报告、不回滚、函数返回 0
@@ -8572,7 +8573,7 @@ V288_REPAIR_RC=1
 V288_OUT="$(printf '1\n' | SINGBOX_LITE_UPDATE_ASK_REPAIR=1 ASSUME_YES=1 offer_repair_after_update 2.8.6 2.8.8 2.8.7 2>&1)"; V288_RC=$?
 V288_REPAIR_RC=0
 if [ "${V288_RC}" -eq 0 ] \
-    && printf '%s' "${V288_OUT}" | grep -q 'repair 失败（未回滚脚本）。请手动运行 singbox repair'; then
+    && grep -q 'repair 失败（未回滚脚本）。请手动运行 singbox repair' <<< "${V288_OUT}"; then
     ok "v2.8.8 repair失败报告不回滚"
 else bad "v2.8.8 repair失败: rc=${V288_RC} ${V288_OUT}"; fi
 # 主菜单含 8) 修复且现有编号不变；选 8 后取消回菜单
@@ -8581,10 +8582,10 @@ ASSUME_YES=0
 confirm_numbered() { printf '%s\n' "$1"; return 1; }
 V288_MENU="$(printf '8\n0\n' | menu_installed 2>&1)"
 unset -f confirm_numbered
-if printf '%s' "${V288_MENU}" | grep -q '7) 查看脚本设置/状态' \
-    && printf '%s' "${V288_MENU}" | grep -q '8) 修复（repair）' \
-    && printf '%s' "${V288_MENU}" | grep -q '1) 查看现有节点' \
-    && printf '%s' "${V288_MENU}" | grep -q '确认执行修复（repair）'; then
+if grep -q '7) 查看脚本设置/状态' <<< "${V288_MENU}" \
+    && grep -q '8) 修复（repair）' <<< "${V288_MENU}" \
+    && grep -q '1) 查看现有节点' <<< "${V288_MENU}" \
+    && grep -q '确认执行修复（repair）' <<< "${V288_MENU}"; then
     ok "v2.8.8 主菜单修复入口编号不变"
 else bad "v2.8.8 主菜单修复入口"; fi
 # README 同步菜单与跨界线询问
@@ -8592,6 +8593,218 @@ if grep -q '^8) 修复（repair）' "${SCRIPT_DIR}/README.md" \
     && grep -q '更新完成后会询问是否立即 repair' "${SCRIPT_DIR}/README.md"; then
     ok "v2.8.8 README菜单与询问repair"
 else bad "v2.8.8 README菜单与询问repair"; fi
+
+
+# ---- v2.8.9 打勾多选 / 单选上下键 / 确认上下键 / 粘贴空格 ----
+cat > "${TMP}/v289-inner.sh" <<'EOF'
+#!/usr/bin/env bash
+source "${SCRIPT_DIR}/install.sh"
+set +e
+case "$1" in
+    checkbox)
+        if checkbox_select '测试多选:' '返回' '2' '甲' '乙' '丙'; then
+            printf 'RESULT:%s\n' "${CHECKBOX_RESULT}"
+        else
+            printf 'RESULT:CANCEL\n'
+        fi ;;
+    features)
+        CFG_FEATURES="${V289_PRESET:-}"
+        if prompt_features_interactive; then
+            printf 'RESULT:%s\n' "${CFG_FEATURES}"
+        else
+            printf 'RESULT:CANCEL\n'
+        fi ;;
+    bindings)
+        CFG_FEATURES="reality,anytls,hy2,cdn,camo"
+        OUTBOUNDS_DIR="${TMP}/v289-outbounds"
+        mkdir -p "${OUTBOUNDS_DIR}"
+        if V289_BIND="$(prompt_bindings relay-v289)"; then
+            printf 'RESULT:%s\n' "${V289_BIND}"
+        else
+            printf 'RESULT:CANCEL\n'
+        fi ;;
+    menu)
+        menu_choose '测试菜单:' '0' '退出' '选择: ' \
+            '1) 甲' '2) 乙' '10) 癸' '11) 子' '0) 退出'
+        printf 'RESULT:%s\n' "${MENU_CHOICE}" ;;
+    mainmenu)
+        CFG_FEATURES="reality,camo"
+        PROTOCOL_FEATURES="reality anytls hy2 cdn tunnel ss2022"
+        SINGBOX_LITE_NO_UPDATE_CHECK=1
+        menu_installed
+        printf 'RESULT:DONE\n' ;;
+    yesno)
+        ask_yes_no '继续吗？' "${V289_DEFAULT:-n}"
+        printf 'RESULT:%s\n' "$?" ;;
+    confirm)
+        ASSUME_YES=0
+        confirm '确认执行？'
+        printf 'RESULT:%s\n' "$?" ;;
+    confirmnum)
+        ASSUME_YES=0
+        confirm_numbered '确认执行修复？'
+        printf 'RESULT:%s\n' "$?" ;;
+esac
+EOF
+export SCRIPT_DIR TMP
+# 伪终端喂键：python pty 等提示出现再发键（script(1) 会把 ^C
+# 转成 SIGINT，测不了 raw 模式 Ctrl-C 取消）。TERM 非 dumb
+# 才启用上下键。
+cat > "${TMP}/v289-pty.py" <<'PYEOF'
+import os, pty, select, sys, time
+mode, keys = sys.argv[1], sys.argv[2]
+key_bytes = keys.encode().decode("unicode_escape").encode("latin1")
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["TERM"] = "xterm"
+    os.execvp("bash", ["bash", os.environ["TMP"] + "/v289-inner.sh", mode])
+out = b""
+deadline = time.time() + 10
+sent = False
+while time.time() < deadline:
+    r, _, _ = select.select([fd], [], [], 0.2)
+    if fd in r:
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError:
+            break
+        if not chunk:
+            break
+        out += chunk
+        if not sent and ("q ".encode() in out or "直达".encode() in out):
+            os.write(fd, key_bytes)
+            sent = True
+    done, _ = os.waitpid(pid, os.WNOHANG)
+    if done:
+        # 读尽剩余输出
+        while True:
+            r, _, _ = select.select([fd], [], [], 0.2)
+            if fd not in r:
+                break
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            out += chunk
+        break
+else:
+    os.kill(pid, 9)
+    os.waitpid(pid, 0)
+sys.stdout.write(out.decode("utf-8", "replace").replace("\r", ""))
+PYEOF
+run_v289_pty() {
+    python3 "${TMP}/v289-pty.py" "$1" "$2"
+}
+# 移动/勾选/取消预勾/确认：↓ 到乙空格取消预勾，↑ 回甲空格勾选，回车 -> 1
+V289_OUT="$(run_v289_pty checkbox '\033[B \033[A \r')"
+if grep -q 'RESULT:1$' <<< "${V289_OUT}" \
+    && grep -q '空格勾选/取消' <<< "${V289_OUT}"; then
+    ok "v2.8.9 打勾移动勾选取消预勾确认"
+else bad "v2.8.9 打勾基本: ${V289_OUT}"; fi
+# a 全选再 a 全不选，空格勾甲回车 -> 1；j/k 移动
+V289_OUT="$(run_v289_pty checkbox 'aajk \r')"
+if grep -q 'RESULT:1$' <<< "${V289_OUT}"; then
+    ok "v2.8.9 打勾a全选全不选与jk移动"
+else bad "v2.8.9 打勾a/jk: ${V289_OUT}"; fi
+# q / Esc / Ctrl-C 均取消
+V289_Q="$(run_v289_pty checkbox 'q')"
+V289_ESC="$(run_v289_pty checkbox '\033')"
+V289_CC="$(run_v289_pty checkbox '\003')"
+if grep -q 'RESULT:CANCEL' <<< "${V289_Q}" \
+    && grep -q 'RESULT:CANCEL' <<< "${V289_ESC}" \
+    && grep -q 'RESULT:CANCEL' <<< "${V289_CC}"; then
+    ok "v2.8.9 打勾q/Esc/Ctrl-C取消"
+else bad "v2.8.9 打勾取消: q=${V289_Q} esc=${V289_ESC} cc=${V289_CC}"; fi
+# 安装选协议打勾：空格勾 reality，jj 到 hy2 空格，回车
+V289_OUT="$(run_v289_pty features ' jj \r')"
+if grep -q 'RESULT:reality,hy2' <<< "${V289_OUT}"; then
+    ok "v2.8.9 安装选协议打勾"
+else bad "v2.8.9 安装选协议打勾: ${V289_OUT}"; fi
+# 安装选协议空选回车不退出、提示重选，再勾选确认
+V289_OUT="$(run_v289_pty features '\r \r')"
+if grep -q '至少选一个节点协议' <<< "${V289_OUT}" \
+    && grep -q 'RESULT:reality' <<< "${V289_OUT}"; then
+    ok "v2.8.9 安装选协议空选重选"
+else bad "v2.8.9 安装空选: ${V289_OUT}"; fi
+# 安装选协议预勾当前值：回车保留
+V289_OUT="$(V289_PRESET='anytls,camo' run_v289_pty features '\r')"
+if grep -q 'RESULT:anytls' <<< "${V289_OUT}"; then
+    ok "v2.8.9 安装选协议预勾当前回车保留"
+else bad "v2.8.9 安装预勾: ${V289_OUT}"; fi
+# 出站绑定打勾：j 到 anytls 空格回车；q 取消这条出站
+V289_OUT="$(run_v289_pty bindings 'j \r')"
+V289_Q="$(run_v289_pty bindings 'q')"
+if grep -q 'RESULT:anytls' <<< "${V289_OUT}" \
+    && grep -q 'RESULT:CANCEL' <<< "${V289_Q}"; then
+    ok "v2.8.9 出站绑定打勾与q取消"
+else bad "v2.8.9 出站绑定打勾: ${V289_OUT} / ${V289_Q}"; fi
+# 单选：默认停 0 回车退出；↓↓ 回车选 10；数字 11 直达；数字 2 直达；q 返回
+V289_OUT="$(run_v289_pty menu '\r')"
+V289_DOWN="$(run_v289_pty menu '\033[A\033[A\r')"
+V289_DIGIT="$(run_v289_pty menu '11')"
+V289_DIGIT2="$(run_v289_pty menu '2')"
+V289_Q="$(run_v289_pty menu 'q')"
+if grep -q 'RESULT:0$' <<< "${V289_OUT}" \
+    && grep -q 'RESULT:10$' <<< "${V289_DOWN}" \
+    && grep -q 'RESULT:11$' <<< "${V289_DIGIT}" \
+    && grep -q 'RESULT:2$' <<< "${V289_DIGIT2}" \
+    && grep -q 'RESULT:0$' <<< "${V289_Q}"; then
+    ok "v2.8.9 单选默认/移动/数字直达/q返回"
+else bad "v2.8.9 单选: ${V289_OUT} | ${V289_DOWN} | ${V289_DIGIT} | ${V289_DIGIT2} | ${V289_Q}"; fi
+# 主菜单上下键：回车默认退出；数字 7 直达状态后 q 退出
+V289_OUT="$(run_v289_pty mainmenu '\r')"
+V289_DIGIT="$(run_v289_pty mainmenu '7q')"
+if grep -q 'RESULT:DONE' <<< "${V289_OUT}" \
+    && grep -q '查看脚本设置/状态' <<< "${V289_DIGIT}" \
+    && grep -q 'RESULT:DONE' <<< "${V289_DIGIT}"; then
+    ok "v2.8.9 主菜单上下键默认退出与数字直达"
+else bad "v2.8.9 主菜单: ${V289_OUT} | ${V289_DIGIT}"; fi
+# ask_yes_no：默认 n 回车=1；y 直达=0；默认 y 回车=0；↓ 回车改否=1
+V289_OUT="$(run_v289_pty yesno '\r')"
+V289_Y="$(run_v289_pty yesno 'y')"
+V289_DEFY="$(V289_DEFAULT=y run_v289_pty yesno '\r')"
+V289_DOWN="$(V289_DEFAULT=y run_v289_pty yesno '\033[B\r')"
+if grep -q 'RESULT:1$' <<< "${V289_OUT}" \
+    && grep -q 'RESULT:0$' <<< "${V289_Y}" \
+    && grep -q 'RESULT:0$' <<< "${V289_DEFY}" \
+    && grep -q 'RESULT:1$' <<< "${V289_DOWN}"; then
+    ok "v2.8.9 ask_yes_no默认位置/y直达/上下切换"
+else bad "v2.8.9 ask_yes_no: ${V289_OUT} | ${V289_Y} | ${V289_DEFY} | ${V289_DOWN}"; fi
+# confirm 默认否回车取消；confirm_numbered 数字 1 直达、回车默认取消
+V289_OUT="$(run_v289_pty confirm '\r')"
+V289_NUM="$(run_v289_pty confirmnum '1')"
+V289_NUMDEF="$(run_v289_pty confirmnum '\r')"
+if grep -q 'RESULT:1$' <<< "${V289_OUT}" \
+    && grep -q 'RESULT:0$' <<< "${V289_NUM}" \
+    && grep -q 'RESULT:1$' <<< "${V289_NUMDEF}"; then
+    ok "v2.8.9 confirm/confirm_numbered上下键默认与数字直达"
+else bad "v2.8.9 confirm: ${V289_OUT} | ${V289_NUM} | ${V289_NUMDEF}"; fi
+# 非 tty 回退编号输入 + 全角逗号/全角空格分隔
+CFG_FEATURES=""
+prompt_features_interactive <<< '1，3' >/dev/null 2>&1
+V289_FEAT="${CFG_FEATURES}"
+if grep -q 'reality' <<< "${V289_FEAT}" && grep -q 'hy2' <<< "${V289_FEAT}" \
+    && [ "$(parse_update_selection '1，3' 3)" = "1 3" ] \
+    && [ "$(CFG_FEATURES='reality,anytls,hy2,camo'; printf '1，2\n' | prompt_bindings relay-v289 2>/dev/null)" = "reality,anytls" ] \
+    && ! checkbox_available </dev/null; then
+    ok "v2.8.9 非tty回退编号含全角逗号"
+else bad "v2.8.9 非tty回退: feat=${V289_FEAT}"; fi
+# 粘贴空格：prompt_read 去首尾（含全角），内部保留；
+# Token/域名/端口去全部空白与成对引号
+V289_TRIM=""
+prompt_read V289_TRIM <<< '　 HK 01 　'
+if [ "${V289_TRIM}" = "HK 01" ] \
+    && [ "$(strip_outer_quotes "$(strip_all_whitespace ' "ab c　d" ')")" = "abcd" ] \
+    && [ "$(normalize_domain ' "Www.Example.COM. " ')" = "www.example.com" ] \
+    && [ "$(normalize_node_name_prefix ' HK 01 ')" = "HK 01" ]; then
+    ok "v2.8.9 粘贴空格去首尾/全去/引号且内部空格保留"
+else bad "v2.8.9 粘贴空格: [${V289_TRIM}]"; fi
+# README 交互说明
+if grep -q '交互选择均为上下键' "${SCRIPT_DIR}/README.md"; then
+    ok "v2.8.9 README上下键说明"
+else bad "v2.8.9 README上下键说明"; fi
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]

@@ -41,7 +41,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.8.8"
+SCRIPT_VERSION="2.8.9"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -403,7 +403,10 @@ release_lock() {
     [ "${LOCK_OWNER_PID}" = "${BASHPID}" ] || return 0
     if [ "${LOCK_MODE}" = "flock" ]; then
         flock -u 9 2>/dev/null || true
-        exec 9>&- 2>/dev/null || true
+        # 不能带 2>/dev/null：exec 无命令时重定向对当前 shell
+        # 永久生效，会把 stderr 永久打到 /dev/null，后续菜单
+        # （画 stderr）全部看不见。关未打开的 fd 本身不报错。
+        exec 9>&- || true
     elif [ "${LOCK_MODE}" = "lockdir" ] && [ -n "${LOCK_DIR_PATH}" ]; then
         # 只删令牌匹配的锁目录：若锁已被当残留回收、原地是
         # 后继者的新锁，绝不能顺手删掉。rename 到唯一垃圾名
@@ -665,8 +668,10 @@ domain_in_zone() {
 }
 
 normalize_domain() {
+    # 域名不允许含空格/引号：粘贴带入的空白与成对引号一并清掉
     local d
-    d="$(printf '%s' "$1" | tr 'A-Z' 'a-z')"
+    d="$(strip_outer_quotes "$(strip_all_whitespace "$1")")"
+    d="$(printf '%s' "${d}" | tr 'A-Z' 'a-z')"
     printf '%s' "${d%.}"
 }
 
@@ -870,18 +875,391 @@ prompt_read() {
     # 下一条提示/菜单标题之间统一空一行，不再挤在一起。
     # silent 输入终端不回显换行，须补两个换行（结束提示行+空行）。
     local -n _pr_var="$1"
-    local _pr_silent="${2:-}"
+    local _pr_silent="${2:-}" _pr_rc=1
     _pr_var=""
     if [ "${_pr_silent}" = "silent" ]; then
-        if IFS= read -r -s _pr_var; then printf '\n\n' >&2; return 0; fi
+        if IFS= read -r -s _pr_var; then printf '\n\n' >&2; _pr_rc=0; fi
     else
-        if IFS= read -r _pr_var; then printf '\n' >&2; return 0; fi
+        if IFS= read -r _pr_var; then printf '\n' >&2; _pr_rc=0; fi
     fi
-    if [ -n "${_pr_var}" ]; then
+    if [ "${_pr_rc}" -ne 0 ] && [ -n "${_pr_var}" ]; then
         [ "${_pr_silent}" = "silent" ] && printf '\n\n' >&2 || printf '\n' >&2
+        _pr_rc=0
+    fi
+    # 复制粘贴常带首尾空格/全角空格，统一去掉；内部空格保留
+    # （节点名、公司名等可能有意带空格）。silent（Token）同处理。
+    while :; do
+        case "${_pr_var}" in
+            ' '*) _pr_var="${_pr_var# }" ;;
+            $'\t'*) _pr_var="${_pr_var#$'\t'}" ;;
+            '　'*) _pr_var="${_pr_var#　}" ;;
+            *) break ;;
+        esac
+    done
+    while :; do
+        case "${_pr_var}" in
+            *' ') _pr_var="${_pr_var% }" ;;
+            *$'\t') _pr_var="${_pr_var%$'\t'}" ;;
+            *'　') _pr_var="${_pr_var%　}" ;;
+            *) break ;;
+        esac
+    done
+    return "${_pr_rc}"
+}
+
+strip_all_whitespace() {
+    # 去掉全部空白（空格/Tab/全角空格）：Token、域名、端口、
+    # 链接等本身不允许含空格的粘贴输入用，复制折行带入的
+    # 空格一并清掉。
+    local v="$1"
+    v="${v//[[:space:]]/}"
+    v="${v//　/}"
+    printf '%s' "${v}"
+}
+
+strip_outer_quotes() {
+    # 剥掉成对的外层单/双引号（复制时带入）；不成对不动。
+    local v="$1"
+    case "${v}" in
+        \"*\") v="${v#\"}"; v="${v%\"}" ;;
+        \'*\') v="${v#\'}"; v="${v%\'}" ;;
+    esac
+    printf '%s' "${v}"
+}
+
+# ---------- 打勾多选（v2.8.9） ----------
+# 终端里用方向键/空格打勾替代输编号多选：↑↓（或 j/k）移动，
+# 空格勾选/取消，a 全选/全不选，回车确认，q/Esc/Ctrl-C 取消。
+# 界面画在 stderr（出站绑定等处 stdout 被命令替换捕获返回值，
+# 不能污染），结果放全局 CHECKBOX_RESULT（空格分隔的 1 起编号，
+# 空=空选确认）。返回 0=确认，1=取消。
+# 非 tty / TERM=dumb / SINGBOX_LITE_NO_CHECKBOX=1 时
+# checkbox_available 返回假，调用方回退原编号输入，语义不变。
+CHECKBOX_RESULT=""
+checkbox_available() {
+    [ "${SINGBOX_LITE_NO_CHECKBOX:-0}" != "1" ] \
+        && [ -t 0 ] && [ -t 2 ] && [ "${TERM:-}" != "dumb" ]
+}
+normalize_selection_separators() {
+    # 编号回退输入的分隔符归一：全角逗号/全角空格与半角等价，
+    # 中文输入法下输 1，2 不再整组判不合法。输出归一后的字符串。
+    local v="$1"
+    v="${v//，/,}"
+    v="${v//　/ }"
+    printf '%s' "${v}"
+}
+_KEY_INT=0
+KEY_CHAR=""
+read_one_key() {
+    # 逐键读一个字节到 KEY_CHAR：0=读到 1=EOF 2=Ctrl-C。
+    # read -t 轮询 INT 标志（bash read 会恢复 ISIG，Ctrl-C
+    # 以信号到达）；超时返回 >128 与 EOF 的 1 区分。
+    local rc
+    while :; do
+        [ "${_KEY_INT}" -eq 1 ] && return 2
+        IFS= read -rsn1 -t 0.2 KEY_CHAR
+        rc=$?
+        [ "${rc}" -eq 0 ] && return 0
+        [ "${rc}" -eq 1 ] && return 1
+    done
+}
+with_int_trap() {
+    # 在 INT trap 置标志的保护下跑 $@，退出恢复原 trap。
+    local _old_int_trap _rc=0
+    _old_int_trap="$(trap -p INT)"
+    _KEY_INT=0
+    trap '_KEY_INT=1' INT
+    "$@" || _rc=$?
+    if [ -n "${_old_int_trap}" ]; then
+        eval "${_old_int_trap}"
+    else
+        trap - INT
+    fi
+    return "${_rc}"
+}
+checkbox_select() {
+    with_int_trap _checkbox_select_inner "$@"
+}
+_checkbox_select_inner() {
+    # $1 标题 $2 取消词（返回/取消） $3 预勾编号（空格分隔，可空）
+    # $4.. 选项标签。标题由调用方写清语义与空选后果。
+    local title="$1" cancel_word="$2" preselected="$3"
+    shift 3
+    local labels=("$@") count=$#
+    local checked=() i cur=0 key rest old_stty=""
+    for i in "${!labels[@]}"; do
+        case " ${preselected} " in
+            *" $((i + 1)) "*) checked+=(1) ;;
+            *) checked+=(0) ;;
+        esac
+    done
+    CHECKBOX_RESULT=""
+    printf '%s\n\n' "${title}" >&2
+    old_stty="$(stty -g 2>/dev/null)" || old_stty=""
+    # -isig：Ctrl-C 读成字节自行处理为取消，不靠信号打断；
+    # 退出各路径统一恢复原终端状态。
+    stty -echo -icanon -isig min 1 time 0 2>/dev/null || true
+    local drawn=0
+    while :; do
+        if [ "${drawn}" -eq 1 ]; then
+            printf '\033[%dA' "$((count + 1))" >&2
+        fi
+        for i in "${!labels[@]}"; do
+            local mark=' ' pointer='  '
+            [ "${checked[${i}]}" -eq 1 ] && mark='x'
+            [ "${i}" -eq "${cur}" ] && pointer='> '
+            printf '\r\033[K%s[%s] %s\n' \
+                "${pointer}" "${mark}" "${labels[${i}]}" >&2
+        done
+        printf '\r\033[K\n' >&2
+        printf '\r\033[K↑↓ 移动，空格勾选/取消，a 全选，回车确认，q %s' \
+            "${cancel_word}" >&2
+        drawn=1
+        if ! read_one_key; then
+            # EOF/Ctrl-C：按取消处理，恢复终端
+            [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
+            printf '\n\n' >&2
+            return 1
+        fi
+        key="${KEY_CHAR}"
+        case "${key}" in
+            ''|$'\n'|$'\r')
+                [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
+                printf '\n\n' >&2
+                for i in "${!labels[@]}"; do
+                    [ "${checked[${i}]}" -eq 1 ] \
+                        && CHECKBOX_RESULT="${CHECKBOX_RESULT:+${CHECKBOX_RESULT} }$((i + 1))"
+                done
+                return 0 ;;
+            ' ')
+                if [ "${checked[${cur}]}" -eq 1 ]; then
+                    checked[${cur}]=0
+                else
+                    checked[${cur}]=1
+                fi ;;
+            a|A)
+                local any_unchecked=0
+                for i in "${!labels[@]}"; do
+                    [ "${checked[${i}]}" -eq 0 ] && any_unchecked=1
+                done
+                for i in "${!labels[@]}"; do
+                    checked[${i}]="${any_unchecked}"
+                done ;;
+            j|J) cur=$(((cur + 1) % count)) ;;
+            k|K) cur=$(((cur - 1 + count) % count)) ;;
+            q|Q|$'\003')
+                [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
+                printf '\n\n' >&2
+                return 1 ;;
+            $'\033')
+                # 方向键是 Esc [ A/B 三字节；裸 Esc 为取消。
+                rest=""
+                IFS= read -rsn2 -t 0.05 rest || rest=""
+                case "${rest}" in
+                    '[A') cur=$(((cur - 1 + count) % count)) ;;
+                    '[B') cur=$(((cur + 1) % count)) ;;
+                    '')
+                        [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
+                        printf '\n\n' >&2
+                        return 1 ;;
+                    *) ;;
+                esac ;;
+            *) ;;
+        esac
+    done
+}
+
+# ---------- 单选菜单（v2.8.9） ----------
+# 与打勾多选共用 raw 终端逐键读取：↑↓（j/k）移动、回车选定、
+# 数字/字母键直达（标签以「编号) 」或「y) 」开头）、q/Esc/
+# Ctrl-C/EOF 等价选 0 项（无 0 项时返回 1 表示取消）。
+# 界面画 stderr，结果放 MENU_SELECT_RESULT（选中的编号/字母）。
+MENU_SELECT_RESULT=""
+menu_select() {
+    with_int_trap _menu_select_inner "$@"
+}
+_menu_select_inner() {
+    # $1 标题（可空） $2 取消词（返回/退出/取消） $3 默认编号
+    # $4 提示行 $5.. 标签（「编号) 文本」）
+    local title="$1" cancel_word="$2" default_key="$3" hint="$4"
+    shift 4
+    local labels=("$@") count=$# keys=() i cur=0 key rest old_stty=""
+    for i in "${!labels[@]}"; do
+        keys+=("${labels[${i}]%%)*}")
+        [ "${keys[${i}]}" = "${default_key}" ] && cur="${i}"
+    done
+    MENU_SELECT_RESULT=""
+    [ -n "${title}" ] && printf '%s\n\n' "${title}" >&2
+    old_stty="$(stty -g 2>/dev/null)" || old_stty=""
+    stty -echo -icanon -isig min 1 time 0 2>/dev/null || true
+    local drawn=0 pending=""
+    while :; do
+        if [ "${drawn}" -eq 1 ]; then
+            printf '\033[%dA' "$((count + 1))" >&2
+        fi
+        for i in "${!labels[@]}"; do
+            local pointer='  '
+            [ "${i}" -eq "${cur}" ] && pointer='> '
+            printf '\r\033[K%s%s\n' "${pointer}" "${labels[${i}]}" >&2
+        done
+        printf '\r\033[K\n' >&2
+        printf '\r\033[K%s' "${hint}" >&2
+        drawn=1
+        if [ -n "${pending}" ]; then
+            # 两位编号第一位已按，等第二位（超时按一位选定）
+            if ! IFS= read -rsn1 -t 0.6 key; then
+                key=""
+            fi
+            if [ "${_KEY_INT}" -eq 1 ]; then
+                [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
+                printf '\n\n' >&2
+                for i in "${!keys[@]}"; do
+                    if [ "${keys[${i}]}" = "0" ]; then
+                        MENU_SELECT_RESULT="0"
+                        return 0
+                    fi
+                done
+                return 1
+            fi
+            case "${key}" in
+                [0-9])
+                    local two="${pending}${key}"
+                    pending=""
+                    for i in "${!keys[@]}"; do
+                        if [ "${keys[${i}]}" = "${two}" ]; then
+                            [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
+                            printf '\n\n' >&2
+                            MENU_SELECT_RESULT="${two}"
+                            return 0
+                        fi
+                    done
+                    continue ;;
+                *)
+                    local one="${pending}"
+                    pending=""
+                    for i in "${!keys[@]}"; do
+                        if [ "${keys[${i}]}" = "${one}" ]; then
+                            [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
+                            printf '\n\n' >&2
+                            MENU_SELECT_RESULT="${one}"
+                            return 0
+                        fi
+                    done
+                    # 非数字键落到下面正常处理（key 已读出）
+                    ;;
+            esac
+        elif ! read_one_key; then
+            # EOF/Ctrl-C 等价选 0 项（无 0 项返回 1）
+            [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
+            printf '\n\n' >&2
+            for i in "${!keys[@]}"; do
+                if [ "${keys[${i}]}" = "0" ]; then
+                    MENU_SELECT_RESULT="0"
+                    return 0
+                fi
+            done
+            return 1
+        else
+            key="${KEY_CHAR}"
+        fi
+        case "${key}" in
+            ''|$'\n'|$'\r')
+                [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
+                printf '\n\n' >&2
+                MENU_SELECT_RESULT="${keys[${cur}]}"
+                return 0 ;;
+            j|J) cur=$(((cur + 1) % count)) ;;
+            k|K) cur=$(((cur - 1 + count) % count)) ;;
+            q|Q|$'\003')
+                [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
+                printf '\n\n' >&2
+                for i in "${!keys[@]}"; do
+                    if [ "${keys[${i}]}" = "0" ]; then
+                        MENU_SELECT_RESULT="0"
+                        return 0
+                    fi
+                done
+                return 1 ;;
+            $'\033')
+                rest=""
+                IFS= read -rsn2 -t 0.05 rest || rest=""
+                case "${rest}" in
+                    '[A') cur=$(((cur - 1 + count) % count)) ;;
+                    '[B') cur=$(((cur + 1) % count)) ;;
+                    '')
+                        [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
+                        printf '\n\n' >&2
+                        for i in "${!keys[@]}"; do
+                            if [ "${keys[${i}]}" = "0" ]; then
+                                MENU_SELECT_RESULT="0"
+                                return 0
+                            fi
+                        done
+                        return 1 ;;
+                    *) ;;
+                esac ;;
+            [0-9])
+                # 可能为两位编号首位时先等第二位
+                local could_two=0
+                for i in "${!keys[@]}"; do
+                    case "${keys[${i}]}" in
+                        "${key}"[0-9]) could_two=1 ;;
+                    esac
+                done
+                if [ "${could_two}" -eq 1 ]; then
+                    pending="${key}"
+                    continue
+                fi
+                for i in "${!keys[@]}"; do
+                    if [ "${keys[${i}]}" = "${key}" ]; then
+                        [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
+                        printf '\n\n' >&2
+                        MENU_SELECT_RESULT="${key}"
+                        return 0
+                    fi
+                done ;;
+            [a-zA-Z])
+                local lk="${key,,}"
+                for i in "${!keys[@]}"; do
+                    if [ "${keys[${i}]}" = "${lk}" ]; then
+                        [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
+                        printf '\n\n' >&2
+                        MENU_SELECT_RESULT="${lk}"
+                        return 0
+                    fi
+                done ;;
+            *) ;;
+        esac
+    done
+}
+
+MENU_CHOICE=""
+menu_choose() {
+    # 单选菜单统一入口：tty 上下键选择，非 tty 回退编号输入。
+    # $1 标题（可空） $2 默认编号（可空/0） $3 取消词
+    # $4 回退提示文本（如「选择: 」「选择（回车=1）: 」）
+    # $5.. 标签（「编号) 文本」，含 0 项）
+    # 结果 MENU_CHOICE；EOF 返回 1（回退路径），tty 取消等价选 0。
+    local title="$1" default_key="$2" cancel_word="$3" prompt_text="$4"
+    shift 4
+    MENU_CHOICE=""
+    if checkbox_available; then
+        menu_select "${title}" "${cancel_word}" "${default_key}" \
+            "↑↓ 移动，回车选择，数字键直达，q ${cancel_word}" "$@" \
+            || return 1
+        MENU_CHOICE="${MENU_SELECT_RESULT}"
         return 0
     fi
-    return 1
+    [ -n "${title}" ] && printf '%s\n\n' "${title}" >&2
+    local label
+    for label in "$@"; do
+        printf '  %s\n\n' "${label}" >&2
+    done
+    printf '%s' "${prompt_text}" >&2
+    local answer=""
+    prompt_read answer || return 1
+    MENU_CHOICE="$(normalize_number "${answer}")"
+    return 0
 }
 
 run_quiet() {
@@ -914,8 +1292,12 @@ confirm() {
     # 路径直接通过（其语义含确认危险 outbound 字段，见
     # validate_outbound_json）。
     [ "${ASSUME_YES}" -eq 1 ] && return 0
-    if [ ! -t 0 ]; then
-        printf '错误: 当前不是交互终端，且没有加 --yes，已停止。非交互运行请加 --yes 并给全参数。\n' >&2
+    if checkbox_available; then
+        if menu_select "$1" '取消' 'n' \
+            '↑↓ 移动，回车确认，y/n 直达' 'y) 是' 'n) 否（默认）'; then
+            [ "${MENU_SELECT_RESULT}" = "y" ] && return 0
+        fi
+        printf '已取消，未做改动。\n\n'
         return 1
     fi
     local answer=""
@@ -928,7 +1310,7 @@ confirm() {
         local _a="${answer,,}"; _a="${_a//[[:space:]]/}"
         case "${_a}" in
             y|yes) return 0 ;;
-            ''|n|no) printf '已取消，未做改动。\n\n'; return 1 ;;
+            ''|n|no|0) printf '已取消，未做改动。\n\n'; return 1 ;;
             *) printf '请输入 y 或 n（回车 = n）。\n\n' ;;
         esac
     done
@@ -939,8 +1321,13 @@ confirm_numbered() {
     # --yes 直接通过；非交互无 --yes 返回 1。调用方写
     # confirm_numbered "..." || return 1。
     [ "${ASSUME_YES}" -eq 1 ] && return 0
-    if [ ! -t 0 ]; then
-        printf '错误: 当前不是交互终端，且没有加 --yes，已停止。非交互运行请加 --yes 并给全参数。\n' >&2
+    if checkbox_available; then
+        if menu_select "$1" '取消' '2' \
+            '↑↓ 移动，回车选择，数字键直达，q 取消' \
+            '1) 确认' '2) 取消（默认）'; then
+            [ "${MENU_SELECT_RESULT}" = "1" ] && return 0
+        fi
+        printf '已取消，未做改动。\n\n'
         return 1
     fi
     local answer=""
@@ -953,7 +1340,7 @@ confirm_numbered() {
         answer="$(normalize_number "${answer}")"
         case "${answer}" in
             1) return 0 ;;
-            2|'') printf '已取消，未做改动。\n\n'; return 1 ;;
+            2|''|0) printf '已取消，未做改动。\n\n'; return 1 ;;
             *) printf '输入不合法，请选 1 或 2（回车=2）。\n\n' ;;
         esac
     done
@@ -963,6 +1350,20 @@ ask_yes_no() {
     # $1 问题 $2 默认 y|n。y=0, n=1, EOF=2（与回车取默认区分，
     # EOF 一律按取消处理，绝不按默认执行）。只接受回车/y/yes/
     # n/no（大小写不敏感），其它输入重问，不默认当否。
+    if checkbox_available; then
+        local yes_label='y) 是' no_label='n) 否'
+        if [ "$2" = "y" ]; then
+            yes_label='y) 是（默认）'
+        else
+            no_label='n) 否（默认）'
+        fi
+        if menu_select "$1" '取消' "$2" \
+            '↑↓ 移动，回车确认，y/n 直达' "${yes_label}" "${no_label}"; then
+            [ "${MENU_SELECT_RESULT}" = "y" ] && return 0
+            return 1
+        fi
+        return 2
+    fi
     local answer="" hint="（回车=n）[y/N]"
     [ "$2" = "y" ] && hint="（回车=y）[Y/n]"
     while :; do
@@ -976,6 +1377,7 @@ ask_yes_no() {
             '') [ "$2" = "y" ] && return 0 || return 1 ;;
             y|yes) return 0 ;;
             n|no) return 1 ;;
+            0) return 2 ;;
             *) printf '请输入 y 或 n（回车 = %s）。\n\n' "$2" ;;
         esac
     done
@@ -4986,17 +5388,16 @@ cf_check_one_dns_conflict() {
         warn "DNS 冲突: ${name} 现有记录指向别处（${conflicts}），直接使用会把该域名流量切到本机。"
         local choice=""
         while :; do
-            [ -n "${kind}" ] \
-                && printf '  1) 改名（换一个%s前缀）\n\n' \
-                    "$(case "${kind}" in camo) printf '伪装' ;; cdn) printf 'CDN' ;; *) printf 'Tunnel' ;; esac)"
-            printf '  2) 覆盖（把现有记录改指向本机，原指向失效）\n\n'
-            printf '  0) 取消\n\n'
-            printf '选择: '
-            if ! prompt_read choice; then
+            local dns_labels=()
+            if [ -n "${kind}" ]; then
+                dns_labels+=("1) 改名（换一个$(case "${kind}" in camo) printf '伪装' ;; cdn) printf 'CDN' ;; *) printf 'Tunnel' ;; esac)前缀）")
+            fi
+            dns_labels+=('2) 覆盖（把现有记录改指向本机，原指向失效）' '0) 取消')
+            if ! menu_choose '' '0' '取消' '选择: ' "${dns_labels[@]}"; then
                 log "已取消（输入结束），未做改动。"
                 return 1
             fi
-            choice="$(normalize_number "${choice}")"
+            choice="${MENU_CHOICE}"
             case "${choice}" in
                 1)
                     [ -n "${kind}" ] || { printf '输入不合法，请选 2/0。\n\n'; continue; }
@@ -6424,17 +6825,13 @@ prompt_warp_install() {
     # 注册等二进制就位后才触发（见 cmd_install）。
     local choice=""
     while :; do
-        cat >&2 <<'EOF'
-WARP 域名分流（可选，direct 用户访问指定域名改走 Cloudflare WARP 出口）:
-
-  1) 不启用（默认）
-
-  2) 启用（免费临时账号自动注册，共享出口 IP，解锁不保证；失效可重新注册）
-EOF
-        printf '\n  0) 返回（取消安装）\n\n' >&2
-        printf '选择（回车=1）: ' >&2
-        prompt_read choice || return 1
-        choice="$(normalize_number "${choice}")"
+        menu_choose \
+            'WARP 域名分流（可选，direct 用户访问指定域名改走 Cloudflare WARP 出口）:' \
+            '1' '返回' '选择（回车=1）: ' \
+            '1) 不启用（默认）' \
+            '2) 启用（免费临时账号自动注册，共享出口 IP，解锁不保证；失效可重新注册）' \
+            '0) 返回（取消安装）' || return 1
+        choice="${MENU_CHOICE}"
         case "${choice}" in
             ''|1)
                 CFG_WARP_ENABLED=0; CFG_WARP_MODE=""; CFG_WARP_READY=0
@@ -6631,23 +7028,11 @@ cmd_warp() {
 menu_warp() {
     while :; do
         warp_status_text
-        cat <<'EOF'
-
-  1) 启用
-
-  2) 改分流域名
-
-  3) 重新注册
-
-  4) 关闭
-
-  0) 返回
-
-EOF
         local choice=""
-        printf '选择: '
-        prompt_read choice || return 0
-        choice="$(normalize_number "${choice}")"
+        menu_choose '' '0' '返回' '选择: ' \
+            '1) 启用' '2) 改分流域名' '3) 重新注册' \
+            '4) 关闭' '0) 返回' || return 0
+        choice="${MENU_CHOICE}"
         case "${choice}" in
             1) CLI_WARP_MODE=""; menu_run cmd_warp_enable free "" ;;
             2) menu_run cmd_warp_set_domains "" ;;
@@ -6901,13 +7286,15 @@ offer_repair_after_update() {
         # SINGBOX_LITE_UPDATE_ASK_REPAIR 标记保留询问）。
         local answer=""
         while :; do
-            printf '本次更新（%s -> %s）的内容需要 repair 才生效。\n\n  1) 立即 repair（会短暂重启 sing-box/nginx 服务，默认）\n\n  2) 稍后手动 repair\n\n选择（回车=1）: ' \
-                "${old_version}" "${new_version}"
-            if ! prompt_read answer; then
+            if ! menu_choose \
+                "本次更新（${old_version} -> ${new_version}）的内容需要 repair 才生效。" \
+                '1' '取消' '选择（回车=1）: ' \
+                '1) 立即 repair（会短暂重启 sing-box/nginx 服务，默认）' \
+                '2) 稍后手动 repair'; then
                 answer="2"
                 break
             fi
-            answer="$(normalize_number "${answer}")"
+            answer="${MENU_CHOICE}"
             case "${answer}" in
                 1|'') do_repair=1; break ;;
                 2) break ;;
@@ -7667,20 +8054,11 @@ prompt_hy2_obfs_type() {
     # 正常说明、让用户知情选择，不用警告语气。0/EOF 返回 1。
     local answer=""
     while :; do
-        cat <<'EOF'
-Hysteria2 混淆类型:
-
-  1) gecko（默认，握手包随机分片；客户端需 sing-box 1.14+ / mihomo 1.19.34+ / hysteria 2.9.2+，老客户端可能丢节点）
-
-  2) salamander（兼容面最广）
-
-  3) 关闭混淆
-
-  0) 返回
-
-EOF
-        printf '选择（回车=1）: '
-        prompt_read answer || return 1
+        menu_choose 'Hysteria2 混淆类型:' '1' '返回' '选择（回车=1）: ' \
+            '1) gecko（默认，握手包随机分片；客户端需 sing-box 1.14+ / mihomo 1.19.34+ / hysteria 2.9.2+，老客户端可能丢节点）' \
+            '2) salamander（兼容面最广）' '3) 关闭混淆' \
+            '0) 返回' || return 1
+        answer="${MENU_CHOICE}"
         case "$(normalize_number "${answer}")" in
             ''|1) CFG_HY2_OBFS=1; CFG_HY2_OBFS_TYPE="gecko"; return 0 ;;
             2) CFG_HY2_OBFS=1; CFG_HY2_OBFS_TYPE="salamander"; return 0 ;;
@@ -8664,14 +9042,10 @@ prompt_node_name_prefix_install() {
     local suggested choice=""
     suggested="$(auto_node_name_prefix)"
     while :; do
-        printf '节点名前缀:\n\n'
-        printf '  1) 自动生成（%s）\n\n' "${suggested:-无}"
-        printf '  2) 自定义\n\n'
-        printf '  3) 无前缀\n\n'
-        printf '  0) 返回\n\n'
-        printf '选择（回车=1）: '
-        prompt_read choice || return 1
-        choice="$(normalize_number "${choice}")"
+        menu_choose '节点名前缀:' '1' '返回' '选择（回车=1）: ' \
+            "1) 自动生成（${suggested:-无}）" \
+            '2) 自定义' '3) 无前缀' '0) 返回' || return 1
+        choice="${MENU_CHOICE}"
         case "${choice}" in
             ''|1) CFG_NODE_NAME_PREFIX="${suggested}"; break ;;
             2) CFG_NODE_NAME_PREFIX="$(prompt_custom_node_name_prefix)" || return 1; break ;;
@@ -8688,14 +9062,11 @@ menu_set_node_name_prefix() {
     # 0 返回。选号后走 cmd_set_node_name_prefix（确认与落盘同命令行）。
     local choice="" custom=""
     while :; do
-        printf '改节点名前缀（当前 %s）:\n\n' "${CFG_NODE_NAME_PREFIX:-无}"
-        printf '  1) 自动生成（国家-公司名首词）\n\n'
-        printf '  2) 自定义\n\n'
-        printf '  3) 无前缀\n\n'
-        printf '  0) 返回\n\n'
-        printf '选择: '
-        prompt_read choice || return 0
-        choice="$(normalize_number "${choice}")"
+        menu_choose "改节点名前缀（当前 ${CFG_NODE_NAME_PREFIX:-无}）:" \
+            '0' '返回' '选择: ' \
+            '1) 自动生成（国家-公司名首词）' \
+            '2) 自定义' '3) 无前缀' '0) 返回' || return 0
+        choice="${MENU_CHOICE}"
         case "${choice}" in
             1) menu_run cmd_set_node_name_prefix auto; return 0 ;;
             2) custom="$(prompt_custom_node_name_prefix)" || return 0
@@ -10596,6 +10967,7 @@ prompt_token_and_zones() {
             printf '\n\n已取消。\n\n'
             return 2
         fi
+        token="$(strip_outer_quotes "$(strip_all_whitespace "${token}")")"
         if [ -z "${token}" ]; then
             warn "本脚本必须有域名：请输入 Cloudflare API Token（0 返回，无法继续安装）。"
             continue
@@ -10639,24 +11011,22 @@ choose_zone() {
         printf '%s' "${name}"
         return 0
     fi
-    printf '选择%s主域名:\n\n' "$1" >&2
+    local zone_labels=() zone_default='0'
     i=0
     while IFS= read -r name; do
         i=$((i + 1))
-        printf '  %d) %s\n\n' "${i}" "${name}" >&2
+        zone_labels+=("${i}) ${name}")
+        [ "${name}" = "${2:-}" ] && zone_default="${i}"
     done <<EOF
 $(printf '%s' "${CF_ZONES_JSON}" | jq -r '.[].name')
 EOF
-    printf '  0) 返回\n\n' >&2
-    local choice=""
+    zone_labels+=('0) 返回')
+    local choice="" zone_prompt='输入编号: '
+    [ -n "${2:-}" ] && zone_prompt="输入编号（回车=$2）: "
     while :; do
-        if [ -n "${2:-}" ]; then
-            printf '输入编号（回车=%s）: ' "$2" >&2
-        else
-            printf '输入编号: ' >&2
-        fi
-        prompt_read choice || return 1
-        choice="$(normalize_number "${choice}")"
+        menu_choose "选择$1主域名:" "${zone_default}" '返回' \
+            "${zone_prompt}" "${zone_labels[@]}" || return 1
+        choice="${MENU_CHOICE}"
         case "${choice}" in
             '')
                 if [ -n "${2:-}" ]; then
@@ -10713,9 +11083,10 @@ probe_selected_zones_or_retry() {
             ask_yes_no "继续？（y=改好权限后重新判断或换 Token；n=返回不留文件）" n || yn=$?
             [ "${yn}" -eq 0 ] || return 1
             local choice=""
-            printf '  1) 已改好权限，重新判断\n\n  2) 重新输入 Token\n\n  0) 返回\n\n选择: '
-            prompt_read choice || return 1
-            choice="$(normalize_number "${choice}")"
+            menu_choose '' '0' '返回' '选择: ' \
+                '1) 已改好权限，重新判断' '2) 重新输入 Token' \
+                '0) 返回' || return 1
+            choice="${MENU_CHOICE}"
             case "${choice}" in
                 2)
                     local trc=0
@@ -10775,6 +11146,40 @@ probe_selected_zones_or_retry() {
 }
 
 prompt_features_interactive() {
+    if checkbox_available; then
+        local feat_labels=(
+            'reality  VLESS+Reality（SNI 用你输入的域名，不扫描）'
+            'anytls   AnyTLS（正规证书）'
+            'hy2      Hysteria2（UDP，正规证书，混淆默认 gecko）'
+            'cdn      VLESS+WS 套 Cloudflare CDN 回源'
+            'tunnel   VLESS+WS 经 Cloudflare Tunnel（可选，选了才装 cloudflared/建隧道）'
+            'ss2022   SS2022 入站（也可作中转入站）'
+        )
+        local feat_names=(reality anytls hy2 cdn tunnel ss2022)
+        local preselected="" fi2
+        for fi2 in "${!feat_names[@]}"; do
+            case ",${CFG_FEATURES}," in
+                *",${feat_names[${fi2}]},"*)
+                    preselected="${preselected:+${preselected} }$((fi2 + 1))" ;;
+            esac
+        done
+        while :; do
+            checkbox_select \
+                '选择要安装的节点协议（至少选一个；伪装站+nginx 已统一建，CDN/Tunnel 选了才建，不选不动）:' \
+                '返回' "${preselected}" "${feat_labels[@]}" || return 1
+            if [ -z "${CHECKBOX_RESULT}" ]; then
+                printf '至少选一个节点协议，请重新选择。\n\n' >&2
+                preselected=""
+                continue
+            fi
+            local picked2="" num2
+            for num2 in ${CHECKBOX_RESULT}; do
+                picked2="${picked2:+${picked2},}${feat_names[$((num2 - 1))]}"
+            done
+            CFG_FEATURES="$(normalize_install_features "${picked2}")"
+            return 0
+        done
+    fi
     while :; do
         cat <<'EOF'
 选择要安装的节点协议（可多选，逗号或空格分隔；默认一个都不选；伪装站+nginx 已统一建，CDN/Tunnel 选了才建，不选不动）:
@@ -10801,6 +11206,7 @@ EOF
             printf '输入编号（如 1 2 3）: '
         fi
         prompt_read answer || return 1
+        answer="$(normalize_selection_separators "${answer}")"
         case "$(printf '%s' "${answer}" | tr -d '[:space:],')" in
             0) return 1 ;;
             '')
@@ -10927,11 +11333,42 @@ prompt_bindings() {
     # $1: 出站名。问绑定已建的哪些入站协议（编号或协议名，单选/多选；
     # all=全部；直接回车 / none = 不绑定，仅存储出站，之后再绑才生成节点）。
     local answer="" picked="" token
-    printf '出站 %s 绑定哪条入站？（单选或多选，编号或协议名，逗号或空格分隔；all=全部已启用协议；直接回车=不绑定，仅存储这条出站）\n\n' "$1" >&2
     local protos=() proto
     for proto in $(enabled_protocols); do
         protos+=("${proto}")
     done
+    if checkbox_available && [ "${#protos[@]}" -gt 0 ]; then
+        # 已有出站预勾当前绑定（改绑定时回车=保持）；新出站不预勾。
+        local preselected="" bi current_bindings=""
+        if [ -f "${OUTBOUNDS_DIR}/$1.json" ]; then
+            current_bindings="$(outbound_bindings_stored "$1")"
+        fi
+        for bi in "${!protos[@]}"; do
+            case ",${current_bindings}," in
+                *",${protos[${bi}]},"*)
+                    preselected="${preselected:+${preselected} }$((bi + 1))" ;;
+            esac
+        done
+        checkbox_select \
+            "出站 $1 绑定哪条入站？（勾选要绑定的；全部取消=不绑定，仅存储这条出站）:" \
+            '取消' "${preselected}" "${protos[@]}" || return 1
+        if [ -z "${CHECKBOX_RESULT}" ]; then
+            printf 'none'
+            return 0
+        fi
+        local sel_count=0 num
+        for num in ${CHECKBOX_RESULT}; do
+            sel_count=$((sel_count + 1))
+            picked="${picked:+${picked},}${protos[$((num - 1))]}"
+        done
+        if [ "${sel_count}" -eq "${#protos[@]}" ]; then
+            printf 'all'
+        else
+            printf '%s' "${picked}"
+        fi
+        return 0
+    fi
+    printf '出站 %s 绑定哪条入站？（单选或多选，编号或协议名，逗号或空格分隔；all=全部已启用协议；直接回车=不绑定，仅存储这条出站）\n\n' "$1" >&2
     local i
     for i in "${!protos[@]}"; do
         printf '  %d) %s\n\n' "$((i + 1))" "${protos[${i}]}" >&2
@@ -10939,6 +11376,7 @@ prompt_bindings() {
     while :; do
         printf '输入编号或协议名（如 1 2 或 reality,anytls；回车不绑定，0 取消这条出站）: ' >&2
         prompt_read answer || return 1
+        answer="$(normalize_selection_separators "${answer}")"
         [ "$(printf '%s' "${answer}" | tr -d '[:space:]')" = "0" ] && return 1
         answer="$(printf '%s' "${answer}" | tr 'A-Z' 'a-z' | tr ',' ' ')"
         # 去掉首尾空白后判断空/none/all
@@ -11011,8 +11449,10 @@ prompt_one_outbound() {
     while :; do
         printf '节点链接（ss/socks/http/vless/vmess/trojan/hy2/tuic/anytls，如 ss://、vless://、hy2://）、裸格式代理（IP:端口:用户:密码 / 用户:密码@IP:端口 / IP:端口，自动探测 socks5/http）或 outbound JSON 文件路径；直接粘贴 JSON 以 { 开头；回车/0 跳过这条: ' >&2
         prompt_read input || return 1
-        input="$(printf '%s' "${input}" \
-            | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        case "${input}" in
+            '{'*) ;;
+            *'://'*|*'@'*|*':'*) input="$(strip_all_whitespace "${input}")" ;;
+        esac
         if [ -z "${input}" ] || [ "${input}" = "0" ]; then
             return 1
         fi
@@ -11240,6 +11680,7 @@ prompt_port_value() {
             printf '%s（0 返回）: ' "${label}"
         fi
         prompt_read answer || return 1
+        answer="$(strip_all_whitespace "${answer}")"
         [ "${answer}" = "0" ] && return 1
         [ -n "${answer}" ] || answer="${default}"
         if [ -z "${answer}" ] || [ "${answer}" = "random" ]; then
@@ -11339,6 +11780,7 @@ collect_install_ports() {
                     "${CFG_SS_ALLOW_IP:-不限制}"
                 local ip_answer=""
                 prompt_read ip_answer || return 1
+                ip_answer="$(strip_all_whitespace "${ip_answer}")"
                 [ "${ip_answer}" = "0" ] && return 1
                 [ -n "${ip_answer}" ] || ip_answer="${CFG_SS_ALLOW_IP}"
                 if [ -z "${ip_answer}" ] || validate_ipv4 "${ip_answer}" \
@@ -11603,26 +12045,12 @@ install_summary_modify() {
     # 汇总页返回修改：改协议/端口/域名/出站/WARP 后回汇总重确认。
     # 取消修改返回 1（回汇总页，不取消安装）。
     while :; do
-        cat <<'EOF'
-修改哪一项？
-
-  1) 协议
-
-  2) 端口
-
-  3) 域名前缀 / Reality 域名
-
-  4) 自定义出站（重新添加，清空已有）
-
-  5) WARP
-
-  0) 返回汇总
-
-EOF
         local choice=""
-        printf '选择: '
-        prompt_read choice || return 1
-        choice="$(normalize_number "${choice}")"
+        menu_choose '修改哪一项？' '0' '返回' '选择: ' \
+            '1) 协议' '2) 端口' '3) 域名前缀 / Reality 域名' \
+            '4) 自定义出站（重新添加，清空已有）' '5) WARP' \
+            '0) 返回汇总' || return 1
+        choice="${MENU_CHOICE}"
         case "${choice}" in
             1)
                 prompt_features_interactive || continue
@@ -11657,10 +12085,10 @@ install_summary_and_confirm() {
             if [ "${INSTALL_INTERACTIVE}" -ne 1 ]; then
                 die "${perr}"
             fi
-            printf '  1) 修改端口\n\n  0) 取消安装\n\n选择: '
             local pchoice=""
-            prompt_read pchoice || return 1
-            pchoice="$(normalize_number "${pchoice}")"
+            menu_choose '' '0' '取消' '选择: ' \
+                '1) 修改端口' '0) 取消安装' || return 1
+            pchoice="${MENU_CHOICE}"
             if [ "${pchoice}" = "1" ]; then
                 collect_install_ports || return 1
                 continue
@@ -11671,10 +12099,10 @@ install_summary_and_confirm() {
             confirm "确认安装？" || return 1
             return 0
         fi
-        printf '  1) 确认安装\n\n  2) 返回修改\n\n  0) 取消安装\n\n选择（回车=1）: '
         local choice=""
-        prompt_read choice || return 1
-        choice="$(normalize_number "${choice}")"
+        menu_choose '' '1' '取消' '选择（回车=1）: ' \
+            '1) 确认安装' '2) 返回修改' '0) 取消安装' || return 1
+        choice="${MENU_CHOICE}"
         case "${choice}" in
             ''|1) return 0 ;;
             2) install_summary_modify || true ;;
@@ -12024,6 +12452,7 @@ cmd_install() {
             while :; do
                 printf '手动输入公网 IPv4（回车跳过，0 返回）: '
                 prompt_read CFG_PUBLIC_IPV4 || return 1
+                CFG_PUBLIC_IPV4="$(strip_all_whitespace "${CFG_PUBLIC_IPV4}")"
                 [ "${CFG_PUBLIC_IPV4}" = "0" ] && return 1
                 [ -z "${CFG_PUBLIC_IPV4}" ] || validate_ipv4 "${CFG_PUBLIC_IPV4}" && break
                 printf 'IPv4 不合法，请重输。
@@ -12033,6 +12462,7 @@ cmd_install() {
             while :; do
                 printf '手动输入公网 IPv6（回车跳过，0 返回）: '
                 prompt_read CFG_PUBLIC_IPV6 || return 1
+                CFG_PUBLIC_IPV6="$(strip_all_whitespace "${CFG_PUBLIC_IPV6}")"
                 [ "${CFG_PUBLIC_IPV6}" = "0" ] && return 1
                 [ -z "${CFG_PUBLIC_IPV6}" ] || validate_ipv6 "${CFG_PUBLIC_IPV6}" && break
                 printf 'IPv6 不合法，请重输。
@@ -13136,13 +13566,14 @@ outbound_preadd_check() {
     fi
     local answer=""
     while :; do
-        printf '✗ 出站 %s 真连测试不通（连接/握手或出口查询失败）。\n\n  1) 仍添加\n\n  2) 取消这条出站（默认）\n\n选择（回车=2）: ' \
-            "${name}" >&2
-        if ! prompt_read answer; then
+        if ! menu_choose \
+            "✗ 出站 ${name} 真连测试不通（连接/握手或出口查询失败）。" \
+            '2' '取消' '选择（回车=2）: ' \
+            '1) 仍添加' '2) 取消这条出站（默认）'; then
             printf '已取消这条出站。\n\n' >&2
             return 1
         fi
-        answer="$(normalize_number "${answer}")"
+        answer="${MENU_CHOICE}"
         case "${answer}" in
             1)
                 [ -n "${hash}" ] && OUTBOUND_PREADD_TESTED["${hash}"]=1
@@ -13272,23 +13703,10 @@ cmd_logs() {
 menu_logs() {
     local choice="" lines=""
     while :; do
-        cat <<'EOF'
-查看日志:
-
-  1) sing-box
-
-  2) nginx
-
-  3) DDNS / 证书续期
-
-  4) cloudflared（Tunnel）
-
-  0) 返回
-
-EOF
-        printf '选择: '
-        prompt_read choice || return 0
-        choice="$(normalize_number "${choice}")"
+        menu_choose '查看日志:' '0' '返回' '选择: ' \
+            '1) sing-box' '2) nginx' '3) DDNS / 证书续期' \
+            '4) cloudflared（Tunnel）' '0) 返回' || return 0
+        choice="${MENU_CHOICE}"
         case "${choice}" in
             1|2|3|4)
                 printf '显示最近多少行 [50]: '
@@ -13309,22 +13727,12 @@ EOF
 
 menu_show_nodes() {
     while :; do
-        cat <<'EOF'
-查看现有节点:
-
-  1) 节点链接
-
-  2) Clash YAML
-
-EOF
-        if feature_enabled ss2022; then
-            printf '  3) 中转 outbound JSON\n\n'
-        fi
-        printf '  0) 返回\n\n'
-        local choice=""
-        printf '选择: '
-        prompt_read choice || return 0
-        choice="$(normalize_number "${choice}")"
+        local choice="" show_labels=('1) 节点链接' '2) Clash YAML')
+        feature_enabled ss2022 && show_labels+=('3) 中转 outbound JSON')
+        show_labels+=('0) 返回')
+        menu_choose '查看现有节点:' '0' '返回' '选择: ' \
+            "${show_labels[@]}" || return 0
+        choice="${MENU_CHOICE}"
         case "${choice}" in
             1) print_client_info links; firewall_reminder ;;
             2) print_client_info yaml ;;
@@ -14655,6 +15063,7 @@ cmd_set_token() {
         [ -t 0 ] || die "用法: $0 set-token（交互隐藏输入）或 CLOUDFLARE_TOKEN=... $0 set-token --yes"
         printf '新 Cloudflare API Token（隐藏输入，0 返回）: '
         prompt_read new_token silent || { printf '\n\n已取消。\n\n'; return 1; }
+        new_token="$(strip_outer_quotes "$(strip_all_whitespace "${new_token}")")"
         [ "${new_token}" != "0" ] || { log "已取消，未做改动。"; return 1; }
     fi
     [ -n "${new_token}" ] || die "Token 为空，已取消。"
@@ -15518,7 +15927,8 @@ print_update_table() {
 parse_update_selection() {
     # $1 用户输入 $2 可选项总数 -> 输出空格分隔的编号；空输出=取消；非法返回 1
     local input count="$2" tok out="" seen=" "
-    input="$(printf '%s' "$1" | tr 'A-Z' 'a-z' | tr ',' ' ')"
+    input="$(normalize_selection_separators "$1")"
+    input="$(printf '%s' "${input}" | tr 'A-Z' 'a-z' | tr ',' ' ')"
     input="$(printf '%s' "${input}" | sed 's/^ *//; s/ *$//')"
     case "${input}" in
         ''|0) return 0 ;;
@@ -16158,14 +16568,12 @@ cmd_uninstall() {
     if [ "${full_uninstall}" -ne 1 ] && [ "${KEEP_CERT}" -ne 1 ] \
         && [ "${ASSUME_YES}" -ne 1 ] && [ -t 0 ]; then
         while :; do
-            printf '卸载方式:\n\n'
-            printf '  1) 普通卸载（保留证书备份到 /root/singbox-lite-cert-backup，重装同域名复用，免重签撞 Let'\''s Encrypt 上限）\n\n'
-            printf '  2) 全量卸载（连证书、证书备份、acme 账户/证书数据一起删；apt 软件包/系统日志等系统残留不删，见下方说明）\n\n'
-            printf '  0) 返回\n\n'
-            printf '请选择（回车=1）: '
             local uninstall_choice=""
-            prompt_read uninstall_choice || uninstall_choice="0"
-            uninstall_choice="$(normalize_number "${uninstall_choice}")"
+            menu_choose '卸载方式:' '1' '返回' '请选择（回车=1）: ' \
+                "1) 普通卸载（保留证书备份到 /root/singbox-lite-cert-backup，重装同域名复用，免重签撞 Let's Encrypt 上限）" \
+                '2) 全量卸载（连证书、证书备份、acme 账户/证书数据一起删；apt 软件包/系统日志等系统残留不删，见下方说明）' \
+                '0) 返回' || uninstall_choice="0"
+            [ -n "${uninstall_choice}" ] || uninstall_choice="${MENU_CHOICE}"
             case "${uninstall_choice}" in
                 ''|1) full_uninstall=0; break ;;
                 2) full_uninstall=1; break ;;
@@ -16752,14 +17160,35 @@ auto_check_updates() {
     fi
     print_update_table
     local answer="" selection="" num items="" names="" item
-    while :; do
-        printf '输入要更新的编号（空格/逗号分隔多选，a=全部，0/回车=取消）: '
-        prompt_read answer || { printf '\n\n已取消。\n\n'; return 0; }
-        if selection="$(parse_update_selection "${answer}" "${#UPD_SELECTABLE[@]}")"; then
-            break
+    if checkbox_available; then
+        local upd_labels=() upd_item upd_cur upd_latest
+        for upd_item in "${UPD_SELECTABLE[@]}"; do
+            case "${upd_item}" in
+                script) upd_cur="${UPD_SCRIPT_CUR:-未知}"; upd_latest="${UPD_SCRIPT_LATEST:-未知}" ;;
+                singbox) upd_cur="${UPD_SINGBOX_CUR:-未知}"; upd_latest="${UPD_SINGBOX_LATEST:-未知}" ;;
+                nginx) upd_cur="${UPD_NGINX_CUR:-未安装}"; upd_latest="${UPD_NGINX_LATEST:-未知}" ;;
+                acme) upd_cur="${UPD_ACME_CUR:-未知}"; upd_latest="${UPD_ACME_LATEST:-未知}" ;;
+                cloudflared) upd_cur="${UPD_CLOUDFLARED_CUR:-未知}"; upd_latest="${UPD_CLOUDFLARED_LATEST:-未知}" ;;
+            esac
+            upd_labels+=("$(update_item_cn "${upd_item}") ${upd_cur} -> ${upd_latest}")
+        done
+        if ! checkbox_select \
+            '选择要更新的项（空选回车=这次不更新）:' \
+            '取消' "" "${upd_labels[@]}"; then
+            log "已取消，未做更新。"
+            return 0
         fi
-        printf '输入不合法，请重输（编号 1-%d，或 a 全部）。\n\n' "${#UPD_SELECTABLE[@]}"
-    done
+        selection="${CHECKBOX_RESULT}"
+    else
+        while :; do
+            printf '输入要更新的编号（空格/逗号分隔多选，a=全部，0/回车=取消）: '
+            prompt_read answer || { printf '\n\n已取消。\n\n'; return 0; }
+            if selection="$(parse_update_selection "${answer}" "${#UPD_SELECTABLE[@]}")"; then
+                break
+            fi
+            printf '输入不合法，请重输（编号 1-%d，或 a 全部）。\n\n' "${#UPD_SELECTABLE[@]}"
+        done
+    fi
     [ -n "${selection}" ] || { log "已取消，未做更新。"; return 0; }
     for num in ${selection}; do
         item="${UPD_SELECTABLE[$((10#${num} - 1))]}"
@@ -16799,13 +17228,9 @@ menu_add_remove_protocol() {
     local mode="" answer="" feat="" i
     local all_feats=(reality anytls hy2 cdn tunnel ss2022)
     local listed=()
-    printf '当前协议: %s\n\n' "$(protocols_display)"
-    printf '  1) 增加协议\n\n'
-    printf '  2) 删除协议\n\n'
-    printf '  0) 返回\n\n'
-    printf '选择: '
-    prompt_read mode || return 0
-    mode="$(normalize_number "${mode}")"
+    menu_choose "当前协议: $(protocols_display)" '0' '返回' '选择: ' \
+        '1) 增加协议' '2) 删除协议' '0) 返回' || return 0
+    mode="${MENU_CHOICE}"
     case "${mode}" in
         1)
             printf '已安装: %s\n\n' "$(protocols_display)"
@@ -16816,7 +17241,6 @@ menu_add_remove_protocol() {
                 printf '全部协议都已安装，没有可增加的。\n\n'
                 return 0
             fi
-            printf '可增加:\n\n'
             ;;
         2)
             for feat in "${all_feats[@]}"; do
@@ -16826,68 +17250,89 @@ menu_add_remove_protocol() {
                 printf '没有已安装的协议可删除。\n\n'
                 return 0
             fi
-            printf '可删除（彻底删除、无反悔）:\n\n'
             ;;
         0|'') return 0 ;;
         *) printf '输入不合法，请选 1/2/0。\n\n'; return 0 ;;
     esac
-    for i in "${!listed[@]}"; do
-        printf '  %d) %s\n\n' "$((i + 1))" "$(menu_protocol_label "${listed[${i}]}")"
-    done
-    printf '  0) 返回\n\n'
-    if [ "${mode}" = "1" ]; then
-        printf '输入编号: '
-        prompt_read answer || return 0
-        answer="$(printf '%s' "${answer}" | tr -d '[:space:]')"
-        case "${answer}" in
-            0|'') return 0 ;;
-            *[!0-9]*) printf '请输入列表编号。\n\n'; return 0 ;;
-        esac
-        if [ "$((10#${answer}))" -lt 1 ] || [ "$((10#${answer}))" -gt "${#listed[@]}" ]; then
-            printf '编号超出范围（1-%d）。\n\n' "${#listed[@]}"
-            return 0
+    local selected="" tok num valid sel_count
+    if checkbox_available; then
+        local proto_labels=()
+        for i in "${!listed[@]}"; do
+            proto_labels+=("$(menu_protocol_label "${listed[${i}]}")")
+        done
+        while :; do
+            if [ "${mode}" = "1" ]; then
+                checkbox_select \
+                    '选择要增加的协议（勾选后逐个添加；空选回车返回）:' \
+                    '返回' "" "${proto_labels[@]}" || return 0
+            else
+                checkbox_select \
+                    '选择要删除的协议（彻底删除、无反悔；空选回车返回，至少保留一个）:' \
+                    '返回' "" "${proto_labels[@]}" || return 0
+            fi
+            selected="${CHECKBOX_RESULT}"
+            [ -n "${selected}" ] || return 0
+            sel_count=0
+            for tok in ${selected}; do sel_count=$((sel_count + 1)); done
+            if [ "${mode}" = "2" ] && [ "${sel_count}" -ge "${#listed[@]}" ]; then
+                printf '不能删除全部协议，至少保留一个，请重选。\n\n'
+                continue
+            fi
+            break
+        done
+    else
+        if [ "${mode}" = "1" ]; then
+            printf '可增加:\n\n'
+        else
+            printf '可删除（彻底删除、无反悔）:\n\n'
         fi
-        feat="${listed[$((10#${answer} - 1))]}"
-        menu_run cmd_enable "${feat}"
+        for i in "${!listed[@]}"; do
+            printf '  %d) %s\n\n' "$((i + 1))" "$(menu_protocol_label "${listed[${i}]}")"
+        done
+        printf '  0) 返回\n\n'
+        # 编号回退：增加/删除均可多选（空格/逗号分隔，含全角），
+        # 整组校验任一不合法重输；删除不能删光全部协议。
+        while :; do
+            printf '输入编号（可多选，空格/逗号分隔；0 返回）: '
+            prompt_read answer || return 0
+            answer="$(normalize_selection_separators "${answer}")"
+            answer="$(printf '%s' "${answer}" | tr ',' ' ')"
+            case "$(printf '%s' "${answer}" | tr -d '[:space:]')" in
+                0|'') return 0 ;;
+            esac
+            selected=""; valid=1
+            for tok in ${answer}; do
+                case "${tok}" in
+                    ''|*[!0-9]*) valid=0; break ;;
+                esac
+                num="$((10#${tok}))"
+                if [ "${num}" -lt 1 ] || [ "${num}" -gt "${#listed[@]}" ]; then
+                    valid=0; break
+                fi
+                case " ${selected} " in
+                    *" ${num} "*) ;;
+                    *) selected="${selected:+${selected} }${num}" ;;
+                esac
+            done
+            if [ "${valid}" -ne 1 ] || [ -z "${selected}" ]; then
+                printf '输入不合法，请输入列表编号（1-%d，可多选空格/逗号分隔）。\n\n' "${#listed[@]}"
+                continue
+            fi
+            sel_count=0
+            for tok in ${selected}; do sel_count=$((sel_count + 1)); done
+            if [ "${mode}" = "2" ] && [ "${sel_count}" -ge "${#listed[@]}" ]; then
+                printf '不能删除全部协议，至少保留一个，请重选。\n\n'
+                continue
+            fi
+            break
+        done
+    fi
+    if [ "${mode}" = "1" ]; then
+        for num in ${selected}; do
+            menu_run cmd_enable "${listed[$((num - 1))]}"
+        done
         return 0
     fi
-    # 删除可多选：空格/逗号分隔编号，整组校验（任一不合法
-    # 整组重输）；不能删光全部协议，至少保留一个。
-    local selected="" tok num valid
-    while :; do
-        printf '输入编号（可多选，空格/逗号分隔；0 返回）: '
-        prompt_read answer || return 0
-        answer="$(printf '%s' "${answer}" | tr ',' ' ')"
-        case "$(printf '%s' "${answer}" | tr -d '[:space:]')" in
-            0|'') return 0 ;;
-        esac
-        selected=""; valid=1
-        for tok in ${answer}; do
-            case "${tok}" in
-                ''|*[!0-9]*) valid=0; break ;;
-            esac
-            num="$((10#${tok}))"
-            if [ "${num}" -lt 1 ] || [ "${num}" -gt "${#listed[@]}" ]; then
-                valid=0; break
-            fi
-            case " ${selected} " in
-                *" ${num} "*) ;;
-                *) selected="${selected:+${selected} }${num}" ;;
-            esac
-        done
-        if [ "${valid}" -ne 1 ] || [ -z "${selected}" ]; then
-            printf '输入不合法，请输入列表编号（1-%d，可多选空格/逗号分隔）。\n\n' "${#listed[@]}"
-            continue
-        fi
-        # 选满全部已安装协议 = 删光，拒绝并重选
-        local sel_count=0
-        for tok in ${selected}; do sel_count=$((sel_count + 1)); done
-        if [ "${sel_count}" -ge "${#listed[@]}" ]; then
-            printf '不能删除全部协议，至少保留一个，请重选。\n\n'
-            continue
-        fi
-        break
-    done
     local feats_csv=""
     for i in "${!listed[@]}"; do
         case " ${selected} " in
@@ -16903,38 +17348,21 @@ menu_modify() {
             read_env_file soft 2>/dev/null \
                 || { log "状态文件已变化/版本不兼容，请退出后重新运行 singbox。"; return 0; }
         fi
-        cat <<'EOF'
-修改:
-
-  1) 增删协议
-
-  2) 出站管理（添加多条/编辑/删除/改绑定/改名）
-
-  3) 改主端口 / AnyTLS 端口
-
-  4) 改 CDN 回源端口 / 优选域名（CDN/Tunnel 共用）
-
-  5) 改 Reality 域名
-
-  6) 改伪装/CDN/Tunnel 名称或主域名
-
-  7) 更换 Cloudflare API Token
-
-  8) 重置凭据（含 CDN/Tunnel 秘密路径）
-
-  9) 改节点名前缀
-
- 10) WARP 域名分流（开关/改域名/重新注册）
-
- 11) Hy2 混淆类型（gecko / salamander / 关）
-
-  0) 返回
-
-EOF
         local choice="" answer=""
-        printf '选择: '
-        prompt_read choice || return 0
-        choice="$(normalize_number "${choice}")"
+        menu_choose '修改:' '0' '返回' '选择: ' \
+            '1) 增删协议' \
+            '2) 出站管理（添加多条/编辑/删除/改绑定/改名）' \
+            '3) 改主端口 / AnyTLS 端口' \
+            '4) 改 CDN 回源端口 / 优选域名（CDN/Tunnel 共用）' \
+            '5) 改 Reality 域名' \
+            '6) 改伪装/CDN/Tunnel 名称或主域名' \
+            '7) 更换 Cloudflare API Token' \
+            '8) 重置凭据（含 CDN/Tunnel 秘密路径）' \
+            '9) 改节点名前缀' \
+            '10) WARP 域名分流（开关/改域名/重新注册）' \
+            '11) Hy2 混淆类型（gecko / salamander / 关）' \
+            '0) 返回' || return 0
+        choice="${MENU_CHOICE}"
         case "${choice}" in
             1) menu_add_remove_protocol ;;
             2)
@@ -16950,30 +17378,12 @@ EOF
                         printf -- '- [%s]\n\n' "${ob_names[${ob_i}]}"
                     done
                 fi
-                cat <<'EOF'
-  1) 添加出站
-
-  2) 编辑出站
-
-  3) 删除出站
-
-  4) 改绑定（仅中转出站）
-
-  5) 改名（仅中转出站）
-
-  0) 返回
-
-  添加/编辑可输入节点链接（ss/socks/http/vless/vmess/trojan/hy2/tuic/anytls）、
-
-  裸格式代理（IP:端口:用户:密码 等，自动探测 socks5/http）
-
-  或 outbound JSON 文件路径 / 直接粘贴 JSON。添加前会真连测试出口。
-
-  direct 始终绑全部协议；中转出站添加时可回车不绑定（仅存储），改绑定回车/none 清空。
-
-EOF
-                printf '选择: '
-                prompt_read answer || continue
+                printf '添加/编辑可输入节点链接（ss/socks/http/vless/vmess/trojan/hy2/tuic/anytls）、裸格式代理（IP:端口:用户:密码 等，自动探测 socks5/http）或 outbound JSON 文件路径 / 直接粘贴 JSON。添加前会真连测试出口。direct 始终绑全部协议；中转出站添加时可回车不绑定（仅存储），改绑定回车/none 清空。\n\n'
+                menu_choose '' '0' '返回' '选择: ' \
+                    '1) 添加出站' '2) 编辑出站' '3) 删除出站' \
+                    '4) 改绑定（仅中转出站）' '5) 改名（仅中转出站）' \
+                    '0) 返回' || continue
+                answer="${MENU_CHOICE}"
                 local name="" file="" new_name="" rename_err=""
                 case "${answer}" in
                     1)
@@ -17028,9 +17438,11 @@ EOF
                 esac
                 ;;
             3)
-                printf '  1) 改主端口（当前 %s）\n\n  2) 改 AnyTLS 端口（当前 %s）\n\n  0) 返回\n\n选择: ' \
-                    "${CFG_PORT}" "${CFG_ANYTLS_PORT:-未启用}"
-                prompt_read answer || continue
+                menu_choose '' '0' '返回' '选择: ' \
+                    "1) 改主端口（当前 ${CFG_PORT}）" \
+                    "2) 改 AnyTLS 端口（当前 ${CFG_ANYTLS_PORT:-未启用}）" \
+                    '0) 返回' || continue
+                answer="${MENU_CHOICE}"
                 if [ "${answer}" = "1" ]; then
                     printf '新主端口（0 返回）: '
                     prompt_read answer || continue
@@ -17045,9 +17457,11 @@ EOF
                 fi
                 ;;
             4)
-                printf '  1) 改回源端口（当前 %s）\n\n  2) 改优选域名（当前 %s）\n\n  0) 返回\n\n选择: ' \
-                    "${CFG_CDN_ORIGIN_PORT:-未启用}" "${CFG_CDN_PREFERRED_DOMAIN}"
-                prompt_read answer || continue
+                menu_choose '' '0' '返回' '选择: ' \
+                    "1) 改回源端口（当前 ${CFG_CDN_ORIGIN_PORT:-未启用}）" \
+                    "2) 改优选域名（当前 ${CFG_CDN_PREFERRED_DOMAIN}）" \
+                    '0) 返回' || continue
+                answer="${MENU_CHOICE}"
                 if [ "${answer}" = "1" ]; then
                     printf '新回源端口（任意未占用，random 随机，0 返回）: '
                     prompt_read answer || continue
@@ -17056,6 +17470,7 @@ EOF
                 elif [ "${answer}" = "2" ]; then
                     printf '新优选域名（当前 %s，0 返回）: ' "${CFG_CDN_PREFERRED_DOMAIN}"
                     prompt_read answer || continue
+                    answer="$(strip_outer_quotes "$(strip_all_whitespace "${answer}")")"
                     [ -n "${answer}" ] && [ "${answer}" != "0" ] \
                         && menu_run cmd_set_cdn_preferred_domain "${answer}"
                 fi
@@ -17067,9 +17482,12 @@ EOF
                     && menu_run cmd_set_reality_domain "${answer}"
                 ;;
             6)
-                printf '改哪个？\n\n  1) camo（当前 %s）\n\n  2) cdn（当前 %s）\n\n  3) tunnel（当前 %s）\n\n  0) 返回\n\n选择: ' \
-                    "${CFG_CAMO_DOMAIN:-无}" "${CFG_CDN_DOMAIN:-无}" "${CFG_TUNNEL_DOMAIN:-无}"
-                prompt_read answer || continue
+                menu_choose '改哪个？' '0' '返回' '选择: ' \
+                    "1) camo（当前 ${CFG_CAMO_DOMAIN:-无}）" \
+                    "2) cdn（当前 ${CFG_CDN_DOMAIN:-无}）" \
+                    "3) tunnel（当前 ${CFG_TUNNEL_DOMAIN:-无}）" \
+                    '0) 返回' || continue
+                answer="${MENU_CHOICE}"
                 case "${answer}" in
                     1|camo) answer="camo" ;;
                     2|cdn) answer="cdn" ;;
@@ -17117,17 +17535,21 @@ EOF
                 feature_enabled cdn && reset_opts+=("cdn-path")
                 feature_enabled tunnel && reset_opts+=("tunnel-path")
                 reset_opts+=("all")
-                printf '重置凭据（只换凭据，端口/域名/绑定/节点名不变；链接变化须重新导入）:\n\n'
+                local reset_labels=()
                 for reset_i in "${!reset_opts[@]}"; do
                     if [ "${reset_opts[${reset_i}]}" = "all" ]; then
-                        printf '  %d) all（全部重置，默认）\n\n' "$((reset_i + 1))"
+                        reset_labels+=("$((reset_i + 1))) all（全部重置，默认）")
                     else
-                        printf '  %d) %s\n\n' "$((reset_i + 1))" "${reset_opts[${reset_i}]}"
+                        reset_labels+=("$((reset_i + 1))) ${reset_opts[${reset_i}]}")
                     fi
                 done
-                printf '  0) 返回\n\n选择（回车=%d）: ' "${#reset_opts[@]}"
-                prompt_read answer || continue
-                answer="$(normalize_number "${answer}")"
+                reset_labels+=('0) 返回')
+                menu_choose \
+                    '重置凭据（只换凭据，端口/域名/绑定/节点名不变；链接变化须重新导入）:' \
+                    "${#reset_opts[@]}" '返回' \
+                    "选择（回车=${#reset_opts[@]}）: " \
+                    "${reset_labels[@]}" || continue
+                answer="${MENU_CHOICE}"
                 [ -n "${answer}" ] || answer="${#reset_opts[@]}"
                 if [ "${answer}" = "0" ]; then
                     continue
@@ -17146,9 +17568,12 @@ EOF
                     printf 'Hy2 未启用，先在增删协议里添加。\n\n'
                     continue
                 fi
-                printf 'Hy2 混淆类型（当前 %s）:\n\n  1) gecko（客户端需 sing-box 1.14+ / mihomo 1.19.34+ / hysteria 2.9.2+，老客户端可能丢节点）\n\n  2) salamander（兼容面最广）\n\n  3) 关闭混淆\n\n  0) 返回\n\n选择: ' \
-                    "$(hy2_obfs_display)"
-                prompt_read answer || continue
+                menu_choose "Hy2 混淆类型（当前 $(hy2_obfs_display)）:" \
+                    '0' '返回' '选择: ' \
+                    '1) gecko（客户端需 sing-box 1.14+ / mihomo 1.19.34+ / hysteria 2.9.2+，老客户端可能丢节点）' \
+                    '2) salamander（兼容面最广）' '3) 关闭混淆' \
+                    '0) 返回' || continue
+                answer="${MENU_CHOICE}"
                 case "$(normalize_number "${answer}")" in
                     1) menu_run cmd_set_hy2_obfs gecko ;;
                     2) menu_run cmd_set_hy2_obfs salamander ;;
@@ -17195,32 +17620,15 @@ menu_installed() {
         fi
         # 首页只留简短一行（版本+协议），完整状态汇总点
         # 「查看脚本设置/状态」再显示，不进菜单就刷一大段。
-        printf 'singbox-lite %s，协议: %s\n\n' \
-            "${SCRIPT_VERSION}" "$(protocols_display)"
-        cat <<'EOF'
-  1) 查看现有节点
-
-  2) 修改
-
-  3) 卸载
-
-  4) 健康自检（doctor）
-
-  5) 节点连通性自测
-
-  6) 查看日志
-
-  7) 查看脚本设置/状态
-
-  8) 修复（repair）
-
-  0) 退出
-
-EOF
         local choice=""
-        printf '选择: '
-        prompt_read choice || return 0
-        choice="$(normalize_number "${choice}")"
+        menu_choose \
+            "singbox-lite ${SCRIPT_VERSION}，协议: $(protocols_display)" \
+            '0' '退出' '选择: ' \
+            '1) 查看现有节点' '2) 修改' '3) 卸载' \
+            '4) 健康自检（doctor）' '5) 节点连通性自测' \
+            '6) 查看日志' '7) 查看脚本设置/状态' \
+            '8) 修复（repair）' '0) 退出' || return 0
+        choice="${MENU_CHOICE}"
         case "${choice}" in
             1) menu_show_nodes || true ;;
             2) menu_modify || true ;;
@@ -17243,18 +17651,12 @@ EOF
 menu_partial() {
     warn "检测到残缺安装（状态文件/二进制/服务缺一部分）。"
     while :; do
-        cat <<'EOF'
-  1) 修复（按保存状态补完）
-
-  2) 卸载清理（清干净后重新安装）
-
-  0) 退出
-
-EOF
         local choice=""
-        printf '选择: '
-        prompt_read choice || return 0
-        choice="$(normalize_number "${choice}")"
+        menu_choose '' '0' '退出' '选择: ' \
+            '1) 修复（按保存状态补完）' \
+            '2) 卸载清理（清干净后重新安装）' \
+            '0) 退出' || return 0
+        choice="${MENU_CHOICE}"
         case "${choice}" in
             1) menu_run cmd_repair
                is_installed && return 0 ;;

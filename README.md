@@ -7,7 +7,7 @@
 
 本项目主要由 Muse AI 协助设计、编写与测试，需求与取舍由作者决定。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.8.8（稳定版）
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.8.9（稳定版）
 - 支持 Debian / Ubuntu + systemd、amd64 / arm64，需要 root；
   **必须有 Cloudflare 托管域名**，无域名无法使用，也没有无域名
   中转入口；中转机同样全功能安装、任选协议作中转。
@@ -84,9 +84,11 @@ WARP 注册在二进制就位后，失败不阻断，`singbox warp rebuild` 重�
   不报假警报。`singbox test-nodes` 逐个实连节点池报出口 IP；
   `singbox logs` 看日志，`singbox status` 看状态摘要，
   `singbox repair` 按保存状态修复。
+- 交互选择均为上下键：多选打勾（空格勾选/取消、`a` 全选），
+  单选与确认回车选定，数字键/`y`/`n` 直达，`q` 返回。
 - 菜单不设更新项：每次运行 `singbox` 进入菜单前自动检查更新
   （`SINGBOX_LITE_NO_UPDATE_CHECK=1` 可跳过），结果缓存 6 小时；
-  全部已最新只报一行，有可更新项才出对照表并编号多选确认。
+  全部已最新只报一行，有可更新项才出对照表并打勾多选确认。
   自动检查失败且无可更新项时静默直接进菜单、不报警；手动
   `singbox check-update` 绕过缓存强制实查并显示失败项。
   合并检查脚本 / sing-box / nginx / acme.sh（启用 Tunnel 时另含
@@ -225,7 +227,7 @@ AnyTLS 端口新装/新加默认随机高位（20000–59999，查占用并避�
 ## 修改、卸载与证书
 
 - 增删协议真增删：删除即清配置/凭据/绑定/节点、无反悔，重新
-  添加全新凭据须重新导入；删除可多选（菜单编号空格/逗号分隔，
+  添加全新凭据须重新导入；增删均可多选（菜单打勾选择，
   或 `singbox disable hy2,cdn --yes`），不能删光全部协议。
   删 AnyTLS/Hy2 不连带删伪装站/证书/DNS；删 CDN 同步删其域名
   DNS 与 Origin/Cache 规则，但证书与证书域名保留复用。
