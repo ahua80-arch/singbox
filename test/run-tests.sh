@@ -4137,9 +4137,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.8.11"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.8.11' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.8.11" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.8.12"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.8.12' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.8.12" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -8247,7 +8247,7 @@ else bad "v2.8.6 实际端口显示: summary=${V286_SUMMARY} status=${V286_STATU
 # README：精简后保留必备内容，新增抗封锁设计；
 # 正常说明默认随机/自定/存量不迁移/改端口重新导入，
 # 不写默认随机高位的原因解释
-if grep -q '当前版本 v2.8.11' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.12' "${SCRIPT_DIR}/README.md" \
     && grep -q 'AnyTLS 端口 TCP（默认随机 20000–59999，可自定）' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量安装保持现有 AnyTLS' "${SCRIPT_DIR}/README.md" \
     && grep -q '端口不迁移，更新/`repair` 不改端口' "${SCRIPT_DIR}/README.md" \
@@ -8485,7 +8485,7 @@ CFG_CDN_DOMAIN="${V287_SAVED_CDN_DOMAIN}"
 CFG_CDN_ORIGIN_PORT="${V287_SAVED_CDN_ORIGIN}"
 CFG_FEATURES="reality,anytls,hy2,cdn,camo"; write_env_file
 # README 同步两项新功能且保持精简/抗封锁节不动
-if grep -q '当前版本 v2.8.11' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.12' "${SCRIPT_DIR}/README.md" \
     && grep -q '裸格式代理' "${SCRIPT_DIR}/README.md" \
     && grep -q 'IP:端口:用户:密码' "${SCRIPT_DIR}/README.md" \
     && grep -q '自动真连探测 socks5/http' "${SCRIPT_DIR}/README.md" \
@@ -8880,6 +8880,171 @@ V2811_BOGUS_RC=$?
 if [ "${V2811_BOGUS_RC}" -ne 0 ] && [ -z "${V2811_BOGUS}" ]; then
     ok "v2.8.11 github_latest_tag未知组件拒绝"
 else bad "v2.8.11 github_latest_tag bogus: rc=${V2811_BOGUS_RC} out=${V2811_BOGUS}"; fi
+
+
+# ---- v2.8.12 重构：下载骨架合并 / 状态字段注册表化 ----
+# ④ 两下载函数共用 download_github_binary 骨架（薄封装保留）
+if grep -q '^download_github_binary()' "${SCRIPT_DIR}/install.sh" \
+    && grep -q 'download_github_binary singbox "$1" "$2"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q 'download_github_binary cloudflared "$1" "$2"' "${SCRIPT_DIR}/install.sh"; then
+    ok "v2.8.12 下载骨架合并薄封装"
+else bad "v2.8.12 下载骨架合并"; fi
+# ④ cloudflared 非官方 URL 同样拒绝（骨架校验不降）
+mkdir -p "${TMP}/dlbin2812"
+cat > "${TMP}/dlbin2812/curl" <<'EOF'
+#!/bin/sh
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in -o) out="$2"; shift 2 ;; *) shift ;; esac
+done
+cat > "$out" <<'JSON'
+{"tag_name":"2026.2.0","assets":[{"name":"cloudflared-linux-amd64","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","browser_download_url":"https://evil.example.com/cloudflared"}]}
+JSON
+exit 0
+EOF
+chmod +x "${TMP}/dlbin2812/curl"
+if (PATH="${TMP}/dlbin2812:${PATH}" download_cloudflared amd64 "${TMP}/cfd-dl2812") \
+        >"${TMP}/cfd-url2812.log" 2>&1; then
+    bad "v2.8.12 cloudflared非官方URL应拒绝"
+elif grep -q 'cloudflared 下载 URL 不是官方 release 路径' "${TMP}/cfd-url2812.log" \
+    && [ ! -e "${TMP}/cfd-dl2812" ]; then
+    ok "v2.8.12 cloudflared下载URL校验官方路径且不留半成品"
+else
+    bad "v2.8.12 cloudflared URL校验: $(cat "${TMP}/cfd-url2812.log")"
+fi
+
+# ⑤ 全字段 roundtrip：每 rw 字段设非默认值 -> 写 -> 读 -> 逐字段比对
+V2812_ENV_SAVED="${ENV_PATH}"
+ENV_PATH="${TMP}/v2812-env"
+rm -f "${ENV_PATH}"
+reset_cfg
+declare -A V2812_EXPECT=()
+V2812_COUNT=0
+V2812_IDX=0
+for _e in "${CFG_FIELD_REGISTRY[@]}"; do
+    IFS='|' read -r _k _v _d _enc _safe _norm _mode <<< "${_e}"
+    [ "${_mode}" = "rw" ] || continue
+    V2812_IDX=$((V2812_IDX + 1))
+    case "${_norm}" in
+        domain) _val="x${V2812_IDX}.example.com" ;;
+        port) _val="$((21000 + V2812_IDX))" ;;
+        number) _val="7" ;;
+        ddns) _val="3" ;;
+        source) _val="manual" ;;
+        lower) _val="abc" ;;
+        hy2type) _val="salamander" ;;
+        warpmode) _val="free" ;;
+        *)
+            if [ "${_v}" = "CFG_FEATURES" ]; then
+                _val="reality,anytls,hy2,cdn,tunnel,ss2022,camo"
+            else
+                _val="v-${_v}"
+            fi
+            ;;
+    esac
+    printf -v "${_v}" '%s' "${_val}"
+    V2812_EXPECT["${_v}"]="${_val}"
+    V2812_COUNT=$((V2812_COUNT + 1))
+done
+write_env_file
+# 落盘键顺序与注册表化前逐字一致（67 键锚点）
+V2812_KEYS="$(cut -d= -f1 "${ENV_PATH}" | tr '\n' ' ')"
+V2812_KEYS_EXPECT="STATE_VERSION SCRIPT_VERSION CLOUDFLARE_TOKEN ZONE_NAME CAMO_ZONE_NAME SEPARATE_CAMO_ZONE CAMO_PREFIX CDN_PREFIX CAMO_DOMAIN CDN_DOMAIN TUNNEL_PREFIX TUNNEL_DOMAIN TUNNEL_ZONE_NAME TUNNEL_PATH TUNNEL_ID CF_ACCOUNT_ID TUNNEL_NAME FEATURES SINGBOX_PORT ANYTLS_PORT CDN_ORIGIN_PORT CDN_PREFERRED_DOMAIN CDN_PATH CDN_RETAINED REALITY_DOMAIN REALITY_UUID REALITY_PRIVATE_KEY_B64 REALITY_PUBLIC_KEY REALITY_SHORT_ID HY2_OBFS HY2_OBFS_TYPE HY2_GECKO_MIN HY2_GECKO_MAX HY2_OBFS_PASSWORD_B64 ANYTLS_PADDING SS_PORT SS_SERVER_PSK_B64 SS_ALLOW_IP PUBLIC_IPV4 PUBLIC_IPV6 PUBLIC_IPV4_SOURCE PUBLIC_IPV6_SOURCE DDNS_MISS_IPV4 DDNS_MISS_IPV6 NODE_NAME_PREFIX ACME_EMAIL VERSION USER_CREATED NGINX_INSTALLED_BY_US SSL_ORIGINAL SSL_CHANGED CAMO_SSL_ORIGINAL CAMO_SSL_CHANGED CAMO_COMPANY CAMO_THEME CAMO_NEWS_DAYS CAMO_UPTIME CAMO_EMPLOYEES CAMO_OFFICES CAMO_EXT CAMO_PAGE_SEED FIREWALL_RULES WARP_ENABLED WARP_MODE WARP_DOMAINS WARP_READY WARP_CLIENT "
+reset_cfg
+read_env_file
+V2812_RT_OK=1
+for _v in "${!V2812_EXPECT[@]}"; do
+    if [ "${!_v}" != "${V2812_EXPECT[${_v}]}" ]; then
+        V2812_RT_OK=0
+        printf 'roundtrip mismatch %s: got=%s want=%s\n' \
+            "${_v}" "${!_v}" "${V2812_EXPECT[${_v}]}" >&2
+    fi
+done
+if [ "${V2812_RT_OK}" -eq 1 ] && [ "${V2812_COUNT}" -eq 65 ] \
+    && [ "${V2812_KEYS}" = "${V2812_KEYS_EXPECT}" ] \
+    && [ "${CFG_STATE_VERSION}" = "${STATE_VERSION}" ] \
+    && [ "${CFG_STATE_SCRIPT_VERSION}" = "${SCRIPT_VERSION}" ]; then
+    ok "v2.8.12 状态全字段roundtrip(${V2812_COUNT}字段+2meta)+键顺序不变"
+else
+    bad "v2.8.12 roundtrip count=${V2812_COUNT} keys=${V2812_KEYS}"
+fi
+# ⑤ 旧格式样本兼容：旧键/忽略键/大小写/前导零/枚举非法/b64
+V2812_B64="$(printf '%s' 'old-secret-value' | base64 | tr -d '\n')"
+cat > "${ENV_PATH}" <<EOF
+STATE_VERSION=2
+SCRIPT_VERSION=2.8.11
+CLOUDFLARE_TOKEN=old-token-value
+ZONE_NAME=Example.COM.
+CAMO_ZONE_NAME=EXAMPLE.com
+SEPARATE_CAMO_ZONE=01
+NODE_PREFIX=legacy-node
+NODE_DOMAIN=Legacy.Example.COM.
+CAMO_PREFIX=WWW
+CDN_PREFIX=CDN
+CAMO_DOMAIN=WWW.Example.COM.
+CDN_DOMAIN=CDN.example.com
+FEATURES=AnyTLS,Reality
+SINGBOX_PORT=0443
+ANYTLS_PORT=
+CDN_PREFERRED_DOMAIN=
+REALITY_DOMAIN=WWW.Debian.ORG.
+REALITY_PRIVATE_KEY_B64=${V2812_B64}
+HY2_OBFS=01
+HY2_OBFS_TYPE=GECKO
+HY2_GECKO_MIN=08
+HY2_OBFS_PASSWORD_B64=${V2812_B64}
+SS_SERVER_PSK_B64=${V2812_B64}
+PUBLIC_IPV4_SOURCE=bogus
+PUBLIC_IPV6_SOURCE=auto
+DDNS_MISS_IPV4=abc
+DDNS_MISS_IPV6=02
+SSL_ORIGINAL=TLSv1.2
+WARP_ENABLED=01
+WARP_MODE=ZT
+WARP_ORG=legacy-org
+WARP_EMAIL=legacy@example.com
+WARP_READY=00
+EOF
+READ_ENV_WARNED_KEYS=" "
+read_env_file
+if [ "${CFG_ZONE}" = "example.com" ] && [ "${CFG_CAMO_ZONE}" = "example.com" ] \
+    && [ "${CFG_SEPARATE_CAMO_ZONE}" = "1" ] \
+    && [ "${CFG_LEGACY_NODE_DOMAIN}" = "legacy.example.com" ] \
+    && [ "${CFG_CAMO_PREFIX}" = "www" ] \
+    && [ "${CFG_CAMO_DOMAIN}" = "www.example.com" ] \
+    && [ "${CFG_FEATURES}" = "reality,anytls,camo" ] \
+    && [ "${CFG_PORT}" = "443" ] && [ "${CFG_ANYTLS_PORT}" = "8443" ] \
+    && [ "${CFG_CDN_PREFERRED_DOMAIN}" = "${DEFAULT_CDN_PREFERRED_DOMAIN}" ] \
+    && [ "${CFG_REALITY_TARGET}" = "www.debian.org" ] \
+    && [ "${CFG_REALITY_PRIVATE_KEY}" = "old-secret-value" ] \
+    && [ "${CFG_HY2_OBFS}" = "1" ] && [ "${CFG_HY2_OBFS_TYPE}" = "gecko" ] \
+    && [ "${CFG_HY2_GECKO_MIN}" = "8" ] \
+    && [ "${CFG_HY2_OBFS_PASSWORD}" = "old-secret-value" ] \
+    && [ "${CFG_SS_SERVER_PSK}" = "old-secret-value" ] \
+    && [ -z "${CFG_PUBLIC_IPV4_SOURCE}" ] \
+    && [ "${CFG_PUBLIC_IPV6_SOURCE}" = "auto" ] \
+    && [ "${CFG_DDNS_MISS_IPV4}" = "0" ] && [ "${CFG_DDNS_MISS_IPV6}" = "2" ] \
+    && [ "${CFG_SSL_ORIGINAL}" = "tlsv1.2" ] \
+    && [ "${CFG_WARP_ENABLED}" = "1" ] \
+    && [ "${CFG_WARP_MODE}" = "zero-trust" ] \
+    && [ "${CFG_WARP_READY}" = "0" ] \
+    && [ "${CFG_STATE_SCRIPT_VERSION}" = "2.8.11" ]; then
+    ok "v2.8.12 旧格式状态样本兼容读取+规范化不变"
+else
+    bad "v2.8.12 旧格式兼容 zone=${CFG_ZONE} feat=${CFG_FEATURES} port=${CFG_PORT}/${CFG_ANYTLS_PORT} warp=${CFG_WARP_MODE} ddns=${CFG_DDNS_MISS_IPV4}/${CFG_DDNS_MISS_IPV6}"
+fi
+# 旧样本写回：旧键/忽略键不写回，键顺序仍为新格式 67 键
+write_env_file
+V2812_KEYS2="$(cut -d= -f1 "${ENV_PATH}" | tr '\n' ' ')"
+if [ "${V2812_KEYS2}" = "${V2812_KEYS_EXPECT}" ] \
+    && ! grep -qE '^(NODE_DOMAIN|NODE_PREFIX|WARP_ORG|WARP_EMAIL)=' "${ENV_PATH}"; then
+    ok "v2.8.12 旧状态写回不带旧键且格式不变"
+else
+    bad "v2.8.12 旧状态写回 keys=${V2812_KEYS2}"
+fi
+ENV_PATH="${V2812_ENV_SAVED}"
+reset_cfg
+
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]

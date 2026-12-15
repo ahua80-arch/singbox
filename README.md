@@ -7,7 +7,7 @@
 
 本项目主要由 Muse AI 协助设计、编写与测试，需求与取舍由作者决定。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.8.11（稳定版）
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.8.12（稳定版）
 - 支持 Debian / Ubuntu + systemd、amd64 / arm64，需要 root；
   **必须有 Cloudflare 托管域名**，无域名无法使用，也没有无域名
   中转入口；中转机同样全功能安装、任选协议作中转。

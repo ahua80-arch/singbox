@@ -41,7 +41,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.8.11"
+SCRIPT_VERSION="2.8.12"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -213,35 +213,118 @@ BACKUP_CAMO_CERT="" BACKUP_CAMO_KEY=""
 BACKUP_DETECTED_DOMAIN="" BACKUP_DETECTED_SANS=""
 BACKUP_DETECTED_ENDDATE="" BACKUP_DETECTED_REASON=""
 
+# 状态字段注册表：CFG_* 字段的单一来源，驱动默认值
+# （reset_cfg）、写入前换行校验（write_env_file 的
+# env_value_safe 清单）、状态文件写入顺序/编码
+# （write_env_file）、状态文件读取映射（read_env_file）与
+# 读取后规范化（read_env_file / normalize_cfg_ports）。
+# 每行格式: 状态键|CFG变量|默认值|编码|校验序|规范化|模式
+#   编码: plain 原样 / b64 落盘 base64 / meta 写脚本常量
+#   校验序: 0=不做 env_value_safe 检查；>0 为检查顺序
+#           （与注册表化前清单顺序一致，多字段同时非法时
+#           先报哪个不变）
+#   规范化: - 无 / domain 域名小写去末尾点 / number 去前导零
+#           / port 合法才去前导零 / lower 小写 / source 枚举
+#           manual|auto 否则清空 / ddns 非数字归 0 后去前导零
+#           / hy2type 小写+枚举 / warpmode 小写+旧别名归一
+#   模式: rw 读写 / meta STATE_VERSION、SCRIPT_VERSION
+#         readonly 只读旧键（NODE_DOMAIN，不写回）
+#         ignore 旧键忽略（NODE_PREFIX、WARP_ORG、WARP_EMAIL）
+#         memory 仅内存不落盘（状态键为 -）
+# 默认值 @DEFAULT_PORT@ / @DEFAULT_CDN_PREFERRED_DOMAIN@
+# 在 reset_cfg 里展开对应常量。落盘字段顺序即注册表 rw/meta
+# 顺序，与注册表化前逐字一致；新增字段只加一行。
+CFG_FIELD_REGISTRY=(
+    "STATE_VERSION|CFG_STATE_VERSION||meta|0|-|meta"
+    "SCRIPT_VERSION|CFG_STATE_SCRIPT_VERSION||meta|0|-|meta"
+    "CLOUDFLARE_TOKEN|CFG_TOKEN||plain|1|-|rw"
+    "ZONE_NAME|CFG_ZONE||plain|2|domain|rw"
+    "CAMO_ZONE_NAME|CFG_CAMO_ZONE||plain|3|domain|rw"
+    "SEPARATE_CAMO_ZONE|CFG_SEPARATE_CAMO_ZONE|0|plain|0|number|rw"
+    "CAMO_PREFIX|CFG_CAMO_PREFIX||plain|4|domain|rw"
+    "CDN_PREFIX|CFG_CDN_PREFIX||plain|5|domain|rw"
+    "CAMO_DOMAIN|CFG_CAMO_DOMAIN||plain|6|domain|rw"
+    "CDN_DOMAIN|CFG_CDN_DOMAIN||plain|7|domain|rw"
+    "TUNNEL_PREFIX|CFG_TUNNEL_PREFIX||plain|8|domain|rw"
+    "TUNNEL_DOMAIN|CFG_TUNNEL_DOMAIN||plain|9|domain|rw"
+    "TUNNEL_ZONE_NAME|CFG_TUNNEL_ZONE||plain|10|domain|rw"
+    "TUNNEL_PATH|CFG_TUNNEL_PATH||plain|11|-|rw"
+    "TUNNEL_ID|CFG_TUNNEL_ID||plain|12|-|rw"
+    "CF_ACCOUNT_ID|CFG_CF_ACCOUNT_ID||plain|13|-|rw"
+    "TUNNEL_NAME|CFG_TUNNEL_NAME||plain|14|-|rw"
+    "FEATURES|CFG_FEATURES||plain|15|-|rw"
+    "SINGBOX_PORT|CFG_PORT|@DEFAULT_PORT@|plain|0|port|rw"
+    "ANYTLS_PORT|CFG_ANYTLS_PORT||plain|0|port|rw"
+    "CDN_ORIGIN_PORT|CFG_CDN_ORIGIN_PORT||plain|0|port|rw"
+    "CDN_PREFERRED_DOMAIN|CFG_CDN_PREFERRED_DOMAIN|@DEFAULT_CDN_PREFERRED_DOMAIN@|plain|16|domain|rw"
+    "CDN_PATH|CFG_CDN_PATH||plain|17|-|rw"
+    "CDN_RETAINED|CFG_CDN_RETAINED|0|plain|0|number|rw"
+    "REALITY_DOMAIN|CFG_REALITY_TARGET||plain|18|domain|rw"
+    "REALITY_UUID|CFG_REALITY_UUID||plain|0|-|rw"
+    "REALITY_PRIVATE_KEY_B64|CFG_REALITY_PRIVATE_KEY||b64|0|-|rw"
+    "REALITY_PUBLIC_KEY|CFG_REALITY_PUBLIC_KEY||plain|19|-|rw"
+    "REALITY_SHORT_ID|CFG_REALITY_SHORT_ID||plain|20|-|rw"
+    "HY2_OBFS|CFG_HY2_OBFS|1|plain|0|number|rw"
+    "HY2_OBFS_TYPE|CFG_HY2_OBFS_TYPE||plain|42|hy2type|rw"
+    "HY2_GECKO_MIN|CFG_HY2_GECKO_MIN||plain|43|number|rw"
+    "HY2_GECKO_MAX|CFG_HY2_GECKO_MAX||plain|44|number|rw"
+    "HY2_OBFS_PASSWORD_B64|CFG_HY2_OBFS_PASSWORD||b64|0|-|rw"
+    "ANYTLS_PADDING|CFG_ANYTLS_PADDING||plain|41|-|rw"
+    "SS_PORT|CFG_SS_PORT||plain|0|port|rw"
+    "SS_SERVER_PSK_B64|CFG_SS_SERVER_PSK||b64|0|-|rw"
+    "SS_ALLOW_IP|CFG_SS_ALLOW_IP||plain|21|-|rw"
+    "PUBLIC_IPV4|CFG_PUBLIC_IPV4||plain|22|-|rw"
+    "PUBLIC_IPV6|CFG_PUBLIC_IPV6||plain|23|-|rw"
+    "PUBLIC_IPV4_SOURCE|CFG_PUBLIC_IPV4_SOURCE||plain|24|source|rw"
+    "PUBLIC_IPV6_SOURCE|CFG_PUBLIC_IPV6_SOURCE||plain|25|source|rw"
+    "DDNS_MISS_IPV4|CFG_DDNS_MISS_IPV4|0|plain|27|ddns|rw"
+    "DDNS_MISS_IPV6|CFG_DDNS_MISS_IPV6|0|plain|28|ddns|rw"
+    "NODE_NAME_PREFIX|CFG_NODE_NAME_PREFIX||plain|26|-|rw"
+    "ACME_EMAIL|CFG_ACME_EMAIL||plain|29|-|rw"
+    "VERSION|CFG_VERSION||plain|30|-|rw"
+    "USER_CREATED|CFG_USER_CREATED|0|plain|0|number|rw"
+    "NGINX_INSTALLED_BY_US|CFG_NGINX_BY_US|0|plain|0|number|rw"
+    "SSL_ORIGINAL|CFG_SSL_ORIGINAL||plain|31|lower|rw"
+    "SSL_CHANGED|CFG_SSL_CHANGED|0|plain|0|number|rw"
+    "CAMO_SSL_ORIGINAL|CFG_CAMO_SSL_ORIGINAL||plain|32|lower|rw"
+    "CAMO_SSL_CHANGED|CFG_CAMO_SSL_CHANGED|0|plain|0|number|rw"
+    "CAMO_COMPANY|CFG_CAMO_COMPANY||plain|33|-|rw"
+    "CAMO_THEME|CFG_CAMO_THEME||plain|34|-|rw"
+    "CAMO_NEWS_DAYS|CFG_CAMO_NEWS_DAYS||plain|35|-|rw"
+    "CAMO_UPTIME|CFG_CAMO_UPTIME||plain|36|-|rw"
+    "CAMO_EMPLOYEES|CFG_CAMO_EMPLOYEES||plain|37|-|rw"
+    "CAMO_OFFICES|CFG_CAMO_OFFICES||plain|38|-|rw"
+    "CAMO_EXT|CFG_CAMO_EXT||plain|39|-|rw"
+    "CAMO_PAGE_SEED|CFG_CAMO_PAGE_SEED||plain|40|-|rw"
+    "FIREWALL_RULES|CFG_FIREWALL_RULES||plain|45|-|rw"
+    "WARP_ENABLED|CFG_WARP_ENABLED|0|plain|0|number|rw"
+    "WARP_MODE|CFG_WARP_MODE||plain|46|warpmode|rw"
+    "WARP_DOMAINS|CFG_WARP_DOMAINS||plain|47|-|rw"
+    "WARP_READY|CFG_WARP_READY|0|plain|0|number|rw"
+    "WARP_CLIENT|CFG_WARP_CLIENT||plain|48|-|rw"
+    "NODE_DOMAIN|CFG_LEGACY_NODE_DOMAIN||plain|0|domain|readonly"
+    "NODE_PREFIX|-||plain|0|-|ignore"
+    "WARP_ORG|-||plain|0|-|ignore"
+    "WARP_EMAIL|-||plain|0|-|ignore"
+    "-|CFG_CAMO_ZONE_ID||plain|0|-|memory"
+    "-|CFG_NODE_NAME_PREFIX_SET|0|plain|0|-|memory"
+    "-|CFG_TUNNEL_ZONE_ID||plain|0|-|memory"
+    "-|CFG_ZONE_ID||plain|0|-|memory"
+)
+
 reset_cfg() {
-    CFG_TOKEN="" CFG_ZONE="" CFG_CAMO_ZONE="" CFG_ZONE_ID="" CFG_CAMO_ZONE_ID=""
-    CFG_CAMO_PREFIX="" CFG_CDN_PREFIX="" CFG_TUNNEL_PREFIX=""
-    CFG_CAMO_DOMAIN="" CFG_CDN_DOMAIN="" CFG_TUNNEL_DOMAIN="" CFG_TUNNEL_ZONE="" CFG_TUNNEL_ZONE_ID=""
-    CFG_LEGACY_NODE_DOMAIN=""
-    CFG_FEATURES="" CFG_PORT="${DEFAULT_PORT}"
-    CFG_ANYTLS_PORT=""
-    CFG_CDN_ORIGIN_PORT="" CFG_CDN_PREFERRED_DOMAIN="${DEFAULT_CDN_PREFERRED_DOMAIN}"
-    CFG_CDN_PATH="" CFG_CDN_RETAINED=0 CFG_TUNNEL_PATH="" CFG_TUNNEL_ID="" CFG_CF_ACCOUNT_ID="" CFG_TUNNEL_NAME="" CFG_REALITY_TARGET=""
-    CFG_REALITY_UUID="" CFG_REALITY_PRIVATE_KEY="" CFG_REALITY_PUBLIC_KEY=""
-    CFG_REALITY_SHORT_ID=""
-    CFG_HY2_OBFS=1 CFG_HY2_OBFS_PASSWORD="" CFG_HY2_OBFS_TYPE=""
-    CFG_HY2_GECKO_MIN="" CFG_HY2_GECKO_MAX="" CFG_ANYTLS_PADDING=""
-    CFG_SS_PORT="" CFG_SS_SERVER_PSK="" CFG_SS_ALLOW_IP=""
-    CFG_PUBLIC_IPV4="" CFG_PUBLIC_IPV6="" CFG_NODE_NAME_PREFIX=""
-    CFG_PUBLIC_IPV4_SOURCE="" CFG_PUBLIC_IPV6_SOURCE=""
-    CFG_DDNS_MISS_IPV4=0 CFG_DDNS_MISS_IPV6=0
-    CFG_ZONE_ID="" CFG_CAMO_ZONE_ID=""
-    CFG_NODE_NAME_PREFIX_SET=0
-    CFG_ACME_EMAIL="" CFG_VERSION="" CFG_USER_CREATED=0 CFG_NGINX_BY_US=0
-    CFG_SSL_ORIGINAL="" CFG_SSL_CHANGED=0 CFG_FIREWALL_RULES=""
-    CFG_CAMO_SSL_ORIGINAL="" CFG_CAMO_SSL_CHANGED=0
-    CFG_SEPARATE_CAMO_ZONE=0
-    CFG_CAMO_COMPANY="" CFG_CAMO_THEME="" CFG_CAMO_PAGE_SEED=""
-    CFG_WARP_ENABLED=0 CFG_WARP_MODE=""
-    CFG_WARP_DOMAINS="" CFG_WARP_READY=0 CFG_WARP_CLIENT=""
-    CFG_CAMO_NEWS_DAYS="" CFG_CAMO_UPTIME="" CFG_CAMO_EMPLOYEES=""
-    CFG_CAMO_OFFICES="" CFG_CAMO_EXT=""
-    CFG_STATE_VERSION="" CFG_STATE_SCRIPT_VERSION=""
+    local _entry _key _var _default _enc _safe _norm _mode
+    for _entry in "${CFG_FIELD_REGISTRY[@]}"; do
+        IFS='|' read -r _key _var _default _enc _safe _norm _mode \
+            <<< "${_entry}"
+        [ "${_var}" != "-" ] || continue
+        case "${_default}" in
+            @DEFAULT_PORT@) _default="${DEFAULT_PORT}" ;;
+            @DEFAULT_CDN_PREFERRED_DOMAIN@)
+                _default="${DEFAULT_CDN_PREFERRED_DOMAIN}" ;;
+        esac
+        printf -v "${_var}" '%s' "${_default}"
+    done
     BACKUP_CAMO_REUSE_APPROVED=0
     DNS_OVERWRITE_APPROVED=" "
 }
@@ -534,11 +617,15 @@ validate_port() {
 }
 
 normalize_cfg_ports() {
-    # 把 CFG 里四个端口字段就地规范化（合法才改，非法留原样报错）。
-    local v
-    for v in CFG_PORT CFG_ANYTLS_PORT CFG_CDN_ORIGIN_PORT CFG_SS_PORT; do
-        if validate_port "${!v}"; then
-            printf -v "${v}" '%s' "$(normalize_port "${!v}")"
+    # 把 CFG 里端口字段（注册表规范化=port）就地规范化
+    # （合法才改，非法留原样报错）。
+    local _entry _key _var _default _enc _safe _norm _mode
+    for _entry in "${CFG_FIELD_REGISTRY[@]}"; do
+        IFS='|' read -r _key _var _default _enc _safe _norm _mode \
+            <<< "${_entry}"
+        [ "${_norm}" = "port" ] || continue
+        if validate_port "${!_var}"; then
+            printf -v "${_var}" '%s' "$(normalize_port "${!_var}")"
         fi
     done
 }
@@ -4141,93 +4228,45 @@ check_state_writable() {
 
 write_env_file() {
     check_state_writable || return 1
-    local _f
-    for _f in CFG_TOKEN CFG_ZONE CFG_CAMO_ZONE CFG_CAMO_PREFIX CFG_CDN_PREFIX \
-        CFG_CAMO_DOMAIN CFG_CDN_DOMAIN CFG_TUNNEL_PREFIX CFG_TUNNEL_DOMAIN CFG_TUNNEL_ZONE CFG_TUNNEL_PATH CFG_TUNNEL_ID CFG_CF_ACCOUNT_ID CFG_TUNNEL_NAME CFG_FEATURES CFG_CDN_PREFERRED_DOMAIN \
-        CFG_CDN_PATH CFG_REALITY_TARGET CFG_REALITY_PUBLIC_KEY \
-        CFG_REALITY_SHORT_ID CFG_SS_ALLOW_IP CFG_PUBLIC_IPV4 CFG_PUBLIC_IPV6 \
-        CFG_PUBLIC_IPV4_SOURCE CFG_PUBLIC_IPV6_SOURCE CFG_NODE_NAME_PREFIX \
-        CFG_DDNS_MISS_IPV4 CFG_DDNS_MISS_IPV6 \
-        CFG_ACME_EMAIL CFG_VERSION CFG_SSL_ORIGINAL CFG_CAMO_SSL_ORIGINAL \
-        CFG_CAMO_COMPANY CFG_CAMO_THEME CFG_CAMO_NEWS_DAYS CFG_CAMO_UPTIME \
-        CFG_CAMO_EMPLOYEES CFG_CAMO_OFFICES CFG_CAMO_EXT CFG_CAMO_PAGE_SEED \
-        CFG_ANYTLS_PADDING CFG_HY2_OBFS_TYPE CFG_HY2_GECKO_MIN \
-        CFG_HY2_GECKO_MAX CFG_FIREWALL_RULES \
-        CFG_WARP_MODE CFG_WARP_DOMAINS CFG_WARP_CLIENT; do
-        env_value_safe "${_f}" "${!_f:-}" || return 1
+    # 写入前换行校验：注册表校验序 >0 的字段按序检查
+    # （顺序与注册表化前清单一致）。
+    local _entry _key _var _default _enc _safe _norm _mode _rank
+    for ((_rank = 1; _rank <= ${#CFG_FIELD_REGISTRY[@]}; _rank++)); do
+        for _entry in "${CFG_FIELD_REGISTRY[@]}"; do
+            IFS='|' read -r _key _var _default _enc _safe _norm _mode \
+                <<< "${_entry}"
+            [ "${_safe}" = "${_rank}" ] || continue
+            env_value_safe "${_var}" "${!_var:-}" || return 1
+        done
     done
     ensure_etc_perms
     local tmp="${ENV_PATH}.tmp"
     umask 077
-    cat > "${tmp}" <<EOF
-STATE_VERSION=${STATE_VERSION}
-SCRIPT_VERSION=${SCRIPT_VERSION}
-CLOUDFLARE_TOKEN=${CFG_TOKEN}
-ZONE_NAME=${CFG_ZONE}
-CAMO_ZONE_NAME=${CFG_CAMO_ZONE}
-SEPARATE_CAMO_ZONE=${CFG_SEPARATE_CAMO_ZONE}
-CAMO_PREFIX=${CFG_CAMO_PREFIX}
-CDN_PREFIX=${CFG_CDN_PREFIX}
-CAMO_DOMAIN=${CFG_CAMO_DOMAIN}
-CDN_DOMAIN=${CFG_CDN_DOMAIN}
-TUNNEL_PREFIX=${CFG_TUNNEL_PREFIX}
-TUNNEL_DOMAIN=${CFG_TUNNEL_DOMAIN}
-TUNNEL_ZONE_NAME=${CFG_TUNNEL_ZONE}
-TUNNEL_PATH=${CFG_TUNNEL_PATH}
-TUNNEL_ID=${CFG_TUNNEL_ID}
-CF_ACCOUNT_ID=${CFG_CF_ACCOUNT_ID}
-TUNNEL_NAME=${CFG_TUNNEL_NAME}
-FEATURES=${CFG_FEATURES}
-SINGBOX_PORT=${CFG_PORT}
-ANYTLS_PORT=${CFG_ANYTLS_PORT}
-CDN_ORIGIN_PORT=${CFG_CDN_ORIGIN_PORT}
-CDN_PREFERRED_DOMAIN=${CFG_CDN_PREFERRED_DOMAIN}
-CDN_PATH=${CFG_CDN_PATH}
-CDN_RETAINED=${CFG_CDN_RETAINED}
-REALITY_DOMAIN=${CFG_REALITY_TARGET}
-REALITY_UUID=${CFG_REALITY_UUID}
-REALITY_PRIVATE_KEY_B64=$(b64_encode "${CFG_REALITY_PRIVATE_KEY}")
-REALITY_PUBLIC_KEY=${CFG_REALITY_PUBLIC_KEY}
-REALITY_SHORT_ID=${CFG_REALITY_SHORT_ID}
-HY2_OBFS=${CFG_HY2_OBFS}
-HY2_OBFS_TYPE=${CFG_HY2_OBFS_TYPE}
-HY2_GECKO_MIN=${CFG_HY2_GECKO_MIN}
-HY2_GECKO_MAX=${CFG_HY2_GECKO_MAX}
-HY2_OBFS_PASSWORD_B64=$(b64_encode "${CFG_HY2_OBFS_PASSWORD}")
-ANYTLS_PADDING=${CFG_ANYTLS_PADDING}
-SS_PORT=${CFG_SS_PORT}
-SS_SERVER_PSK_B64=$(b64_encode "${CFG_SS_SERVER_PSK}")
-SS_ALLOW_IP=${CFG_SS_ALLOW_IP}
-PUBLIC_IPV4=${CFG_PUBLIC_IPV4}
-PUBLIC_IPV6=${CFG_PUBLIC_IPV6}
-PUBLIC_IPV4_SOURCE=${CFG_PUBLIC_IPV4_SOURCE}
-PUBLIC_IPV6_SOURCE=${CFG_PUBLIC_IPV6_SOURCE}
-DDNS_MISS_IPV4=${CFG_DDNS_MISS_IPV4}
-DDNS_MISS_IPV6=${CFG_DDNS_MISS_IPV6}
-NODE_NAME_PREFIX=${CFG_NODE_NAME_PREFIX}
-ACME_EMAIL=${CFG_ACME_EMAIL}
-VERSION=${CFG_VERSION}
-USER_CREATED=${CFG_USER_CREATED}
-NGINX_INSTALLED_BY_US=${CFG_NGINX_BY_US}
-SSL_ORIGINAL=${CFG_SSL_ORIGINAL}
-SSL_CHANGED=${CFG_SSL_CHANGED}
-CAMO_SSL_ORIGINAL=${CFG_CAMO_SSL_ORIGINAL}
-CAMO_SSL_CHANGED=${CFG_CAMO_SSL_CHANGED}
-CAMO_COMPANY=${CFG_CAMO_COMPANY}
-CAMO_THEME=${CFG_CAMO_THEME}
-CAMO_NEWS_DAYS=${CFG_CAMO_NEWS_DAYS}
-CAMO_UPTIME=${CFG_CAMO_UPTIME}
-CAMO_EMPLOYEES=${CFG_CAMO_EMPLOYEES}
-CAMO_OFFICES=${CFG_CAMO_OFFICES}
-CAMO_EXT=${CFG_CAMO_EXT}
-CAMO_PAGE_SEED=${CFG_CAMO_PAGE_SEED}
-FIREWALL_RULES=${CFG_FIREWALL_RULES}
-WARP_ENABLED=${CFG_WARP_ENABLED}
-WARP_MODE=${CFG_WARP_MODE}
-WARP_DOMAINS=${CFG_WARP_DOMAINS}
-WARP_READY=${CFG_WARP_READY}
-WARP_CLIENT=${CFG_WARP_CLIENT}
-EOF
+    # 按注册表 rw/meta 顺序逐行写 KEY=VALUE（b64 字段编码后
+    # 写、meta 写脚本常量），字段顺序/空值写法与注册表化前
+    # 逐字一致。
+    {
+        for _entry in "${CFG_FIELD_REGISTRY[@]}"; do
+            IFS='|' read -r _key _var _default _enc _safe _norm _mode \
+                <<< "${_entry}"
+            case "${_mode}" in rw|meta) ;; *) continue ;; esac
+            case "${_enc}" in
+                meta)
+                    case "${_key}" in
+                        STATE_VERSION)
+                            printf '%s=%s\n' "${_key}" "${STATE_VERSION}" ;;
+                        SCRIPT_VERSION)
+                            printf '%s=%s\n' "${_key}" "${SCRIPT_VERSION}" ;;
+                    esac
+                    ;;
+                b64)
+                    printf '%s=%s\n' "${_key}" \
+                        "$(b64_encode "${!_var:-}")" ;;
+                *)
+                    printf '%s=%s\n' "${_key}" "${!_var:-}" ;;
+            esac
+        done
+    } > "${tmp}"
     chmod 600 "${tmp}"
     mv "${tmp}" "${ENV_PATH}"
 }
@@ -4267,91 +4306,40 @@ read_env_file() {
                 continue ;;
         esac
         key="${line%%=*}"; value="${line#*=}"
-        case "${key}" in
-            STATE_VERSION) CFG_STATE_VERSION="${value}" ;;
-            SCRIPT_VERSION) CFG_STATE_SCRIPT_VERSION="${value}" ;;
-            CLOUDFLARE_TOKEN) CFG_TOKEN="${value}" ;;
-            ZONE_NAME) CFG_ZONE="${value}" ;;
-            CAMO_ZONE_NAME) CFG_CAMO_ZONE="${value}" ;;
-            SEPARATE_CAMO_ZONE) CFG_SEPARATE_CAMO_ZONE="${value}" ;;
-            NODE_PREFIX) ;;  # v2.3.0 起废弃，仅兼容旧状态
-            CAMO_PREFIX) CFG_CAMO_PREFIX="${value}" ;;
-            CDN_PREFIX) CFG_CDN_PREFIX="${value}" ;;
-            NODE_DOMAIN) CFG_LEGACY_NODE_DOMAIN="${value}" ;;
-            CAMO_DOMAIN) CFG_CAMO_DOMAIN="${value}" ;;
-            CDN_DOMAIN) CFG_CDN_DOMAIN="${value}" ;;
-            TUNNEL_PREFIX) CFG_TUNNEL_PREFIX="${value}" ;;
-            TUNNEL_DOMAIN) CFG_TUNNEL_DOMAIN="${value}" ;;
-            TUNNEL_ZONE_NAME) CFG_TUNNEL_ZONE="${value}" ;;
-            TUNNEL_PATH) CFG_TUNNEL_PATH="${value}" ;;
-            TUNNEL_ID) CFG_TUNNEL_ID="${value}" ;;
-            CF_ACCOUNT_ID) CFG_CF_ACCOUNT_ID="${value}" ;;
-            TUNNEL_NAME) CFG_TUNNEL_NAME="${value}" ;;
-            FEATURES) CFG_FEATURES="${value}" ;;
-            SINGBOX_PORT) CFG_PORT="${value}" ;;
-            ANYTLS_PORT) CFG_ANYTLS_PORT="${value}" ;;
-            CDN_ORIGIN_PORT) CFG_CDN_ORIGIN_PORT="${value}" ;;
-            CDN_PREFERRED_DOMAIN) CFG_CDN_PREFERRED_DOMAIN="${value}" ;;
-            CDN_PATH) CFG_CDN_PATH="${value}" ;;
-            CDN_RETAINED) CFG_CDN_RETAINED="${value}" ;;
-            REALITY_DOMAIN) CFG_REALITY_TARGET="${value}" ;;
-            REALITY_UUID) CFG_REALITY_UUID="${value}" ;;
-            REALITY_PRIVATE_KEY_B64) CFG_REALITY_PRIVATE_KEY="$(b64_decode "${value}")" ;;
-            REALITY_PUBLIC_KEY) CFG_REALITY_PUBLIC_KEY="${value}" ;;
-            REALITY_SHORT_ID) CFG_REALITY_SHORT_ID="${value}" ;;
-            HY2_OBFS) CFG_HY2_OBFS="${value}" ;;
-            HY2_OBFS_TYPE) CFG_HY2_OBFS_TYPE="${value}" ;;
-            HY2_GECKO_MIN) CFG_HY2_GECKO_MIN="${value}" ;;
-            HY2_GECKO_MAX) CFG_HY2_GECKO_MAX="${value}" ;;
-            ANYTLS_PADDING) CFG_ANYTLS_PADDING="${value}" ;;
-            HY2_OBFS_PASSWORD_B64) CFG_HY2_OBFS_PASSWORD="$(b64_decode "${value}")" ;;
-            SS_PORT) CFG_SS_PORT="${value}" ;;
-            SS_SERVER_PSK_B64) CFG_SS_SERVER_PSK="$(b64_decode "${value}")" ;;
-            SS_ALLOW_IP) CFG_SS_ALLOW_IP="${value}" ;;
-            PUBLIC_IPV4) CFG_PUBLIC_IPV4="${value}" ;;
-            PUBLIC_IPV6) CFG_PUBLIC_IPV6="${value}" ;;
-            PUBLIC_IPV4_SOURCE) CFG_PUBLIC_IPV4_SOURCE="${value}" ;;
-            PUBLIC_IPV6_SOURCE) CFG_PUBLIC_IPV6_SOURCE="${value}" ;;
-            DDNS_MISS_IPV4) CFG_DDNS_MISS_IPV4="${value}" ;;
-            DDNS_MISS_IPV6) CFG_DDNS_MISS_IPV6="${value}" ;;
-            NODE_NAME_PREFIX) CFG_NODE_NAME_PREFIX="${value}" ;;
-            ACME_EMAIL) CFG_ACME_EMAIL="${value}" ;;
-            VERSION) CFG_VERSION="${value}" ;;
-            USER_CREATED) CFG_USER_CREATED="${value}" ;;
-            NGINX_INSTALLED_BY_US) CFG_NGINX_BY_US="${value}" ;;
-            SSL_ORIGINAL) CFG_SSL_ORIGINAL="${value}" ;;
-            SSL_CHANGED) CFG_SSL_CHANGED="${value}" ;;
-            CAMO_SSL_ORIGINAL) CFG_CAMO_SSL_ORIGINAL="${value}" ;;
-            CAMO_SSL_CHANGED) CFG_CAMO_SSL_CHANGED="${value}" ;;
-            CAMO_COMPANY) CFG_CAMO_COMPANY="${value}" ;;
-            CAMO_THEME) CFG_CAMO_THEME="${value}" ;;
-            CAMO_NEWS_DAYS) CFG_CAMO_NEWS_DAYS="${value}" ;;
-            CAMO_UPTIME) CFG_CAMO_UPTIME="${value}" ;;
-            CAMO_EMPLOYEES) CFG_CAMO_EMPLOYEES="${value}" ;;
-            CAMO_OFFICES) CFG_CAMO_OFFICES="${value}" ;;
-            CAMO_EXT) CFG_CAMO_EXT="${value}" ;;
-            CAMO_PAGE_SEED) CFG_CAMO_PAGE_SEED="${value}" ;;
-            FIREWALL_RULES) CFG_FIREWALL_RULES="${value}" ;;
-            WARP_ENABLED) CFG_WARP_ENABLED="${value}" ;;
-            WARP_MODE) CFG_WARP_MODE="${value}" ;;
-            WARP_ORG|WARP_EMAIL) ;;  # v2.6.0 起 Zero Trust 取消，仅兼容旧状态忽略
-            WARP_DOMAINS) CFG_WARP_DOMAINS="${value}" ;;
-            WARP_READY) CFG_WARP_READY="${value}" ;;
-            WARP_CLIENT) CFG_WARP_CLIENT="${value}" ;;
-            *)
-                # 未知键告警后忽略（兼容旧/新状态字段，不拒绝读取；
-                # 每键每进程只告警一次，菜单重读不刷屏）。写入时
-                # 未知键会被丢弃，check_state_writable 已拦更新
-                # 版本脚本写的状态。
-                case "${READ_ENV_WARNED_KEYS}" in
-                    *" ${key} "*) ;;
-                    *)
-                        READ_ENV_WARNED_KEYS="${READ_ENV_WARNED_KEYS}${key} "
-                        warn "状态文件含未知字段 ${key}，已忽略（可能来自更新版本脚本或手工编辑；下次写入状态时该字段会被丢弃）。"
-                        ;;
-                esac
-                ;;
-        esac
+        # 按注册表查键：rw/meta/readonly 赋值（b64 解码），
+        # ignore 旧键忽略，未知键告警后忽略（兼容旧/新状态
+        # 字段，不拒绝读取；每键每进程只告警一次，菜单重读
+        # 不刷屏）。写入时未知键会被丢弃，
+        # check_state_writable 已拦更新版本脚本写的状态。
+        local _entry _rkey _rvar _rdefault _renc _rsafe _rnorm _rmode
+        local _found=0
+        for _entry in "${CFG_FIELD_REGISTRY[@]}"; do
+            IFS='|' read -r _rkey _rvar _rdefault _renc _rsafe \
+                _rnorm _rmode <<< "${_entry}"
+            [ "${_rkey}" = "${key}" ] || continue
+            _found=1
+            case "${_rmode}" in
+                ignore) ;;
+                *)
+                    if [ "${_renc}" = "b64" ]; then
+                        printf -v "${_rvar}" '%s' \
+                            "$(b64_decode "${value}")"
+                    else
+                        printf -v "${_rvar}" '%s' "${value}"
+                    fi
+                    ;;
+            esac
+            break
+        done
+        if [ "${_found}" -eq 0 ]; then
+            case "${READ_ENV_WARNED_KEYS}" in
+                *" ${key} "*) ;;
+                *)
+                    READ_ENV_WARNED_KEYS="${READ_ENV_WARNED_KEYS}${key} "
+                    warn "状态文件含未知字段 ${key}，已忽略（可能来自更新版本脚本或手工编辑；下次写入状态时该字段会被丢弃）。"
+                    ;;
+            esac
+        fi
     done < "${ENV_PATH}"
     case "${CFG_STATE_VERSION}" in
         ''|*[!0-9]*)
@@ -4386,43 +4374,68 @@ read_env_file() {
         && version_newer "${CFG_STATE_SCRIPT_VERSION}" "${SCRIPT_VERSION}"; then
         warn "状态文件由更新的脚本 ${CFG_STATE_SCRIPT_VERSION} 写入（当前 ${SCRIPT_VERSION}），只读查看可以，写入将被拒绝以免丢新字段。"
     fi
-    case "${CFG_PUBLIC_IPV4_SOURCE}" in manual|auto) ;; *) CFG_PUBLIC_IPV4_SOURCE="" ;; esac
-    case "${CFG_PUBLIC_IPV6_SOURCE}" in manual|auto) ;; *) CFG_PUBLIC_IPV6_SOURCE="" ;; esac
-    case "${CFG_DDNS_MISS_IPV4}" in ''|*[!0-9]*) CFG_DDNS_MISS_IPV4=0 ;; esac
-    case "${CFG_DDNS_MISS_IPV6}" in ''|*[!0-9]*) CFG_DDNS_MISS_IPV6=0 ;; esac
     # 存量状态规范化（手改/旧版本写入的大小写与前导零不能让
-    # 后续比较、算术、SNI 匹配失效）：域名类小写去末尾点，
-    # 端口去前导零，布尔/计数去前导零（08 进 $(( )) 是八进制
-    # 错误），模式类小写。只规范化格式，不改语义值。
-    local _nv
-    for _nv in CFG_ZONE CFG_CAMO_ZONE CFG_CAMO_PREFIX CFG_CDN_PREFIX \
-        CFG_CAMO_DOMAIN CFG_CDN_DOMAIN CFG_TUNNEL_PREFIX CFG_TUNNEL_DOMAIN CFG_TUNNEL_ZONE CFG_LEGACY_NODE_DOMAIN \
-        CFG_CDN_PREFERRED_DOMAIN CFG_REALITY_TARGET; do
-        [ -n "${!_nv}" ] \
-            && printf -v "${_nv}" '%s' "$(normalize_domain "${!_nv}")"
-    done
-    for _nv in CFG_DDNS_MISS_IPV4 CFG_DDNS_MISS_IPV6 CFG_HY2_OBFS \
-        CFG_HY2_GECKO_MIN CFG_HY2_GECKO_MAX \
-        CFG_SEPARATE_CAMO_ZONE CFG_USER_CREATED CFG_NGINX_BY_US \
-        CFG_SSL_CHANGED CFG_CAMO_SSL_CHANGED CFG_WARP_ENABLED CFG_CDN_RETAINED \
-        CFG_WARP_READY; do
-        case "${!_nv}" in
-            ''|*[!0-9]*) ;;
-            *) printf -v "${_nv}" '%s' "$(normalize_number "${!_nv}")" ;;
+    # 后续比较、算术、SNI 匹配失效）：按注册表规范化列逐字段
+    # 处理（域名类小写去末尾点，端口/布尔/计数去前导零——08
+    # 进 $(( )) 是八进制错误，模式类小写，枚举类非法清空，
+    # DDNS 计数非数字归 0）。只规范化格式，不改语义值；规则
+    # 与注册表化前逐字段一致。存量 Zero Trust 状态（v2.6.0 已
+    # 取消该模式）统一规范化为 zero-trust 保留在状态里，由
+    # warp_ready_problem/status/doctor 提示迁移（warp rebuild
+    # 改免费版重新注册或 warp disable），不静默改模式、不让
+    # 旧凭据继续生效。
+    local _entry _nkey _nvar _ndefault _nenc _nsafe _nnorm _nmode
+    for _entry in "${CFG_FIELD_REGISTRY[@]}"; do
+        IFS='|' read -r _nkey _nvar _ndefault _nenc _nsafe \
+            _nnorm _nmode <<< "${_entry}"
+        [ "${_nvar}" != "-" ] || continue
+        case "${_nnorm}" in
+            domain)
+                [ -n "${!_nvar}" ] \
+                    && printf -v "${_nvar}" '%s' \
+                        "$(normalize_domain "${!_nvar}")"
+                ;;
+            number)
+                case "${!_nvar}" in
+                    ''|*[!0-9]*) ;;
+                    *) printf -v "${_nvar}" '%s' \
+                           "$(normalize_number "${!_nvar}")" ;;
+                esac
+                ;;
+            ddns)
+                case "${!_nvar}" in
+                    ''|*[!0-9]*) printf -v "${_nvar}" '%s' "0" ;;
+                    *) printf -v "${_nvar}" '%s' \
+                           "$(normalize_number "${!_nvar}")" ;;
+                esac
+                ;;
+            source)
+                case "${!_nvar}" in
+                    manual|auto) ;;
+                    *) printf -v "${_nvar}" '%s' "" ;;
+                esac
+                ;;
+            lower)
+                printf -v "${_nvar}" '%s' \
+                    "$(printf '%s' "${!_nvar}" | tr 'A-Z' 'a-z')"
+                ;;
+            hy2type)
+                printf -v "${_nvar}" '%s' \
+                    "$(printf '%s' "${!_nvar}" | tr 'A-Z' 'a-z')"
+                case "${!_nvar}" in
+                    gecko|salamander) ;;
+                    *) printf -v "${_nvar}" '%s' "" ;;
+                esac
+                ;;
+            warpmode)
+                printf -v "${_nvar}" '%s' \
+                    "$(printf '%s' "${!_nvar}" | tr 'A-Z' 'a-z')"
+                case "${!_nvar}" in
+                    zt|teams) printf -v "${_nvar}" '%s' "zero-trust" ;;
+                esac
+                ;;
         esac
     done
-    CFG_HY2_OBFS_TYPE="$(printf '%s' "${CFG_HY2_OBFS_TYPE}" | tr 'A-Z' 'a-z')"
-    case "${CFG_HY2_OBFS_TYPE}" in gecko|salamander) ;; *) CFG_HY2_OBFS_TYPE="" ;; esac
-    CFG_WARP_MODE="$(printf '%s' "${CFG_WARP_MODE}" | tr 'A-Z' 'a-z')"
-    # 存量 Zero Trust 状态（v2.6.0 已取消该模式）：统一规范化为
-    # zero-trust 保留在状态里，由 warp_ready_problem/status/doctor
-    # 提示迁移（warp rebuild 改免费版重新注册或 warp disable），
-    # 不静默改模式、不让旧凭据继续生效。
-    case "${CFG_WARP_MODE}" in
-        zt|teams) CFG_WARP_MODE="zero-trust" ;;
-    esac
-    CFG_SSL_ORIGINAL="$(printf '%s' "${CFG_SSL_ORIGINAL}" | tr 'A-Z' 'a-z')"
-    CFG_CAMO_SSL_ORIGINAL="$(printf '%s' "${CFG_CAMO_SSL_ORIGINAL}" | tr 'A-Z' 'a-z')"
     [ -n "${CFG_CDN_PREFERRED_DOMAIN}" ] \
         || CFG_CDN_PREFERRED_DOMAIN="${DEFAULT_CDN_PREFERRED_DOMAIN}"
     normalize_cfg_ports
@@ -6307,48 +6320,8 @@ github_latest_tag() {
 download_cloudflared() {
     # $1 arch $2 dest。官方 GitHub release 单文件二进制，
     # asset digest sha256 校验（与 sing-box 同口径）。
-    local arch="$1" dest="$2"
-    local api_json tag version asset parsed url digest actual
-    DL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/singbox-lite-cfd.XXXXXX")"
-    DL_TMP_OWNER_PID="${BASHPID}"
-    api_json="${DL_TMP}/release.json"
-    log "查询 cloudflared 最新版..."
-    curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 60 \
-        -H 'Accept: application/vnd.github+json' \
-        -o "${api_json}" \
-        "${SINGBOX_LITE_CLOUDFLARED_GITHUB_API:-${CLOUDFLARED_GITHUB_API_LATEST}}" \
-        || die "访问 GitHub API 失败（cloudflared），检查网络后重试。"
-    tag="$(jq -r '.tag_name // empty' "${api_json}")"
-    [ -n "${tag}" ] || die "解析 GitHub API 响应失败：找不到 cloudflared tag_name。"
-    version="${tag#v}"
-    asset="cloudflared-linux-${arch}"
-    parsed="$(parse_release_asset "${asset}" < "${api_json}")" \
-        || die "最新版 ${tag} 里找不到 ${asset} 或其 sha256 digest，已停止（不安装未经校验的二进制）。"
-    url="${parsed%% *}"; digest="${parsed##* }"
-    case "${tag}" in *[!A-Za-z0-9._-]*) die "GitHub API 返回的 cloudflared tag 含非法字符: ${tag}，已停止。" ;; esac
-    local expected_url="https://github.com/cloudflare/cloudflared/releases/download/${tag}/${asset}"
-    [ "${url}" = "${expected_url}" ] \
-        || die "GitHub API 返回的 cloudflared 下载 URL 不是官方 release 路径（${url}），已停止，未下载。"
-    case "${digest}" in *[!0-9a-f]*|'') die "GitHub API 返回的 digest 格式异常，已停止。" ;; esac
-    [ "${#digest}" -eq 64 ] || die "GitHub API 返回的 digest 长度异常，已停止。"
-    log "下载 cloudflared ${tag} (${arch})..."
-    curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 600 \
-        -o "${DL_TMP}/cloudflared" "${url}" \
-        || die "下载 cloudflared 失败: ${url}，检查网络后重试。"
-    actual="$(sha256sum "${DL_TMP}/cloudflared" | awk '{print $1}')"
-    [ "${actual}" = "${digest}" ] \
-        || die "cloudflared sha256 校验不通过（期望 ${digest}，实际 ${actual}），已停止，未安装任何文件。"
-    chmod +x "${DL_TMP}/cloudflared"
-    "${DL_TMP}/cloudflared" --version >/dev/null 2>&1 \
-        || die "下载的 cloudflared 二进制无法运行，已停止。"
-    DOWNLOADED_CLOUDFLARED_VERSION="$("${DL_TMP}/cloudflared" --version 2>/dev/null \
-        | sed -n 's/.*version \([0-9][0-9.]*\).*/\1/p' | head -n 1)"
-    [ -n "${DOWNLOADED_CLOUDFLARED_VERSION}" ] \
-        || DOWNLOADED_CLOUDFLARED_VERSION="${version}"
-    mkdir -p "$(dirname "${dest}")"
-    cp "${DL_TMP}/cloudflared" "${dest}"
-    chmod +x "${dest}"
-    rm -rf "${DL_TMP}"; DL_TMP=""; DL_TMP_OWNER_PID=""
+    # 骨架与 download_singbox 共用 download_github_binary。
+    download_github_binary cloudflared "$1" "$2"
 }
 
 ensure_cloudflared_binary() {
@@ -7265,57 +7238,135 @@ parse_release_asset() {
         | "\($url) \($digest)"'
 }
 
-download_singbox() {
-    # 官方源下载，GitHub API asset digest (sha256) 校验；默认追最新版。
-    local arch="$1" dest="$2"
-    local api_json tag version asset parsed url digest tarball extract_dir found actual
-    DL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/singbox-lite-dl.XXXXXX")"
+download_github_binary() {
+    # $1 组件 singbox|cloudflared $2 arch $3 dest。两组件共用
+    # 骨架：查官方 GitHub releases/latest -> parse_release_asset
+    # 解析资产名+sha256 digest -> 校验 tag/官方 URL/digest 格式
+    # -> 下载 -> sha256 校验 -> 解包（tar.gz/单文件）-> 试运行
+    # 取版本 -> 安装到 dest。组件差异（API 地址、资产名模式、
+    # 解包方式、版本命令/解析、落版本变量、错误文案）在此
+    # 参数化，校验强度与文案与合并前逐字一致；失败 die 时
+    # DL_TMP 由退出 trap 清理，dest 只在全部校验通过后写入，
+    # 不留半成品。
+    local component="$1" arch="$2" dest="$3"
+    local api_url tmp_prefix label repo_path unpack inner_name
+    local version_var tag_format_check
+    local query_msg api_fail_msg tag_missing_msg tag_illegal_msg
+    local url_mismatch_msg download_fail_msg sha_fail_msg
+    local run_fail_msg
+    case "${component}" in
+        singbox)
+            api_url="${GITHUB_API_LATEST}"
+            tmp_prefix="singbox-lite-dl"
+            label="sing-box"
+            repo_path="SagerNet/sing-box"
+            unpack="tar"
+            inner_name="sing-box"
+            version_var="DOWNLOADED_VERSION"
+            tag_format_check=1
+            query_msg="查询 sing-box 最新版..."
+            api_fail_msg="访问 GitHub API 失败，检查网络后重试。"
+            tag_missing_msg="解析 GitHub API 响应失败：找不到 tag_name。"
+            tag_illegal_msg="GitHub API 返回的 tag 含非法字符"
+            url_mismatch_msg="GitHub API 返回的下载 URL 不是官方 release 路径"
+            download_fail_msg="下载失败"
+            sha_fail_msg="sha256 校验不通过"
+            run_fail_msg="下载的 sing-box 二进制无法运行，已停止。"
+            ;;
+        cloudflared)
+            api_url="${SINGBOX_LITE_CLOUDFLARED_GITHUB_API:-${CLOUDFLARED_GITHUB_API_LATEST}}"
+            tmp_prefix="singbox-lite-cfd"
+            label="cloudflared"
+            repo_path="cloudflare/cloudflared"
+            unpack="raw"
+            inner_name="cloudflared"
+            version_var="DOWNLOADED_CLOUDFLARED_VERSION"
+            tag_format_check=0
+            query_msg="查询 cloudflared 最新版..."
+            api_fail_msg="访问 GitHub API 失败（cloudflared），检查网络后重试。"
+            tag_missing_msg="解析 GitHub API 响应失败：找不到 cloudflared tag_name。"
+            tag_illegal_msg="GitHub API 返回的 cloudflared tag 含非法字符"
+            url_mismatch_msg="GitHub API 返回的 cloudflared 下载 URL 不是官方 release 路径"
+            download_fail_msg="下载 cloudflared 失败"
+            sha_fail_msg="cloudflared sha256 校验不通过"
+            run_fail_msg="下载的 cloudflared 二进制无法运行，已停止。"
+            ;;
+        *) die "内部错误：未知下载组件 ${component}。" ;;
+    esac
+    local api_json tag version asset parsed url digest dl_file
+    local extract_dir found actual downloaded_version
+    DL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/${tmp_prefix}.XXXXXX")"
     DL_TMP_OWNER_PID="${BASHPID}"
     api_json="${DL_TMP}/release.json"
-    log "查询 sing-box 最新版..."
+    log "${query_msg}"
     curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 60 \
         -H 'Accept: application/vnd.github+json' \
-        -o "${api_json}" "${GITHUB_API_LATEST}" \
-        || die "访问 GitHub API 失败，检查网络后重试。"
+        -o "${api_json}" "${api_url}" \
+        || die "${api_fail_msg}"
     tag="$(jq -r '.tag_name // empty' "${api_json}")"
-    [ -n "${tag}" ] || die "解析 GitHub API 响应失败：找不到 tag_name。"
+    [ -n "${tag}" ] || die "${tag_missing_msg}"
     version="${tag#v}"
-    asset="sing-box-${version}-linux-${arch}.tar.gz"
+    case "${component}" in
+        singbox) asset="sing-box-${version}-linux-${arch}.tar.gz" ;;
+        cloudflared) asset="cloudflared-linux-${arch}" ;;
+    esac
     parsed="$(parse_release_asset "${asset}" < "${api_json}")" \
         || die "最新版 ${tag} 里找不到 ${asset} 或其 sha256 digest，已停止（不安装未经校验的二进制）。"
     url="${parsed%% *}"; digest="${parsed##* }"
-    case "${tag}" in
-        v[0-9]*.[0-9]*.[0-9]*) ;;
-        *) die "GitHub API 返回的 tag 格式异常: ${tag}，已停止。" ;;
-    esac
-    case "${tag}" in *[!A-Za-z0-9._-]*) die "GitHub API 返回的 tag 含非法字符: ${tag}，已停止。" ;; esac
+    if [ "${tag_format_check}" -eq 1 ]; then
+        case "${tag}" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) die "GitHub API 返回的 tag 格式异常: ${tag}，已停止。" ;;
+        esac
+    fi
+    case "${tag}" in *[!A-Za-z0-9._-]*) die "${tag_illegal_msg}: ${tag}，已停止。" ;; esac
     # 下载 URL 必须是官方仓库该 tag 下该 asset 的 release 路径，
     # API 响应被污染时不跟随到第三方地址（digest 校验之外再加一层）。
-    local expected_url="https://github.com/SagerNet/sing-box/releases/download/${tag}/${asset}"
+    local expected_url="https://github.com/${repo_path}/releases/download/${tag}/${asset}"
     [ "${url}" = "${expected_url}" ] \
-        || die "GitHub API 返回的下载 URL 不是官方 release 路径（${url}），已停止，未下载。"
+        || die "${url_mismatch_msg}（${url}），已停止，未下载。"
     case "${digest}" in *[!0-9a-f]*|'') die "GitHub API 返回的 digest 格式异常，已停止。" ;; esac
     [ "${#digest}" -eq 64 ] || die "GitHub API 返回的 digest 长度异常，已停止。"
-    tarball="${DL_TMP}/${asset}"
-    log "下载 sing-box ${tag} (${arch})..."
+    dl_file="${DL_TMP}/${asset}"
+    log "下载 ${label} ${tag} (${arch})..."
     curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 600 \
-        -o "${tarball}" "${url}" || die "下载失败: ${url}，检查网络后重试。"
-    actual="$(sha256sum "${tarball}" | awk '{print $1}')"
+        -o "${dl_file}" "${url}" || die "${download_fail_msg}: ${url}，检查网络后重试。"
+    actual="$(sha256sum "${dl_file}" | awk '{print $1}')"
     [ "${actual}" = "${digest}" ] \
-        || die "sha256 校验不通过（期望 ${digest}，实际 ${actual}），已停止，未安装任何文件。"
-    extract_dir="${DL_TMP}/extract"
-    mkdir -p "${extract_dir}"
-    tar -xzf "${tarball}" -C "${extract_dir}" || die "解压 ${asset} 失败，已停止。"
-    found="$(find "${extract_dir}" -maxdepth 2 -type f -name sing-box | head -n 1)"
-    [ -n "${found}" ] || die "压缩包里找不到 sing-box 二进制，已停止。"
+        || die "${sha_fail_msg}（期望 ${digest}，实际 ${actual}），已停止，未安装任何文件。"
+    if [ "${unpack}" = "tar" ]; then
+        extract_dir="${DL_TMP}/extract"
+        mkdir -p "${extract_dir}"
+        tar -xzf "${dl_file}" -C "${extract_dir}" || die "解压 ${asset} 失败，已停止。"
+        found="$(find "${extract_dir}" -maxdepth 2 -type f -name "${inner_name}" | head -n 1)"
+        [ -n "${found}" ] || die "压缩包里找不到 ${inner_name} 二进制，已停止。"
+    else
+        found="${dl_file}"
+    fi
     chmod +x "${found}"
-    "${found}" version >/dev/null 2>&1 || die "下载的 sing-box 二进制无法运行，已停止。"
-    DOWNLOADED_VERSION="$("${found}" version | head -n 1 | awk '{print $3}')"
-    [ -n "${DOWNLOADED_VERSION}" ] || DOWNLOADED_VERSION="${version}"
+    case "${component}" in
+        singbox)
+            "${found}" version >/dev/null 2>&1 || die "${run_fail_msg}"
+            downloaded_version="$("${found}" version | head -n 1 | awk '{print $3}')"
+            ;;
+        cloudflared)
+            "${found}" --version >/dev/null 2>&1 || die "${run_fail_msg}"
+            downloaded_version="$("${found}" --version 2>/dev/null \
+                | sed -n 's/.*version \([0-9][0-9.]*\).*/\1/p' | head -n 1)"
+            ;;
+    esac
+    [ -n "${downloaded_version}" ] || downloaded_version="${version}"
+    printf -v "${version_var}" '%s' "${downloaded_version}"
     mkdir -p "$(dirname "${dest}")"
     cp "${found}" "${dest}"
     chmod +x "${dest}"
     rm -rf "${DL_TMP}"; DL_TMP=""; DL_TMP_OWNER_PID=""
+}
+
+download_singbox() {
+    # 官方源下载，GitHub API asset digest (sha256) 校验；默认追最新版。
+    # 骨架与 download_cloudflared 共用 download_github_binary。
+    download_github_binary singbox "$1" "$2"
 }
 
 download_acme() {
