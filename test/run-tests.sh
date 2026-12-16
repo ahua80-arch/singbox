@@ -4136,9 +4136,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.8.14"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.8.14' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.8.14" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.8.15"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.8.15' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.8.15" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -8245,7 +8245,7 @@ else bad "v2.8.6 实际端口显示: summary=${V286_SUMMARY} status=${V286_STATU
 # README：精简后保留必备内容，新增抗封锁设计；
 # 正常说明默认随机/自定/存量不迁移/改端口重新导入，
 # 不写默认随机高位的原因解释
-if grep -q '当前版本 v2.8.14' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.15' "${SCRIPT_DIR}/README.md" \
     && grep -q 'AnyTLS 端口 TCP（默认随机 20000–59999）' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量 AnyTLS 端口不迁移' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量 AnyTLS 端口不迁移' "${SCRIPT_DIR}/README.md" \
@@ -8482,7 +8482,7 @@ CFG_CDN_DOMAIN="${V287_SAVED_CDN_DOMAIN}"
 CFG_CDN_ORIGIN_PORT="${V287_SAVED_CDN_ORIGIN}"
 CFG_FEATURES="reality,anytls,hy2,cdn,camo"; write_env_file
 # README 同步两项新功能且保持精简/抗封锁节不动
-if grep -q '当前版本 v2.8.14' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.15' "${SCRIPT_DIR}/README.md" \
     && grep -q '裸格式代理' "${SCRIPT_DIR}/README.md" \
     && grep -q 'IP:端口:用户:密码' "${SCRIPT_DIR}/README.md" \
     && grep -q '自动探测 socks5/http' "${SCRIPT_DIR}/README.md" \
@@ -8639,6 +8639,13 @@ case "$1" in
         ASSUME_YES=0
         confirm_numbered '确认执行修复？'
         printf 'RESULT:%s\n' "$?" ;;
+    progress)
+        SINGBOX_LITE_PROGRESS_DELAY=0
+        with_progress '测试等待' sleep 1
+        printf 'RESULT:DONE\n' ;;
+    progressshort)
+        with_progress '短操作' sleep 0.1
+        printf 'RESULT:DONE\n' ;;
     longmenu)
         menu_choose '测试菜单:' '0' '退出' '选择: ' \
             "1) $(printf '长%.0s' {1..30})" '2) 乙' '0) 退出'
@@ -9119,6 +9126,49 @@ if grep -q '仅启用 Tunnel（黄云状态见下方 Tunnel 项）' <<< "${V2814
     ok "v2.8.14 doctor仅Tunnel时黄云文案不矛盾"
 else bad "v2.8.14 doctor文案: ${V2814_DOC} / ${V2814_DOC2}"; fi
 reset_cfg
+
+
+# ---- v2.8.15 菜单光标隐藏 / 长耗时运行中进度 ----
+V2815_CB="$(run_v289_pty checkbox '\r')"
+V2815_MENU="$(run_v289_pty menu '\r')"
+V2815_HIDE=0; V2815_SHOW=0
+case "${V2815_CB}" in *$'\033[?25l'*) V2815_HIDE=1 ;; esac
+case "${V2815_CB}" in *$'\033[?25h'*) V2815_SHOW=1 ;; esac
+case "${V2815_MENU}" in *$'\033[?25l'*) ;; *) V2815_HIDE=0 ;; esac
+case "${V2815_MENU}" in *$'\033[?25h'*) ;; *) V2815_SHOW=0 ;; esac
+if [ "${V2815_HIDE}" -eq 1 ] && [ "${V2815_SHOW}" -eq 1 ]; then
+    ok "v2.8.15 菜单进入隐藏光标退出恢复"
+else bad "v2.8.15 光标: hide=${V2815_HIDE} show=${V2815_SHOW}"; fi
+# 非 tty 进度：开始/完成静态行走 stderr，stdout 不污染；失败行
+V2815_OUT="$(with_progress '测试任务' printf 'hi' 2>"${TMP}/v2815-err")"
+V2815_ERR="$(cat "${TMP}/v2815-err")"
+with_progress '失败任务' false 2>"${TMP}/v2815-err2" || true
+V2815_ERR2="$(cat "${TMP}/v2815-err2")"
+if [ "${V2815_OUT}" = "hi" ] \
+    && grep -q '运行中：测试任务' <<< "${V2815_ERR}" \
+    && grep -q '✓ 测试任务完成' <<< "${V2815_ERR}" \
+    && grep -q '✗ 失败任务失败' <<< "${V2815_ERR2}"; then
+    ok "v2.8.15 进度非tty静态行且不污染stdout"
+else bad "v2.8.15 进度非tty: out=${V2815_OUT} err=${V2815_ERR} err2=${V2815_ERR2}"; fi
+# tty 进度：运行中旋转行 + 完成行 + 光标隐藏/恢复
+V2815_PROG="$(run_v289_pty progress '')"
+if grep -q '运行中：测试等待' <<< "${V2815_PROG}" \
+    && grep -q '✓ 测试等待完成' <<< "${V2815_PROG}" \
+    && grep -q 'RESULT:DONE' <<< "${V2815_PROG}"; then
+    ok "v2.8.15 进度tty运行中提示与完成行"
+else bad "v2.8.15 进度tty: ${V2815_PROG}"; fi
+# 短操作 tty 不闪：无运行中、无完成行
+V2815_SHORT="$(run_v289_pty progressshort '')"
+if ! grep -q '运行中' <<< "${V2815_SHORT}" \
+    && ! grep -q '完成' <<< "${V2815_SHORT}" \
+    && grep -q 'RESULT:DONE' <<< "${V2815_SHORT}"; then
+    ok "v2.8.15 短操作不显示进度"
+else bad "v2.8.15 短操作: ${V2815_SHORT}"; fi
+# with_progress_tty 非 tty 静默
+V2815_TTYOUT="$(with_progress_tty '内部等待' printf 'x' 2>"${TMP}/v2815-err3")"
+if [ "${V2815_TTYOUT}" = "x" ] && [ ! -s "${TMP}/v2815-err3" ]; then
+    ok "v2.8.15 内部等待非tty静默"
+else bad "v2.8.15 tty静默: ${V2815_TTYOUT}"; fi
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]

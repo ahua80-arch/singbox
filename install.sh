@@ -41,7 +41,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.8.14"
+SCRIPT_VERSION="2.8.15"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -1165,6 +1165,12 @@ with_int_trap() {
     fi
     return "${_rc}"
 }
+restore_term() {
+    # 恢复 stty 并显示光标（菜单进入时隐藏防重绘乱闪，
+    # 所有退出路径与 stty 恢复同位置调用）。
+    [ -n "${1:-}" ] && stty "$1" 2>/dev/null
+    printf '\033[?25h' >&2
+}
 checkbox_select() {
     with_int_trap _checkbox_select_inner "$@"
 }
@@ -1186,43 +1192,46 @@ _checkbox_select_inner() {
     # -isig：Ctrl-C 读成字节自行处理为取消，不靠信号打断；
     # 退出各路径统一恢复原终端状态。
     stty -echo -icanon -isig min 1 time 0 2>/dev/null || true
+    printf '\033[?25l' >&2
     local drawn=0 redraw_up=0 cols rows hint
     hint="↑↓ 移动，空格勾选/取消，a 全选，回车确认，q ${cancel_word}"
     while :; do
         # 重绘上移按上一帧实际占行数（含标题/提示行换行），
         # 窄终端长标签换行时不叠层。
-        if [ "${drawn}" -eq 1 ] && [ "${redraw_up}" -gt 0 ]; then
-            printf '\033[%dA' "${redraw_up}" >&2
-        fi
         cols="$(term_cols)"
         rows=0
-        printf '\r\033[K%s\n\n' "${title}" >&2
+        # 整帧拼好一次 printf 输出，减少重绘中间态闪烁。
+        local frame=""
+        if [ "${drawn}" -eq 1 ] && [ "${redraw_up}" -gt 0 ]; then
+            printf -v frame '\033[%dA' "${redraw_up}"
+        fi
+        frame="${frame}"$'\r\033[K'"${title}"$'\n\n'
         line_rows "${title}" "${cols}"; rows=$((rows + LINE_ROWS + 1))
         for i in "${!labels[@]}"; do
             local mark=' ' pointer='  '
             [ "${checked[${i}]}" -eq 1 ] && mark='x'
             [ "${i}" -eq "${cur}" ] && pointer='> '
-            printf '\r\033[K%s[%s] %s\n' \
-                "${pointer}" "${mark}" "${labels[${i}]}" >&2
+            frame="${frame}"$'\r\033[K'"${pointer}[${mark}] ${labels[${i}]}"$'\n'
             line_rows "${pointer}[${mark}] ${labels[${i}]}" "${cols}"
             rows=$((rows + LINE_ROWS))
         done
-        printf '\r\033[K\n' >&2
+        frame="${frame}"$'\r\033[K\n'
         rows=$((rows + 1))
-        printf '\r\033[K%s' "${hint}" >&2
+        frame="${frame}"$'\r\033[K'"${hint}"
+        printf '%s' "${frame}" >&2
         line_rows "${hint}" "${cols}"; rows=$((rows + LINE_ROWS))
         redraw_up=$((rows - 1))
         drawn=1
         if ! read_one_key; then
             # EOF/Ctrl-C：按取消处理，恢复终端
-            [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
+            restore_term "${old_stty}"
             printf '\n\n' >&2
             return 1
         fi
         key="${KEY_CHAR}"
         case "${key}" in
             ''|$'\n'|$'\r')
-                [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
+                restore_term "${old_stty}"
                 printf '\n\n' >&2
                 for i in "${!labels[@]}"; do
                     [ "${checked[${i}]}" -eq 1 ] \
@@ -1246,7 +1255,7 @@ _checkbox_select_inner() {
             j|J) cur=$(((cur + 1) % count)) ;;
             k|K) cur=$(((cur - 1 + count) % count)) ;;
             q|Q|$'\003')
-                [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
+                restore_term "${old_stty}"
                 printf '\n\n' >&2
                 return 1 ;;
             $'\033')
@@ -1258,7 +1267,7 @@ _checkbox_select_inner() {
                     '[A'|'OA') cur=$(((cur - 1 + count) % count)) ;;
                     '[B'|'OB') cur=$(((cur + 1) % count)) ;;
                     '')
-                        [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
+                        restore_term "${old_stty}"
                         printf '\n\n' >&2
                         return 1 ;;
                     *) ;;
@@ -1290,29 +1299,32 @@ _menu_select_inner() {
     MENU_SELECT_RESULT=""
     old_stty="$(stty -g 2>/dev/null)" || old_stty=""
     stty -echo -icanon -isig min 1 time 0 2>/dev/null || true
+    printf '\033[?25l' >&2
     local drawn=0 pending="" redraw_up=0 cols rows
     while :; do
         # 重绘上移按上一帧实际占行数（含标题/提示行换行），
         # 窄终端长标签换行时不叠层。
-        if [ "${drawn}" -eq 1 ] && [ "${redraw_up}" -gt 0 ]; then
-            printf '\033[%dA' "${redraw_up}" >&2
-        fi
         cols="$(term_cols)"
         rows=0
+        local frame=""
+        if [ "${drawn}" -eq 1 ] && [ "${redraw_up}" -gt 0 ]; then
+            printf -v frame '\033[%dA' "${redraw_up}"
+        fi
         if [ -n "${title}" ]; then
-            printf '\r\033[K%s\n\n' "${title}" >&2
+            frame="${frame}"$'\r\033[K'"${title}"$'\n\n'
             line_rows "${title}" "${cols}"; rows=$((rows + LINE_ROWS + 1))
         fi
         for i in "${!labels[@]}"; do
             local pointer='  '
             [ "${i}" -eq "${cur}" ] && pointer='> '
-            printf '\r\033[K%s%s\n' "${pointer}" "${labels[${i}]}" >&2
+            frame="${frame}"$'\r\033[K'"${pointer}${labels[${i}]}"$'\n'
             line_rows "${pointer}${labels[${i}]}" "${cols}"
             rows=$((rows + LINE_ROWS))
         done
-        printf '\r\033[K\n' >&2
+        frame="${frame}"$'\r\033[K\n'
         rows=$((rows + 1))
-        printf '\r\033[K%s' "${hint}" >&2
+        frame="${frame}"$'\r\033[K'"${hint}"
+        printf '%s' "${frame}" >&2
         line_rows "${hint}" "${cols}"; rows=$((rows + LINE_ROWS))
         redraw_up=$((rows - 1))
         drawn=1
@@ -1322,7 +1334,7 @@ _menu_select_inner() {
                 key=""
             fi
             if [ "${_KEY_INT}" -eq 1 ]; then
-                [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
+                restore_term "${old_stty}"
                 printf '\n\n' >&2
                 for i in "${!keys[@]}"; do
                     if [ "${keys[${i}]}" = "0" ]; then
@@ -1338,7 +1350,7 @@ _menu_select_inner() {
                     pending=""
                     for i in "${!keys[@]}"; do
                         if [ "${keys[${i}]}" = "${two}" ]; then
-                            [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
+                            restore_term "${old_stty}"
                             printf '\n\n' >&2
                             MENU_SELECT_RESULT="${two}"
                             return 0
@@ -1350,7 +1362,7 @@ _menu_select_inner() {
                     pending=""
                     for i in "${!keys[@]}"; do
                         if [ "${keys[${i}]}" = "${one}" ]; then
-                            [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
+                            restore_term "${old_stty}"
                             printf '\n\n' >&2
                             MENU_SELECT_RESULT="${one}"
                             return 0
@@ -1361,7 +1373,7 @@ _menu_select_inner() {
             esac
         elif ! read_one_key; then
             # EOF/Ctrl-C 等价选 0 项（无 0 项返回 1）
-            [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
+            restore_term "${old_stty}"
             printf '\n\n' >&2
             for i in "${!keys[@]}"; do
                 if [ "${keys[${i}]}" = "0" ]; then
@@ -1375,14 +1387,14 @@ _menu_select_inner() {
         fi
         case "${key}" in
             ''|$'\n'|$'\r')
-                [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
+                restore_term "${old_stty}"
                 printf '\n\n' >&2
                 MENU_SELECT_RESULT="${keys[${cur}]}"
                 return 0 ;;
             j|J) cur=$(((cur + 1) % count)) ;;
             k|K) cur=$(((cur - 1 + count) % count)) ;;
             q|Q|$'\003')
-                [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
+                restore_term "${old_stty}"
                 printf '\n\n' >&2
                 for i in "${!keys[@]}"; do
                     if [ "${keys[${i}]}" = "0" ]; then
@@ -1398,7 +1410,7 @@ _menu_select_inner() {
                     '[A'|'OA') cur=$(((cur - 1 + count) % count)) ;;
                     '[B'|'OB') cur=$(((cur + 1) % count)) ;;
                     '')
-                        [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
+                        restore_term "${old_stty}"
                         printf '\n\n' >&2
                         for i in "${!keys[@]}"; do
                             if [ "${keys[${i}]}" = "0" ]; then
@@ -1423,7 +1435,7 @@ _menu_select_inner() {
                 fi
                 for i in "${!keys[@]}"; do
                     if [ "${keys[${i}]}" = "${key}" ]; then
-                        [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
+                        restore_term "${old_stty}"
                         printf '\n\n' >&2
                         MENU_SELECT_RESULT="${key}"
                         return 0
@@ -1433,7 +1445,7 @@ _menu_select_inner() {
                 local lk="${key,,}"
                 for i in "${!keys[@]}"; do
                     if [ "${keys[${i}]}" = "${lk}" ]; then
-                        [ -n "${old_stty}" ] && stty "${old_stty}" 2>/dev/null
+                        restore_term "${old_stty}"
                         printf '\n\n' >&2
                         MENU_SELECT_RESULT="${lk}"
                         return 0
@@ -1478,6 +1490,90 @@ invalid_input() {
     # 1/2/0。」「请重选。」），各处原文案不变。输出流由调用方
     # 重定向决定（默认 stdout，个别处 >&2）。
     printf '输入不合法，%s\n\n' "$1"
+}
+
+# ---------- 长耗时进度提示（v2.8.15） ----------
+# with_progress <说明> <命令...>: tty 时延迟 2 秒后显示旋转
+# 指示 + 已用秒数原地刷新（短操作不闪），完成清行并打完成行；
+# 非 tty 只打开始/完成两行静态日志。进度走 /dev/tty（无则
+# stderr），不污染 stdout 命令替换捕获。嵌套调用只跑命令。
+PROGRESS_ACTIVE=0
+progress_available() {
+    [ "${SINGBOX_LITE_NO_PROGRESS:-0}" != "1" ] \
+        && [ -t 2 ] && [ "${TERM:-}" != "dumb" ]
+}
+with_progress() {
+    local label="$1"; shift
+    if [ "${PROGRESS_ACTIVE}" -eq 1 ]; then
+        "$@"
+        return $?
+    fi
+    local start="${SECONDS}" rc=0 elapsed
+    if ! progress_available; then
+        printf '运行中：%s…\n' "${label}" >&2
+        PROGRESS_ACTIVE=1
+        "$@" || rc=$?
+        PROGRESS_ACTIVE=0
+        elapsed=$((SECONDS - start))
+        if [ "${rc}" -eq 0 ]; then
+            printf '✓ %s完成（%ss）\n\n' "${label}" "${elapsed}" >&2
+        else
+            printf '✗ %s失败（%ss）\n\n' "${label}" "${elapsed}" >&2
+        fi
+        return "${rc}"
+    fi
+    local out=/dev/stderr
+    [ -w /dev/tty ] && out=/dev/tty
+    local delay="${SINGBOX_LITE_PROGRESS_DELAY:-2}"
+    (
+        trap 'printf "\r\033[K\033[?25h" >"${out}" 2>/dev/null; exit 0' TERM INT
+        # 延迟期内小步睡，被 kill 时 trap 能及时响应，
+        # 不拖慢短操作。
+        local waited=0
+        while [ "${waited}" -lt $((delay * 10)) ]; do
+            kill -0 $$ 2>/dev/null || exit 0
+            sleep 0.1
+            waited=$((waited + 1))
+        done
+        printf '\033[?25l' >"${out}" 2>/dev/null
+        local frames=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
+        local i=0
+        while kill -0 $$ 2>/dev/null; do
+            printf '\r\033[K%s 运行中：%s… %ss' "${frames[$((i % 10))]}" \
+                "${label}" "$((SECONDS - start))" >"${out}" 2>/dev/null
+            i=$((i + 1))
+            sleep 0.2
+        done
+        printf '\r\033[K\033[?25h' >"${out}" 2>/dev/null
+    ) &
+    local spinner_pid=$!
+    PROGRESS_ACTIVE=1
+    "$@" || rc=$?
+    PROGRESS_ACTIVE=0
+    kill "${spinner_pid}" 2>/dev/null || true
+    wait "${spinner_pid}" 2>/dev/null || true
+    elapsed=$((SECONDS - start))
+    printf '\r\033[K\033[?25h' >"${out}" 2>/dev/null
+    # 短操作（未到延迟）不打完成行，避免闪一下又一行噪音。
+    if [ "${elapsed}" -ge "${delay}" ]; then
+        if [ "${rc}" -eq 0 ]; then
+            printf '✓ %s完成（%ss）\n\n' "${label}" "${elapsed}" >"${out}"
+        else
+            printf '✗ %s失败（%ss）\n\n' "${label}" "${elapsed}" >"${out}"
+        fi
+    fi
+    return "${rc}"
+}
+
+with_progress_tty() {
+    # 高频/内部等待（CF API、服务启停、真连测试等）专用：
+    # 只在 tty 显示运行中提示，非 tty 静默不刷日志。
+    local label="$1"; shift
+    if progress_available; then
+        with_progress "${label}" "$@"
+        return $?
+    fi
+    "$@"
 }
 
 run_quiet() {
@@ -3113,7 +3209,8 @@ curl_via_proxy_ip() {
         fi
     } > "${cfg}"
     for url in https://api.ipify.org https://icanhazip.com https://ifconfig.me/ip; do
-        ip="$(unset no_proxy NO_PROXY; curl -fsS --config "${cfg}" \
+        ip="$(unset no_proxy NO_PROXY; with_progress_tty "经代理查出口 IP" \
+            curl -fsS --config "${cfg}" \
             --connect-timeout 3 \
             --max-time "${SINGBOX_LITE_TEST_TIMEOUT:-8}" \
             "${url}" 2>/dev/null | tr -d '[:space:]' || true)"
@@ -4527,7 +4624,8 @@ detect_public_ipv4() {
     fi
     local url ip
     for url in https://api.ipify.org https://icanhazip.com https://ifconfig.me/ip; do
-        ip="$(curl -4 -fsS --noproxy '*' --connect-timeout 5 --max-time 10 \
+        ip="$(with_progress_tty "探测公网 IPv4" \
+            curl -4 -fsS --noproxy '*' --connect-timeout 5 --max-time 10 \
             "${url}" 2>/dev/null | tr -d '[:space:]' || true)"
         if validate_ipv4 "${ip}"; then
             printf '%s' "${ip}"
@@ -4557,7 +4655,8 @@ detect_public_ipv6() {
     fi
     local url ip
     for url in https://api6.ipify.org https://icanhazip.com https://ifconfig.me/ip; do
-        ip="$(curl -6 -fsS --noproxy '*' --connect-timeout 5 --max-time 10 \
+        ip="$(with_progress_tty "探测公网 IPv6" \
+            curl -6 -fsS --noproxy '*' --connect-timeout 5 --max-time 10 \
             "${url}" 2>/dev/null | tr -d '[:space:]' || true)"
         if validate_ipv6 "${ip}"; then
             printf '%s' "${ip}"
@@ -4596,7 +4695,7 @@ apt_update_once() {
     # apt-get update 只跑一次；输出走 stderr，不污染调用方的 stdout 捕获。
     [ "${APT_UPDATED}" -eq 1 ] && return 0
     export DEBIAN_FRONTEND=noninteractive
-    apt-get update -qq >&2 \
+    with_progress "apt-get update" apt-get update -qq >&2 \
         || die "apt-get update 失败：可能 apt 锁被占用（系统自动更新进行中）、网络或软件源有问题。稍后重试，或手动 apt-get update 看报错。"
     APT_UPDATED=1
 }
@@ -4619,10 +4718,10 @@ ensure_basic_tools() {
             die "缺少基础依赖且非交互运行。请先 apt-get install -y ${pkgs[*]}，或加 --yes 让脚本自动安装。"
         fi
     fi
-    printf 'apt 安装基础依赖: %s...\n' "${pkgs[*]}" >&2
     apt_update_once
     export DEBIAN_FRONTEND=noninteractive
-    apt-get install -y -qq "${pkgs[@]}" >&2 \
+    with_progress "apt 安装基础依赖: ${pkgs[*]}" \
+        apt-get install -y -qq "${pkgs[@]}" >&2 \
         || die "apt 安装基础依赖失败：可能 apt 锁被占用（系统自动更新进行中）、网络或软件源有问题。稍后重试，或手动 apt-get install -y ${pkgs[*]}。"
     hash -r
     local still=()
@@ -5131,7 +5230,8 @@ cf_api_raw() {
         local curl_args=(-sS --connect-timeout 10 --max-time 30
             -K "${tmp_cfg}" -X "${method}" -o "${tmp_out}" -w '%{http_code}')
         [ -n "${body}" ] && curl_args+=(--data "@${tmp_body}")
-        http_code="$(curl "${curl_args[@]}" "${CF_API_BASE}${path}" 2>/dev/null \
+        http_code="$(with_progress_tty "Cloudflare API 请求" \
+            curl "${curl_args[@]}" "${CF_API_BASE}${path}" 2>/dev/null \
             || printf '000')"
         response="$(cat "${tmp_out}" 2>/dev/null || true)"
         if [ "${http_code}" = "429" ] || [ "${http_code#5}" != "${http_code}" ]; then
@@ -6232,7 +6332,7 @@ cf_upsert_tunnel_dns() {
     cf_upsert_record "${zone_id}" CNAME "${CFG_TUNNEL_DOMAIN}" "${target}" true
 }
 
-cf_ensure_tunnel() {
+_cf_ensure_tunnel_inner() {
     # 建/复用隧道 + ingress + DNS + token 落盘。调用前须已定
     # CFG_TUNNEL_ZONE/DOMAIN/NAME，zone 已探针。事务内调用：
     # 新建隧道记补偿日志，失败回滚删隧道与 DNS。
@@ -6303,6 +6403,10 @@ cf_ensure_tunnel() {
     log "Cloudflare: Tunnel ${CFG_TUNNEL_NAME} 已就绪（${CFG_TUNNEL_DOMAIN} 秘密路径 -> 本机 WS 入站、其余路径 -> 伪装站，token 已存 0600 文件）。"
 }
 
+cf_ensure_tunnel() {
+    with_progress "创建/同步 Cloudflare Tunnel" _cf_ensure_tunnel_inner
+}
+
 cloudflared_current_version() {
     local v=""
     if [ -x "${CLOUDFLARED_BIN}" ]; then
@@ -6324,7 +6428,8 @@ github_latest_tag() {
         acme) api="${SINGBOX_LITE_ACME_GITHUB_API:-${ACME_GITHUB_API_LATEST}}" ;;
         *) return 1 ;;
     esac
-    tag="$(curl -fsSL --connect-timeout 10 --max-time 60 \
+    tag="$(with_progress_tty "查询 ${1} 最新版" \
+        curl -fsSL --connect-timeout 10 --max-time 60 \
         -H 'Accept: application/vnd.github+json' "${api}" 2>/dev/null \
         | jq -r '.tag_name // empty' 2>/dev/null)"
     [ -n "${tag}" ] || return 1
@@ -6852,10 +6957,9 @@ warp_register() {
         return 1
     }
     priv="${keypair% *}"; pub="${keypair#* }"
-    log "正在注册 WARP 免费临时账号..."
     make_tmp
     WARP_CLIENT_FILE="$(mktemp "${TMP_DIR}/warp-client.XXXXXX")" || WARP_CLIENT_FILE=""
-    if ! resp="$(warp_register_api "${pub}")"; then
+    if ! resp="$(with_progress "注册 WARP 免费临时账号" warp_register_api "${pub}")"; then
         printf '\n' >&2
         [ -n "${WARP_CLIENT_FILE}" ] && rm -f "${WARP_CLIENT_FILE}"
         WARP_CLIENT_FILE=""
@@ -7312,8 +7416,8 @@ download_github_binary() {
     DL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/${tmp_prefix}.XXXXXX")"
     DL_TMP_OWNER_PID="${BASHPID}"
     api_json="${DL_TMP}/release.json"
-    log "${query_msg}"
-    curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 60 \
+    with_progress "${query_msg%...}" curl -fsSL --retry 3 --retry-delay 2 \
+        --connect-timeout 10 --max-time 60 \
         -H 'Accept: application/vnd.github+json' \
         -o "${api_json}" "${api_url}" \
         || die "${api_fail_msg}"
@@ -7342,8 +7446,8 @@ download_github_binary() {
     case "${digest}" in *[!0-9a-f]*|'') die "GitHub API 返回的 digest 格式异常，已停止。" ;; esac
     [ "${#digest}" -eq 64 ] || die "GitHub API 返回的 digest 长度异常，已停止。"
     dl_file="${DL_TMP}/${asset}"
-    log "下载 ${label} ${tag} (${arch})..."
-    curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 600 \
+    with_progress "下载 ${label} ${tag} (${arch})" \
+        curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 600 \
         -o "${dl_file}" "${url}" || die "${download_fail_msg}: ${url}，检查网络后重试。"
     actual="$(sha256sum "${dl_file}" | awk '{print $1}')"
     [ "${actual}" = "${digest}" ] \
@@ -7406,8 +7510,8 @@ download_acme() {
     DL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/singbox-lite-acme.XXXXXX")"
     DL_TMP_OWNER_PID="${BASHPID}"
     tarball="${DL_TMP}/acme.tar.gz"
-    log "下载 acme.sh ${version}..."
-    curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 300 \
+    with_progress "下载 acme.sh ${version}" \
+        curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 300 \
         -o "${tarball}" "${url}" || die "下载 acme.sh 失败，检查网络后重试。"
     actual="$(sha256sum "${tarball}" | awk '{print $1}')"
     DOWNLOADED_ACME_SHA256="${actual}"
@@ -7509,8 +7613,8 @@ offer_repair_after_update() {
         log "已跳过 repair。更新后如节点不能使用，先运行 singbox repair 一次，再重新导入节点。"
         return 0
     fi
-    log "正在执行 repair（会短暂重启 sing-box/nginx 服务）..."
-    if run_repair_after_update; then
+    if with_progress "执行 repair（会短暂重启 sing-box/nginx 服务）" \
+            run_repair_after_update; then
         log "repair 完成，新版改动已生效。如节点链接有变，请重新导入节点。"
     else
         warn "脚本已更新到 ${new_version}，但 repair 失败（未回滚脚本）。请手动运行 singbox repair，完成后重新导入节点。"
@@ -7523,8 +7627,8 @@ download_script_update() {
     # SINGBOX_LITE_UPDATE_SHA256 给了就强制校验。
     local dest="$1" url
     url="$(script_update_url)"
-    log "下载脚本更新: ${url}" >&2
-    curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120 \
+    with_progress "下载脚本更新" \
+        curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120 \
         -o "${dest}" "${url}" \
         || die "下载脚本更新失败，检查网络后重试（仓库 ${REPO_URL}）。"
     if [ -n "${SINGBOX_LITE_UPDATE_SHA256:-}" ]; then
@@ -9174,7 +9278,8 @@ auto_node_name_prefix() {
         [ -n "${ip}" ] || ip="$(detect_public_ipv6 2>/dev/null || true)"
     fi
     if [ -n "${ip}" ]; then
-        json="$(curl -fsS --connect-timeout 3 --max-time 6 \
+        json="$(with_progress_tty "查询 IP 归属" \
+            curl -fsS --connect-timeout 3 --max-time 6 \
             "https://ipapi.co/${ip}/json/" 2>/dev/null || true)"
         if [ -n "${json}" ]; then
             country="$(printf '%s' "${json}" \
@@ -9187,7 +9292,8 @@ auto_node_name_prefix() {
         fi
         if ! printf '%s' "${country}" | grep -Eq '^[A-Za-z]{2}$' \
             || [ -z "${company}" ]; then
-            json="$(curl -fsS --connect-timeout 3 --max-time 6 \
+            json="$(with_progress_tty "查询 IP 归属" \
+                curl -fsS --connect-timeout 3 --max-time 6 \
                 "https://ipinfo.io/${ip}/json" 2>/dev/null || true)"
             if [ -n "${json}" ]; then
                 local c2 a2 o2
@@ -9649,19 +9755,23 @@ wait_service_active() {
     systemctl is-active --quiet "${svc}" 2>/dev/null
 }
 
-restart_service() {
-    # $1 服务名；reset-failed + restart + 等待 active
+_restart_service_inner() {
     local svc="$1"
     systemctl reset-failed "${svc}" >/dev/null 2>&1 || true
     systemctl restart "${svc}" || return 1
     wait_service_active "${svc}"
+}
+restart_service() {
+    # $1 服务名；reset-failed + restart + 等待 active
+    with_progress_tty "重启服务 $1" _restart_service_inner "$1"
 }
 
 reload_or_restart_service() {
     # $1 服务名；优先 reload，失败（未运行/限流）则走 restart 入口
     local svc="$1"
     systemctl reset-failed "${svc}" >/dev/null 2>&1 || true
-    if systemctl reload "${svc}" >/dev/null 2>&1 \
+    if with_progress_tty "重载服务 ${svc}" \
+            systemctl reload "${svc}" >/dev/null 2>&1 \
         && wait_service_active "${svc}"; then
         return 0
     fi
@@ -10854,7 +10964,7 @@ register_acme_cert() {
     [ -x "${ACME_HOME}/acme.sh" ] \
         || die "证书（${domains}）需要 acme.sh 注册续期，但找不到 ${ACME_HOME}/acme.sh。已停止，避免证书静默过期。"
     ensure_acme_registration "${domains}" "${cert}" "${key}" "${mode}"
-    run_quiet 0 "${ACME_HOME}/acme.sh" --install-cert --home "${ACME_HOME}" \
+    with_progress_tty "注册证书续期" run_quiet 0 "${ACME_HOME}/acme.sh" --install-cert --home "${ACME_HOME}" \
         -d "${first}" \
         --fullchain-file "${cert}" --key-file "${key}" \
         --reloadcmd "$(cert_reload_cmd "${key}")" \
@@ -10930,9 +11040,9 @@ issue_certs() {
             [ -n "${first}" ] || first="${d}"
         done
         unset IFS
-        log "签发证书（${group}，DNS-01，SAN: ${domains}）..."
         log "提示: Let's Encrypt 同一组域名 7 天最多签 5 张，勿反复重装/增删证书类功能。"
-        CF_Token="${CFG_TOKEN}" run_quiet 0 "${ACME_HOME}/acme.sh" --issue \
+        CF_Token="${CFG_TOKEN}" with_progress "签发证书（${group}，DNS-01，SAN: ${domains}）" \
+            run_quiet 0 "${ACME_HOME}/acme.sh" --issue \
             --home "${ACME_HOME}" "${args[@]}" \
             --dns dns_cf --server letsencrypt --keylength ec-256 --force \
             || die "证书签发失败（${group}: ${domains}）。常见原因: Token 权限不足（需 Zone Read + Zone DNS Edit）、域名不在该 zone、Let's Encrypt 限流（同一组域名 168 小时最多 5 张）。"
@@ -10956,11 +11066,11 @@ ensure_acme() {
     local src="${TMP_DIR}/acme-src/acme.sh-${ACME_VERSION}/acme.sh"
     # acme.sh --install 按当前目录找 acme.sh 文件，须在源码目录里运行。
     if [ -n "${CFG_ACME_EMAIL}" ]; then
-        (cd "$(dirname "${src}")" && run_quiet 0 ./acme.sh --install --home "${ACME_HOME}" \
+        (cd "$(dirname "${src}")" && with_progress_tty "安装 acme.sh" run_quiet 0 ./acme.sh --install --home "${ACME_HOME}" \
             --nocron --noprofile -m "${CFG_ACME_EMAIL}") \
             || die "acme.sh 安装失败。"
     else
-        (cd "$(dirname "${src}")" && run_quiet 0 ./acme.sh --install --home "${ACME_HOME}" \
+        (cd "$(dirname "${src}")" && with_progress_tty "安装 acme.sh" run_quiet 0 ./acme.sh --install --home "${ACME_HOME}" \
             --nocron --noprofile) \
             || die "acme.sh 安装失败。"
     fi
@@ -10988,11 +11098,11 @@ ensure_apt_deps() {
             log "检测到系统 nginx 正在运行（未占用所需端口），不改动它的配置。"
         fi
     fi
-    log "apt 安装依赖..."
     export DEBIAN_FRONTEND=noninteractive
     apt_update_once
     if needs_nginx; then
-        apt-get install -y -qq nginx libnginx-mod-stream curl ca-certificates \
+        with_progress "apt 安装依赖" \
+            apt-get install -y -qq nginx libnginx-mod-stream curl ca-certificates \
             openssl jq tar iproute2 logrotate >/dev/null \
             || die "apt 安装依赖失败，检查网络/软件源后重试。"
         if [ "${nginx_preexisting}" -eq 0 ]; then
@@ -11003,7 +11113,8 @@ ensure_apt_deps() {
         nginx_stream_module_line >/dev/null \
             || die "nginx stream 模块不可用（libnginx-mod-stream 未正确安装），已停止。"
     else
-        apt-get install -y -qq curl ca-certificates openssl jq tar iproute2 \
+        with_progress "apt 安装依赖" \
+            apt-get install -y -qq curl ca-certificates openssl jq tar iproute2 \
             logrotate >/dev/null \
             || die "apt 安装依赖失败，检查网络/软件源后重试。"
     fi
@@ -12809,7 +12920,8 @@ cmd_install() {
     systemctl enable "${units_to_enable[@]}" >/dev/null 2>&1 || true
     systemctl reset-failed ${UNIT_SINGBOX} ${UNIT_NGINX} \
         ${UNIT_CLOUDFLARED} >/dev/null 2>&1 || true
-    systemctl start "${units_to_enable[@]}" >/dev/null \
+    with_progress_tty "启动服务" \
+        systemctl start "${units_to_enable[@]}" >/dev/null \
         || die "启动服务失败。服务状态: singbox-lite=$(service_state ${UNIT_SINGBOX})。用 systemctl status singbox-lite 查看原因。"
     wait_service_active ${UNIT_SINGBOX} \
         || die "${UNIT_SINGBOX} 未能保持运行（状态: $(service_state ${UNIT_SINGBOX})）。用 journalctl -u singbox-lite 查看日志。"
@@ -13129,8 +13241,8 @@ ip_query_via_socks() {
         # 必须走 socks5-hostname 远程解析；不能带 --noproxy '*'（会绕过
         # SOCKS 直连、出口恒为本机 IP 造成假阳性），并清掉 no_proxy 环境
         # 变量防止目标域名被判为直连。
-        ip="$(unset no_proxy NO_PROXY; curl -fsS \
-            --socks5-hostname "127.0.0.1:${port}" \
+        ip="$(unset no_proxy NO_PROXY; with_progress_tty "真连测试查出口 IP" \
+            curl -fsS --socks5-hostname "127.0.0.1:${port}" \
             --connect-timeout 3 --max-time "${SINGBOX_LITE_TEST_TIMEOUT:-8}" \
             "${url}" 2>/dev/null | tr -d '[:space:]' || true)"
         if validate_ipv4 "${ip}" || validate_ipv6 "${ip}"; then
@@ -13248,7 +13360,8 @@ doctor_cdn_preferred() {
         return 0
     fi
     local code
-    code="$(curl -sS --noproxy '*' --connect-timeout 3 --max-time 8 \
+    code="$(with_progress_tty "探测 CDN 优选域名" \
+        curl -sS --noproxy '*' --connect-timeout 3 --max-time 8 \
         -o /dev/null -w '%{http_code}' "https://${domain}/" 2>/dev/null \
         || printf '000')"
     if [ -n "${code}" ] && [ "${code}" != "000" ]; then
@@ -13475,7 +13588,8 @@ EOF_DC
     doctor_cdn_preferred
     if feature_enabled camo; then
         local code
-        code="$(curl -sS --noproxy '*' --connect-timeout 3 --max-time 8 \
+        code="$(with_progress_tty "探测伪装站" \
+            curl -sS --noproxy '*' --connect-timeout 3 --max-time 8 \
             --cacert "$(camo_cert_path)" \
             --resolve "${CFG_CAMO_DOMAIN}:${CFG_PORT}:127.0.0.1" \
             -o /dev/null -w '%{http_code}' \
@@ -13639,7 +13753,8 @@ test_one_node() {
     } > "${config}"
     chmod 600 "${config}"
     start="$(date +%s)"
-    ip="$(run_temp_singbox_client "${config}" "${port}" || true)"
+    ip="$(with_progress_tty "真连测试节点 ${display}" \
+        run_temp_singbox_client "${config}" "${port}" || true)"
     end="$(date +%s)"; elapsed=$((end - start))
     rm -rf "${dir}"
     if [ -n "${ip}" ]; then
@@ -13655,7 +13770,8 @@ ip_region_lookup() {
     # 不算测试失败。SINGBOX_LITE_NO_GEO=1 跳过查询。
     [ "${SINGBOX_LITE_NO_GEO:-0}" = "1" ] && return 0
     local region=""
-    region="$(curl -fsS --noproxy '*' --connect-timeout 3 --max-time 5 \
+    region="$(with_progress_tty "查询出口地区" \
+        curl -fsS --noproxy '*' --connect-timeout 3 --max-time 5 \
         "https://ipapi.co/$1/country_name/" 2>/dev/null \
         | tr -d '\r' | head -n 1 || true)"
     case "${region}" in
@@ -13758,8 +13874,8 @@ outbound_preadd_check() {
     if [ -n "${hash}" ] && [ -n "${OUTBOUND_PREADD_TESTED[${hash}]:-}" ]; then
         return 0
     fi
-    log "添加前真连测试出站 ${name}（查出口 IP）..."
-    ip="$(outbound_egress_ip "${file}")" || rc=$?
+    ip="$(with_progress "真连测试出站 ${name}（查出口 IP）" \
+        outbound_egress_ip "${file}")" || rc=$?
     if [ "${rc}" -eq 0 ] && [ -n "${ip}" ]; then
         region="$(ip_region_lookup "${ip}")"
         log "✓ 出站 ${name} 真连测试通过：出口 IP ${ip}${region:+（${region}）}"
@@ -15791,11 +15907,13 @@ check_script_latest() {
     local url tmp version=""
     url="$(script_update_url)" || return 1
     tmp="$(mktemp "${TMPDIR:-/tmp}/singbox-lite-ver.XXXXXX")" || return 1
-    if curl -fsSL -r 0-8191 --connect-timeout 10 --max-time 30 \
+    if with_progress_tty "查询脚本最新版" \
+            curl -fsSL -r 0-8191 --connect-timeout 10 --max-time 30 \
             -o "${tmp}" "${url}" 2>/dev/null; then
         version="$(script_version_of "${tmp}")"
     fi
-    if [ -z "${version}" ] && curl -fsSL --connect-timeout 10 --max-time 120 \
+    if [ -z "${version}" ] && with_progress_tty "查询脚本最新版" \
+            curl -fsSL --connect-timeout 10 --max-time 120 \
             -o "${tmp}" "${url}" 2>/dev/null; then
         version="$(script_version_of "${tmp}")"
     fi
@@ -15829,8 +15947,8 @@ run_apt_logged() {
     local label="$1"; shift
     local apt_log rc=0
     apt_log="$(mktemp "${TMPDIR:-/tmp}/singbox-lite-apt.XXXXXX")" || return 1
-    log "${label}（可能需要一会）..." >&2
-    DEBIAN_FRONTEND=noninteractive "$@" >"${apt_log}" 2>&1 || rc=$?
+    DEBIAN_FRONTEND=noninteractive with_progress "${label}" \
+        "$@" >"${apt_log}" 2>&1 || rc=$?
     if [ "${rc}" -ne 0 ]; then
         if grep -qiE 'could not get lock|dpkg frontend lock|another process' \
                 "${apt_log}"; then
@@ -16533,11 +16651,11 @@ cmd_update_acme() {
     fi
     local install_rc=0
     if [ -n "${CFG_ACME_EMAIL}" ]; then
-        (cd "$(dirname "${src}")" && run_quiet 0 ./acme.sh --install \
+        (cd "$(dirname "${src}")" && with_progress_tty "安装 acme.sh" run_quiet 0 ./acme.sh --install \
             --home "${ACME_HOME}" --nocron --noprofile \
             -m "${CFG_ACME_EMAIL}") || install_rc=$?
     else
-        (cd "$(dirname "${src}")" && run_quiet 0 ./acme.sh --install \
+        (cd "$(dirname "${src}")" && with_progress_tty "安装 acme.sh" run_quiet 0 ./acme.sh --install \
             --home "${ACME_HOME}" --nocron --noprofile) || install_rc=$?
     fi
     local new_version=""
@@ -17285,7 +17403,8 @@ EOF
     while IFS='|' read -r group domains cert key; do
         [ -n "${group}" ] || continue
         local renew_rc=0
-        CF_Token="${CFG_TOKEN}" run_quiet "0 2" "${ACME_HOME}/acme.sh" --renew \
+        CF_Token="${CFG_TOKEN}" with_progress "续期证书（${group}，${domains}）" \
+            run_quiet "0 2" "${ACME_HOME}/acme.sh" --renew \
             -d "${domains%%,*}" --ecc --home "${ACME_HOME}" \
             || renew_rc=$?
         case "${renew_rc}" in
