@@ -4129,9 +4129,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.8.22"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.8.22' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.8.22" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.8.23"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.8.23' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.8.23" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -8240,7 +8240,7 @@ else bad "v2.8.6 实际端口显示: summary=${V286_SUMMARY} status=${V286_STATU
 # README：精简后保留必备内容，新增抗封锁设计；
 # 正常说明默认随机/自定/存量不迁移/改端口重新导入，
 # 不写默认随机高位的原因解释
-if grep -q '当前版本 v2.8.22' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.23' "${SCRIPT_DIR}/README.md" \
     && grep -q 'AnyTLS 端口 TCP（默认随机 20000–59999）' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量 AnyTLS 端口不迁移' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量 AnyTLS 端口不迁移' "${SCRIPT_DIR}/README.md" \
@@ -8477,7 +8477,7 @@ CFG_CDN_DOMAIN="${V287_SAVED_CDN_DOMAIN}"
 CFG_CDN_ORIGIN_PORT="${V287_SAVED_CDN_ORIGIN}"
 CFG_FEATURES="reality,anytls,hy2,cdn,camo"; write_env_file
 # README 同步两项新功能且保持精简/抗封锁节不动
-if grep -q '当前版本 v2.8.22' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.23' "${SCRIPT_DIR}/README.md" \
     && grep -q '裸格式代理' "${SCRIPT_DIR}/README.md" \
     && grep -q 'IP:端口:用户:密码' "${SCRIPT_DIR}/README.md" \
     && grep -q '自动探测 socks5/http' "${SCRIPT_DIR}/README.md" \
@@ -10665,6 +10665,12 @@ mkdir -p "$(dirname "${CLOUDFLARED_BIN}")" "${UNIT_DIR}" "$(dirname "${LOGROTATE
 V22_BAK="${TMP}/v22-cf-backup"; mkdir -p "${V22_BAK}/units"
 printf 'OLD-BIN\n' > "${V22_BAK}/cloudflared-bin"
 printf 'OLD-CF-UNIT\n' > "${V22_BAK}/units/${UNIT_CLOUDFLARED}"
+# 快照须 absent/present 对称完整（同真实 cmd_update_cloudflared）：
+# 缺条目 restore_path 按快照异常报失败（v2.8.23）。
+for V22_U in ${KNOWN_UNITS}; do
+    [ "${V22_U}" = "${UNIT_CLOUDFLARED}" ] || : > "${V22_BAK}/units/${V22_U}-absent"
+done
+: > "${V22_BAK}/logrotate-absent"
 printf 'NEW-BIN\n' > "${CLOUDFLARED_BIN}"; chmod +x "${CLOUDFLARED_BIN}"
 printf 'NEW-CF-UNIT\n' > "${UNIT_DIR}/${UNIT_CLOUDFLARED}"
 V22_RB_OUT="$(
@@ -10800,6 +10806,163 @@ rm -f "${TMP}/v22-arith-pwn"
 if [ ! -e "${TMP}/v22-arith-pwn" ]; then
     ok "v2.8.22自审计 PROGRESS_DELAY算术注入不执行"
 else bad "v2.8.22自审计 PROGRESS_DELAY算术注入"; fi
+reset_cfg
+
+
+
+# ---- v2.8.23 restore_path 吞恢复失败 + 同类自审计 ----
+# 1) restore_path：cp 失败 / rm 失败 / 快照缺失 / 空与根路径
+V23_DIR="${TMP}/v23-restore"; mkdir -p "${V23_DIR}/snap" "${V23_DIR}/dst"
+printf 'OLD\n' > "${V23_DIR}/snap/item"
+printf 'NEW\n' > "${V23_DIR}/dst/item"
+( cp() { return 1; }; restore_path "${V23_DIR}/snap" item "${V23_DIR}/dst/item" ) 2>/dev/null
+V23_RC=$?
+[ "${V23_RC}" -ne 0 ] \
+    && ok "v2.8.23 restore_path cp失败返回1不吞错" \
+    || bad "v2.8.23 restore_path cp失败仍返回0"
+: > "${V23_DIR}/snap/gone-absent"
+printf 'NEW\n' > "${V23_DIR}/dst/gone"
+( rm() { return 1; }; restore_path "${V23_DIR}/snap" gone "${V23_DIR}/dst/gone" ) 2>/dev/null
+V23_RC=$?
+[ "${V23_RC}" -ne 0 ] \
+    && ok "v2.8.23 restore_path absent rm失败返回1" \
+    || bad "v2.8.23 restore_path rm失败仍返回0"
+V23_OK=1
+restore_path "${V23_DIR}/snap" missing "${V23_DIR}/dst/missing" 2>/dev/null && V23_OK=0
+restore_path "${V23_DIR}/snap" item "" 2>/dev/null && V23_OK=0
+restore_path "${V23_DIR}/snap" item "/" 2>/dev/null && V23_OK=0
+restore_existence "${V23_DIR}/snap" missing "${V23_DIR}/dst/missing" 2>/dev/null && V23_OK=0
+[ "${V23_OK}" -eq 1 ] \
+    && ok "v2.8.23 restore快照缺失/空/根路径拒绝" \
+    || bad "v2.8.23 restore缺失快照未拒绝"
+# 磁盘满模拟：ulimit -f 限制文件大小，cp 大文件须失败并报出
+head -c 1048576 /dev/zero > "${V23_DIR}/snap/big" 2>/dev/null
+( ulimit -f 16; restore_path "${V23_DIR}/snap" big "${V23_DIR}/dst/big" ) 2>/dev/null
+V23_RC=$?
+[ "${V23_RC}" -ne 0 ] \
+    && ok "v2.8.23 restore_path磁盘满(ulimit)失败返回1" \
+    || bad "v2.8.23 restore_path磁盘满仍返回0"
+# 正常恢复仍成功且内容正确
+restore_path "${V23_DIR}/snap" item "${V23_DIR}/dst/item" \
+    && [ "$(cat "${V23_DIR}/dst/item")" = "OLD" ] \
+    && ok "v2.8.23 restore_path正常恢复内容正确" \
+    || bad "v2.8.23 restore_path正常恢复"
+# 2) snapshot 失败不吞：cp 失败 snapshot_path/snapshot_managed_tree 返回1
+( cp() { return 1; }; snapshot_path "${V23_DIR}/snap" x "${V23_DIR}/dst/item" ) 2>/dev/null
+V23_RC=$?
+[ "${V23_RC}" -ne 0 ] \
+    && ok "v2.8.23 snapshot_path cp失败返回1" \
+    || bad "v2.8.23 snapshot_path吞错"
+# 3) cloudflared 回滚 cp 失败 -> 回滚不完整提示
+mkdir -p "$(dirname "${CLOUDFLARED_BIN}")" "${UNIT_DIR}"
+V23_BAK="${TMP}/v23-cf-backup"; mkdir -p "${V23_BAK}/units"
+printf 'OLD-BIN\n' > "${V23_BAK}/cloudflared-bin"
+printf 'NEW-BIN\n' > "${CLOUDFLARED_BIN}"; chmod +x "${CLOUDFLARED_BIN}"
+for V23_U in ${KNOWN_UNITS}; do : > "${V23_BAK}/units/${V23_U}-absent"; done
+: > "${V23_BAK}/logrotate-absent"
+V23_OUT="$(
+    cp() { return 1; }
+    systemctl() { return 0; }
+    restart_service() { return 0; }
+    UPDATE_CLOUDFLARED_BACKUP="${V23_BAK}"
+    UPDATE_CLOUDFLARED_WAS_ENABLED="enabled"
+    UPDATE_CLOUDFLARED_WAS_ACTIVE="active"
+    UPDATE_CLOUDFLARED_SWAP_ARMED=1
+    rollback_update_cloudflared 2>&1
+)"
+V23_RC=$?
+if [ "${V23_RC}" -ne 0 ] \
+    && grep -q '恢复旧 cloudflared 二进制失败' <<< "${V23_OUT}" \
+    && grep -q '回滚不完整' <<< "${V23_OUT}"; then
+    ok "v2.8.23 cloudflared回滚cp失败报回滚不完整"
+else bad "v2.8.23 cloudflared回滚cp失败: rc=${V23_RC} out=${V23_OUT}"; fi
+# 4) 通用事务回滚 cp 失败 -> 变更回滚不完整；全 absent 成功返回0
+V23_CHG="${TMP}/v23-change-backup"; mkdir -p "${V23_CHG}/units"
+for V23_E in web acme logrotate sing-box-bin cloudflared-bin \
+        opt-install.sh shortcut opt-marker bin-marker; do
+    : > "${V23_CHG}/${V23_E}-absent"
+done
+: > "${V23_CHG}/log-absent"; : > "${V23_CHG}/cache-absent"
+for V23_U in ${KNOWN_UNITS}; do : > "${V23_CHG}/units/${V23_U}-absent"; done
+mkdir -p "${V23_CHG}/etc"; printf 'OLD-ENV\n' > "${V23_CHG}/etc/env"
+V23_OUT="$(
+    cp() { return 1; }
+    systemctl() { return 0; }
+    restart_service() { return 0; }
+    reload_or_restart_service() { return 0; }
+    CHANGE_BACKUP="${V23_CHG}"; CF_JOURNAL_FILE=""
+    CFG_FIREWALL_RULES=""; CHANGE_OLD_FIREWALL_RULES=""
+    CREATED_USER=0; SYSTEM_NGINX_WAS_ENABLED=""; SYSTEM_NGINX_WAS_ACTIVE=""
+    rollback_change 2>&1
+)"
+V23_RC=$?
+if [ "${V23_RC}" -ne 0 ] && grep -q '变更回滚不完整' <<< "${V23_OUT}"; then
+    ok "v2.8.23 通用回滚cp失败报回滚不完整"
+else bad "v2.8.23 通用回滚cp失败: rc=${V23_RC} out=${V23_OUT}"; fi
+rm -rf "${V23_CHG}/etc"; : > "${V23_CHG}/etc-absent"
+V23_OUT="$(
+    systemctl() { return 0; }
+    restart_service() { return 0; }
+    reload_or_restart_service() { return 0; }
+    CHANGE_BACKUP="${V23_CHG}"; CF_JOURNAL_FILE=""
+    CFG_FIREWALL_RULES=""; CHANGE_OLD_FIREWALL_RULES=""
+    CREATED_USER=0; SYSTEM_NGINX_WAS_ENABLED=""; SYSTEM_NGINX_WAS_ACTIVE=""
+    rollback_change 2>&1
+)"
+V23_RC=$?
+if [ "${V23_RC}" -eq 0 ] && ! grep -q '回滚不完整' <<< "${V23_OUT}"; then
+    ok "v2.8.23 通用回滚全成功返回0"
+else bad "v2.8.23 通用回滚成功路径: rc=${V23_RC} out=${V23_OUT}"; fi
+mkdir -p "${ETC_DIR}" "${OPT_DIR}/bin" "${WEB_ROOT}" "${LOG_DIR}" "${CACHE_DIR}"
+reset_cfg; write_env_file
+# 5) 同类：remove_managed_dir / backup_cert_pair / ensure_managed_dir
+mkdir -p "${TMP}/v23-del/singbox-lite"
+: > "${TMP}/v23-del/singbox-lite/${MANAGED_MARKER}"
+( rm() { return 1; }; remove_managed_dir "${TMP}/v23-del/singbox-lite" ) 2>/dev/null
+V23_RC=$?
+[ "${V23_RC}" -ne 0 ] \
+    && ok "v2.8.23 remove_managed_dir rm失败返回1" \
+    || bad "v2.8.23 remove_managed_dir吞错"
+V23_OUT="$(
+    cert_pair_backup_worthy() { [ "$1" = "${TMP}/v23-src-cert.pem" ]; }
+    cert_sans() { printf 'example.com\n'; }
+    cert_enddate() { printf '2099-01-01\n'; }
+    install() { return 1; }
+    backup_cert_pair "${TMP}/v23-src-cert.pem" "${TMP}/v23-src-key.pem" \
+        cert.pem key.pem 2>&1
+)"
+V23_RC=$?
+[ "${V23_RC}" -ne 0 ] \
+    && ok "v2.8.23 backup_cert_pair install失败返回1" \
+    || bad "v2.8.23 backup_cert_pair吞错: out=${V23_OUT}"
+( mkdir() { return 1; }; ensure_managed_dir "${TMP}/v23-newdir" ) 2>/dev/null
+V23_RC=$?
+[ "${V23_RC}" -ne 0 ] \
+    && ok "v2.8.23 ensure_managed_dir mkdir失败返回1" \
+    || bad "v2.8.23 ensure_managed_dir吞错"
+# 6) 同类：cf_journal_rollback / remove_firewall_rules 失败累计
+printf '{"kind":"tunnel","account_id":"a1","tunnel_id":"t1","name":"tn"}\n' \
+    > "${TMP}/v23-journal.jsonl"
+V23_OUT="$(
+    cf_tunnel_delete_api() { return 1; }
+    CF_JOURNAL_FILE="${TMP}/v23-journal.jsonl"
+    cf_journal_rollback 2>&1
+)"
+V23_RC=$?
+if [ "${V23_RC}" -ne 0 ] && grep -q 'Cloudflare 回滚失败' <<< "${V23_OUT}"; then
+    ok "v2.8.23 cf_journal_rollback失败返回1"
+else bad "v2.8.23 cf_journal_rollback吞错: rc=${V23_RC} out=${V23_OUT}"; fi
+V23_OUT="$(
+    firewall_remove_one() { return 1; }
+    CFG_FIREWALL_RULES="ufw:443/tcp"
+    remove_firewall_rules 2>&1
+    printf 'rules=[%s]\n' "${CFG_FIREWALL_RULES}"
+)"
+V23_RC=$?
+if grep -q '删除防火墙规则失败' <<< "${V23_OUT}" \
+    && grep -q 'rules=\[ufw:443/tcp\]' <<< "${V23_OUT}"; then
+    ok "v2.8.23 remove_firewall_rules失败保留记录"
+else bad "v2.8.23 remove_firewall_rules吞错: out=${V23_OUT}"; fi
 reset_cfg
 
 

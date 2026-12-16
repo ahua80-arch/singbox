@@ -41,7 +41,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.8.22"
+SCRIPT_VERSION="2.8.23"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -607,7 +607,8 @@ acquire_lock() {
         case "${lock_wait}" in ''|*[!0-9]*) lock_wait=5 ;; esac
         lock_wait="$(normalize_number "${lock_wait}")"
     fi
-    mkdir -p "$(dirname "${LOCK_PATH}")"
+    mkdir -p "$(dirname "${LOCK_PATH}")" \
+        || die "创建运行锁目录失败: $(dirname "${LOCK_PATH}")"
     if command -v flock >/dev/null 2>&1; then
         exec 9>>"${LOCK_PATH}"
         if ! flock -w "${lock_wait}" 9; then
@@ -634,11 +635,16 @@ acquire_lock() {
         while [ "${attempt}" -lt 50 ]; do
             attempt=$((attempt + 1))
             if mkdir "${LOCK_DIR_PATH}" 2>/dev/null; then
-                printf '%s %s %s\n' "${BASHPID}" \
+                if ! printf '%s %s %s\n' "${BASHPID}" \
                     "$(proc_start_time "${BASHPID}")" "${LOCK_TOKEN}" \
-                    > "${LOCK_DIR_PATH}/pid.tmp.${BASHPID}"
-                mv "${LOCK_DIR_PATH}/pid.tmp.${BASHPID}" \
-                    "${LOCK_DIR_PATH}/pid"
+                    > "${LOCK_DIR_PATH}/pid.tmp.${BASHPID}" \
+                    || ! mv "${LOCK_DIR_PATH}/pid.tmp.${BASHPID}" \
+                        "${LOCK_DIR_PATH}/pid"; then
+                    # pid 写不进去的锁会被别人当残留回收，
+                    # 等于没锁：清掉自己刚建的目录并报错。
+                    rm -rf "${LOCK_DIR_PATH}"
+                    die "写入运行锁 pid 失败: ${LOCK_DIR_PATH}"
+                fi
                 LOCK_MODE="lockdir"
                 break
             fi
@@ -5243,26 +5249,30 @@ ensure_managed_dir() {
     # 文件、保留目录与外来文件。预存空目录视为脚本接管，打标记。
     local dir="$1"
     if [ ! -d "${dir}" ]; then
-        mkdir -p "${dir}"
-        : > "${dir}/${MANAGED_MARKER}" 2>/dev/null || true
-        chmod 644 "${dir}/${MANAGED_MARKER}" 2>/dev/null || true
+        # mkdir/打标记失败必须报出来：调用方在 || 上下文时
+        # errexit 被抑制，吞掉会让后续写入在无目录/无标记
+        # 状态下继续，回滚/卸载按外来目录处理留残留。
+        mkdir -p "${dir}" || return 1
+        : > "${dir}/${MANAGED_MARKER}" || return 1
+        chmod 644 "${dir}/${MANAGED_MARKER}" || return 1
         return 0
     fi
     [ -e "${dir}/${MANAGED_MARKER}" ] && return 0
     if [ -z "$(ls -A "${dir}" 2>/dev/null)" ]; then
-        : > "${dir}/${MANAGED_MARKER}" 2>/dev/null || true
-        chmod 644 "${dir}/${MANAGED_MARKER}" 2>/dev/null || true
+        : > "${dir}/${MANAGED_MARKER}" || return 1
+        chmod 644 "${dir}/${MANAGED_MARKER}" || return 1
     fi
     return 0
 }
 
 ensure_managed_dirs() {
-    local d
+    local d fail=0
     for d in "${OPT_DIR}" "${OPT_DIR}/bin" "${ETC_DIR}" \
              "${OUTBOUNDS_DIR}" "${CREDENTIALS_DIR}" "${WEB_ROOT}" \
              "${LOG_DIR}" "${CACHE_DIR}"; do
-        ensure_managed_dir "${d}"
+        ensure_managed_dir "${d}" || fail=1
     done
+    [ "${fail}" -eq 0 ]
 }
 
 remove_managed_dir() {
@@ -5280,10 +5290,13 @@ remove_managed_dir() {
         *) warn "路径异常，拒绝删除: ${dir}"; return 1 ;;
     esac
     if [ -e "${dir}/${MANAGED_MARKER}" ]; then
-        rm -rf "${dir}"
+        # 删除失败必须返回 1：remove_install_dirs 靠返回值
+        # 汇总失败目录，吞掉会宣称卸载干净、凭据实际残留。
+        rm -rf "${dir}" || return 1
+        [ ! -e "${dir}" ] || return 1
         return 0
     fi
-    local entry
+    local entry fail=0
     for entry in "$@"; do
         # 已知条目只允许单层相对名：含 / 或 .. 的一律跳过，
         # 防条目本身把删除范围扩到目录外。
@@ -5291,20 +5304,33 @@ remove_managed_dir() {
         case "${entry}" in
             *'*'*|*'?'*|*'['*)
                 # 意向 glob：子 shell 局部开 glob（全局 set -f）。
+                # 子 shell 内逐个累计失败并以退出码传出，
+                # 不能让最后一个 rm 的结果代表整批。
                 ( set +f
+                  gfail=0
                   for f in "${dir}"/${entry}; do
                       [ -e "${f}" ] || [ -L "${f}" ] || continue
-                      rm -rf "${f}"
-                  done ) ;;
-            *) rm -rf "${dir:?}/${entry}" ;;
+                      rm -rf "${f}" || gfail=1
+                      [ ! -e "${f}" ] || gfail=1
+                  done
+                  [ "${gfail}" -eq 0 ] ) || fail=1 ;;
+            *) rm -rf "${dir:?}/${entry}" || fail=1
+               [ ! -e "${dir}/${entry}" ] || fail=1 ;;
         esac
     done
-    rm -f "${dir}/${MANAGED_MARKER}"
+    rm -f "${dir}/${MANAGED_MARKER}" || fail=1
     if rmdir "${dir}" 2>/dev/null; then
-        return 0
+        [ "${fail}" -eq 0 ]
+        return $?
+    fi
+    if [ -z "$(ls -A "${dir}" 2>/dev/null)" ]; then
+        # 目录已空却删不掉（权限/占用）：是真失败，不是
+        # 预存外来文件保留，须报给调用方汇总。
+        warn "目录 ${dir} 已清空但删除失败，请手动检查。"
+        return 1
     fi
     warn "目录 ${dir} 是预存目录且含非脚本文件，已只删除脚本文件，保留该目录与其中外来文件。"
-    return 0
+    [ "${fail}" -eq 0 ]
 }
 
 remove_install_dirs() {
@@ -5388,8 +5414,9 @@ nginx_worker_user() {
 ensure_dir_perms() {
     # 目录/文件权限复核（repair/变更/安装共用）：存量安装权限被
     # 手改宽后 repair 能收回来。只收紧脚本自己的目录与文件。
-    ensure_managed_dirs
-    ensure_etc_perms
+    local fail=0
+    ensure_managed_dirs || fail=1
+    ensure_etc_perms || fail=1
     chmod 755 "${OPT_DIR}" "${OPT_DIR}/bin" "${WEB_ROOT}" 2>/dev/null || true
     chmod 700 "${OUTBOUNDS_DIR}" "${CREDENTIALS_DIR}" 2>/dev/null || true
     # CACHE_DIR 是 nginx 的 client_body/proxy 等临时目录：worker
@@ -5409,7 +5436,7 @@ ensure_dir_perms() {
             2>/dev/null || true
     done
     [ -d "${ACME_HOME}" ] && chmod 700 "${ACME_HOME}" 2>/dev/null || true
-    ensure_log_perms
+    ensure_log_perms || fail=1
     local f
     for f in "${ENV_PATH}" "${NODES_PATH}" "${WARP_CRED_PATH}" \
              "${DDNS_STATUS_PATH}" "${RENEW_STATUS_PATH}" \
@@ -5423,19 +5450,21 @@ ensure_dir_perms() {
     [ -f "${CONFIG_PATH}" ] && chmod 600 "${CONFIG_PATH}" 2>/dev/null || true
     [ -f "${OPT_DIR}/install.sh" ] && chmod 700 "${OPT_DIR}/install.sh" 2>/dev/null || true
     ensure_singbox_key_perms
-    return 0
+    [ "${fail}" -eq 0 ]
 }
 
 ensure_etc_perms() {
     # ETC_DIR 里有状态文件（含 Token）和 sing-box 配置/证书私钥。
     # 服务用户只需穿过目录读自己的 config.json 与私钥，不能列目录：
     # root:singboxlite 710；状态文件本身 600 root，服务用户读不到。
-    mkdir -p "${ETC_DIR}"
+    mkdir -p "${ETC_DIR}" || return 1
     if [ -z "${PREFIX}" ] && id "${SERVICE_USER}" >/dev/null 2>&1; then
-        chgrp "${SERVICE_USER}" "${ETC_DIR}" 2>/dev/null || true
-        chmod 710 "${ETC_DIR}"
+        # chgrp 失败后 chmod 710 会让服务用户穿不过目录，
+        # 不能吞：报失败让调用方（finish_change）回滚。
+        chgrp "${SERVICE_USER}" "${ETC_DIR}" || return 1
+        chmod 710 "${ETC_DIR}" || return 1
     else
-        chmod 700 "${ETC_DIR}"
+        chmod 700 "${ETC_DIR}" || return 1
     fi
 }
 
@@ -5456,8 +5485,8 @@ ensure_log_perms() {
     # nginx 日志含访问路径（CDN 秘密路径另在 location 关
     # access_log）：目录 750、日志 640，组 www-data（nginx
     # master 以 root 开日志，worker 不需要写；logrotate root 跑）。
-    mkdir -p "${LOG_DIR}"
-    chmod 750 "${LOG_DIR}" 2>/dev/null || true
+    mkdir -p "${LOG_DIR}" || return 1
+    chmod 750 "${LOG_DIR}" || return 1
     if getent group www-data >/dev/null 2>&1; then
         chgrp www-data "${LOG_DIR}" 2>/dev/null || true
     fi
@@ -6305,14 +6334,17 @@ apply_firewall_rules() {
 remove_firewall_rules() {
     # 只删脚本记录新增的规则，用户原有规则不在记录里、不会被删。
     [ -n "${CFG_FIREWALL_RULES}" ] || return 0
-    local entry backend rule entries="${CFG_FIREWALL_RULES}"
+    local entry backend rule entries="${CFG_FIREWALL_RULES}" fail=0
     local IFS=','
     for entry in ${entries}; do
         backend="${entry%%:*}"; rule="${entry#*:}"
-        firewall_remove_one "${backend}" "${rule}" || true
+        firewall_remove_one "${backend}" "${rule}" \
+            || { warn "删除防火墙规则失败: ${entry}，请手动检查。"; fail=1; }
     done
     unset IFS
-    CFG_FIREWALL_RULES=""
+    # 全部删成功才清记录；失败保留记录供重试/手动核对。
+    [ "${fail}" -eq 0 ] && CFG_FIREWALL_RULES=""
+    [ "${fail}" -eq 0 ]
 }
 
 firewall_reminder() {
@@ -6346,17 +6378,23 @@ cf_journal_record() {
     # $1 key, $2 JSON 对象（不含 key，函数补上）
     [ -n "${CF_JOURNAL_FILE:-}" ] || return 0
     local key="$1" obj="$2"
-    [ -f "${CF_JOURNAL_FILE}" ] || { : > "${CF_JOURNAL_FILE}"; chmod 600 "${CF_JOURNAL_FILE}"; }
+    if [ ! -f "${CF_JOURNAL_FILE}" ]; then
+        { : > "${CF_JOURNAL_FILE}" && chmod 600 "${CF_JOURNAL_FILE}"; } \
+            || { warn "Cloudflare 补偿日志创建失败，${key} 的原值未记录，回滚时需手动确认。"; return 1; }
+    fi
     if grep -qF "\"key\":\"${key}\"" "${CF_JOURNAL_FILE}" 2>/dev/null; then
         return 0
     fi
+    # 记录失败必须报出来：吞掉的话 CF 侧变更已做、回滚
+    # 却不知道原值，静默留残留。
     printf '%s' "${obj}" | jq -c --arg k "${key}" '. + {key: $k}' \
-        >> "${CF_JOURNAL_FILE}" 2>/dev/null || true
+        >> "${CF_JOURNAL_FILE}" 2>/dev/null \
+        || { warn "Cloudflare 补偿日志写入失败，${key} 的原值未记录，回滚时需手动确认。"; return 1; }
 }
 
 cf_journal_rollback() {
     [ -n "${CF_JOURNAL_FILE:-}" ] && [ -s "${CF_JOURNAL_FILE}" ] || return 0
-    local journal="${CF_JOURNAL_FILE}" line kind
+    local journal="${CF_JOURNAL_FILE}" line kind fail=0
     CF_JOURNAL_FILE=""  # 补偿动作本身不再记日志
     warn "正在补偿回滚 Cloudflare 侧变更（DNS/规则/SSL 恢复原值）..."
     while IFS= read -r line; do
@@ -6399,7 +6437,7 @@ cf_journal_rollback() {
                         "${body}" >/dev/null; then
                         log "Cloudflare 回滚: ${rtype} ${name} 已重建为 ${content}。"
                     else
-                        warn "Cloudflare 回滚失败: ${rtype} ${name} 未能恢复为 ${content}，请手动处理。"
+                        warn "Cloudflare 回滚失败: ${rtype} ${name} 未能恢复为 ${content}，请手动处理。"; fail=1
                     fi
                 else
                     # 本次新建的记录：逐条核对同名同类型全部记录，
@@ -6418,13 +6456,13 @@ cf_journal_rollback() {
                             "/zones/${zone_id}/dns_records/${cur_id}" >/dev/null; then
                             log "Cloudflare 回滚: 已删除本次新建的 ${rtype} ${name}。"
                         else
-                            warn "Cloudflare 回滚失败: 本次新建的 ${rtype} ${name} 未能删除，请手动删除。"
+                            warn "Cloudflare 回滚失败: 本次新建的 ${rtype} ${name} 未能删除，请手动删除。"; fail=1
                         fi
                     done <<EOF_RECS
 $(printf '%s' "${recs}" | jq -r '.[] | [.id, .content] | @tsv' 2>/dev/null)
 EOF_RECS
                     if [ "${seen}" -eq 1 ] && [ "${matched}" -eq 0 ]; then
-                        warn "Cloudflare 回滚跳过: ${rtype} ${name} 无内容为本次写入值（${new_content}）的记录，内容可能已被改动，不删除，请手动确认。"
+                        warn "Cloudflare 回滚跳过: ${rtype} ${name} 无内容为本次写入值（${new_content}）的记录，内容可能已被改动，不删除，请手动确认。"; fail=1
                     fi
                 fi
                 ;;
@@ -6437,7 +6475,7 @@ EOF_RECS
                     && cf_tunnel_delete_api "${t_account}" "${t_id}"; then
                     log "Cloudflare 回滚: 已删除本次新建的 Tunnel ${t_name}。"
                 else
-                    warn "Cloudflare 回滚失败: 本次新建的 Tunnel ${t_name}（${t_id}）未能删除，请到 Cloudflare Zero Trust 手动删除。"
+                    warn "Cloudflare 回滚失败: 本次新建的 Tunnel ${t_name}（${t_id}）未能删除，请到 Cloudflare Zero Trust 手动删除。"; fail=1
                 fi
                 ;;
             tunnel-ingress)
@@ -6452,7 +6490,7 @@ EOF_RECS
                     && cf_api_raw PUT "/accounts/${ti_account}/cfd_tunnel/${ti_id}/configurations" "${ti_body}" >/dev/null; then
                     log "Cloudflare 回滚: Tunnel ingress 已恢复为 ${ti_host}。"
                 else
-                    warn "Cloudflare 回滚失败: Tunnel ingress 未能恢复为 ${ti_host}，请手动确认。"
+                    warn "Cloudflare 回滚失败: Tunnel ingress 未能恢复为 ${ti_host}，请手动确认。"; fail=1
                 fi
                 ;;
             ssl)
@@ -6464,7 +6502,7 @@ EOF_RECS
                     "$(jq -cn --arg v "${original}" '{value:$v}')" >/dev/null; then
                     log "Cloudflare 回滚: zone SSL 模式已恢复为 ${original}。"
                 else
-                    warn "Cloudflare 回滚: zone SSL 模式未能恢复${original:+为 ${original}}，请手动确认（本次可能已改为 Full Strict）。"
+                    warn "Cloudflare 回滚: zone SSL 模式未能恢复${original:+为 ${original}}，请手动确认（本次可能已改为 Full Strict）。"; fail=1
                 fi
                 ;;
             ruleset)
@@ -6478,7 +6516,7 @@ EOF_RECS
                         "$(jq -cn --argjson r "${old_rules}" '{rules:$r}')" >/dev/null; then
                         log "Cloudflare 回滚: ${phase} 规则集已恢复旧规则。"
                     else
-                        warn "Cloudflare 回滚失败: ${phase} 规则集未能恢复，请手动确认 singbox-lite 规则。"
+                        warn "Cloudflare 回滚失败: ${phase} 规则集未能恢复，请手动确认 singbox-lite 规则。"; fail=1
                     fi
                 else
                     # 规则集是本次新建的：清空其规则（API 无删规则集的
@@ -6487,10 +6525,16 @@ EOF_RECS
                     all_rs="$(cf_list_rulesets "${zone_id}" || printf '[]')"
                     new_id="$(cf_ruleset_id_for_phase "${all_rs}" "${phase}")"
                     if [ -n "${new_id}" ]; then
-                        cf_api_raw PUT "/zones/${zone_id}/rulesets/${new_id}" \
-                            '{"rules":[]}' >/dev/null \
-                            && log "Cloudflare 回滚: 本次新建的 ${phase} 规则已清空。" \
-                            || warn "Cloudflare 回滚失败: 本次新建的 ${phase} 规则未能清空，请手动删除 singbox-lite 规则。"
+                        if cf_api_raw PUT "/zones/${zone_id}/rulesets/${new_id}" \
+                            '{"rules":[]}' >/dev/null; then
+                            log "Cloudflare 回滚: 本次新建的 ${phase} 规则已清空。"
+                        else
+                            warn "Cloudflare 回滚失败: 本次新建的 ${phase} 规则未能清空，请手动删除 singbox-lite 规则。"
+                            fail=1
+                        fi
+                    else
+                        warn "Cloudflare 回滚失败: 查不到 ${phase} 规则集，未能清空本次新建规则，请手动确认。"
+                        fail=1
                     fi
                 fi
                 ;;
@@ -6498,7 +6542,8 @@ EOF_RECS
     done <<EOF
 $(tac "${journal}" 2>/dev/null || cat "${journal}")
 EOF
-    rm -f "${journal}"
+    rm -f "${journal}" || fail=1
+    [ "${fail}" -eq 0 ]
 }
 
 
@@ -11426,38 +11471,53 @@ snapshot_system_nginx() {
 
 restore_system_nginx() {
     # 只恢复「原本启用/运行、被本次操作停掉」的系统 nginx；
-    # apt 包本身不卸载（见 README 回滚边界）。
+    # apt 包本身不卸载（见 README 回滚边界）。恢复失败累计
+    # 返回 1，调用方据此报回滚不完整，不无条件宣称已恢复。
+    local fail=0
     if [ "${SYSTEM_NGINX_WAS_ENABLED}" = "enabled" ]; then
-        systemctl enable nginx.service >/dev/null 2>&1 || true
+        systemctl enable nginx.service >/dev/null 2>&1 \
+            || { warn "系统 nginx 原本开机自启，未能恢复 enable，请手动 systemctl enable nginx。"; fail=1; }
     fi
     if [ "${SYSTEM_NGINX_WAS_ACTIVE}" = "active" ] \
         && ! systemctl is-active --quiet nginx.service 2>/dev/null; then
         systemctl start nginx.service >/dev/null 2>&1 \
-            || warn "系统 nginx 原本在运行，未能自动恢复启动，请手动 systemctl start nginx。"
+            || { warn "系统 nginx 原本在运行，未能自动恢复启动，请手动 systemctl start nginx。"; fail=1; }
     fi
+    [ "${fail}" -eq 0 ]
 }
 
 # absent/present 对称快照：每个受管路径要么存 present 副本，
 # 要么存 absent 标记；回滚只删本次新建（absent）、恢复预存
 # 原文件（present），不误删预存同名文件、不留新建残缺。
 snapshot_path() {
-    # $1 快照目录 $2 条目名 $3 路径
+    # $1 快照目录 $2 条目名 $3 路径。失败必须返回 1：
+    # 快照不完整还继续变更，回滚时会把缺失条目当 absent
+    # 删掉预存文件，或恢复出残缺状态。
+    case "$3" in ''|/) return 1 ;; esac
     if [ -L "$3" ] || [ -e "$3" ]; then
-        cp -a "$3" "$1/$2"
+        cp -a "$3" "$1/$2" || return 1
     else
-        : > "$1/$2-absent"
+        : > "$1/$2-absent" || return 1
     fi
 }
 
 restore_path() {
-    # $1 快照目录 $2 条目名 $3 路径
+    # $1 快照目录 $2 条目名 $3 路径。逐个检查返回值：
+    # 调用方在 || 上下文检查本函数时 errexit 在函数内被
+    # 抑制，rm/mkdir/cp 失败若不显式 return 1 会一路
+    # 执行到末尾 return 0，回滚累计机制形同虚设。
     case "$3" in ''|/) return 1 ;; esac
     if [ -L "$1/$2" ] || [ -e "$1/$2" ]; then
-        rm -rf "$3"
-        mkdir -p "$(dirname "$3")"
-        cp -a "$1/$2" "$3"
+        rm -rf "$3" || return 1
+        mkdir -p "$(dirname "$3")" || return 1
+        cp -a "$1/$2" "$3" || return 1
     elif [ -e "$1/$2-absent" ]; then
-        rm -rf "$3"
+        rm -rf "$3" || return 1
+        [ ! -e "$3" ] || return 1
+    else
+        # 快照既无副本也无 absent 标记：快照异常/不完整，
+        # 不能当成功放过（目标可能仍是变更后的状态）。
+        return 1
     fi
     return 0
 }
@@ -11465,17 +11525,22 @@ restore_path() {
 snapshot_existence() {
     # 只记存在性（log/cache 内容不回滚：日志追加/缓存残留无害，
     # 但原本不存在的目录回滚时要整删，不留残缺目录）。
+    case "$3" in ''|/) return 1 ;; esac
     if [ -e "$3" ] || [ -L "$3" ]; then
-        : > "$1/$2-present"
+        : > "$1/$2-present" || return 1
     else
-        : > "$1/$2-absent"
+        : > "$1/$2-absent" || return 1
     fi
 }
 
 restore_existence() {
     case "$3" in ''|/) return 1 ;; esac
     if [ -e "$1/$2-absent" ]; then
-        rm -rf "$3"
+        rm -rf "$3" || return 1
+        [ ! -e "$3" ] || return 1
+    elif [ ! -e "$1/$2-present" ]; then
+        # 快照无标记：异常，不当成功（同 restore_path）。
+        return 1
     fi
     return 0
 }
@@ -11484,47 +11549,51 @@ snapshot_managed_tree() {
     # $1 快照目录。变更事务与安装回滚共用的受管文件集：
     # etc/web/acme 内容、units、logrotate、sing-box 二进制、
     # opt 内脚本、快捷命令、目录标记、log/cache 存在性。
-    mkdir -p "$1/units"
-    snapshot_path "$1" etc "${ETC_DIR}"
-    snapshot_path "$1" web "${WEB_ROOT}"
-    snapshot_path "$1" acme "${ACME_HOME}"
-    snapshot_path "$1" logrotate "${LOGROTATE_PATH}"
-    snapshot_path "$1" sing-box-bin "${BIN_PATH}"
-    snapshot_path "$1" cloudflared-bin "${CLOUDFLARED_BIN}"
-    snapshot_path "$1" opt-install.sh "${OPT_DIR}/install.sh"
-    snapshot_path "$1" shortcut "${SHORTCUT_PATH}"
-    snapshot_path "$1" opt-marker "${OPT_DIR}/${MANAGED_MARKER}"
-    snapshot_path "$1" bin-marker "${OPT_DIR}/bin/${MANAGED_MARKER}"
-    snapshot_existence "$1" log "${LOG_DIR}"
-    snapshot_existence "$1" cache "${CACHE_DIR}"
-    local u
+    local fail=0 u
+    mkdir -p "$1/units" || fail=1
+    snapshot_path "$1" etc "${ETC_DIR}" || fail=1
+    snapshot_path "$1" web "${WEB_ROOT}" || fail=1
+    snapshot_path "$1" acme "${ACME_HOME}" || fail=1
+    snapshot_path "$1" logrotate "${LOGROTATE_PATH}" || fail=1
+    snapshot_path "$1" sing-box-bin "${BIN_PATH}" || fail=1
+    snapshot_path "$1" cloudflared-bin "${CLOUDFLARED_BIN}" || fail=1
+    snapshot_path "$1" opt-install.sh "${OPT_DIR}/install.sh" || fail=1
+    snapshot_path "$1" shortcut "${SHORTCUT_PATH}" || fail=1
+    snapshot_path "$1" opt-marker "${OPT_DIR}/${MANAGED_MARKER}" || fail=1
+    snapshot_path "$1" bin-marker "${OPT_DIR}/bin/${MANAGED_MARKER}" || fail=1
+    snapshot_existence "$1" log "${LOG_DIR}" || fail=1
+    snapshot_existence "$1" cache "${CACHE_DIR}" || fail=1
     for u in ${KNOWN_UNITS}; do
-        snapshot_path "$1/units" "${u}" "${UNIT_DIR}/${u}"
+        snapshot_path "$1/units" "${u}" "${UNIT_DIR}/${u}" || fail=1
     done
+    [ "${fail}" -eq 0 ]
 }
 
 restore_managed_tree() {
-    # $1 快照目录：与 snapshot_managed_tree 对称恢复。
-    restore_path "$1" etc "${ETC_DIR}"
-    restore_path "$1" web "${WEB_ROOT}"
-    restore_path "$1" acme "${ACME_HOME}"
-    local u
+    # $1 快照目录：与 snapshot_managed_tree 对称恢复。逐项
+    # 累计失败并返回 1，调用方据此报回滚不完整；单项失败
+    # 不中断其余恢复（能恢复多少恢复多少）。
+    local fail=0 u
+    restore_path "$1" etc "${ETC_DIR}" || { warn "回滚恢复 ${ETC_DIR} 失败，请手动检查。"; fail=1; }
+    restore_path "$1" web "${WEB_ROOT}" || { warn "回滚恢复 ${WEB_ROOT} 失败，请手动检查。"; fail=1; }
+    restore_path "$1" acme "${ACME_HOME}" || { warn "回滚恢复 ${ACME_HOME} 失败，请手动检查。"; fail=1; }
     for u in ${KNOWN_UNITS}; do
-        restore_path "$1/units" "${u}" "${UNIT_DIR}/${u}"
+        restore_path "$1/units" "${u}" "${UNIT_DIR}/${u}" \
+            || { warn "回滚恢复 unit ${u} 失败，请手动检查。"; fail=1; }
     done
-    restore_path "$1" logrotate "${LOGROTATE_PATH}"
-    restore_path "$1" sing-box-bin "${BIN_PATH}"
-    restore_path "$1" cloudflared-bin "${CLOUDFLARED_BIN}"
-    restore_path "$1" opt-install.sh "${OPT_DIR}/install.sh"
-    restore_path "$1" shortcut "${SHORTCUT_PATH}"
-    restore_path "$1" opt-marker "${OPT_DIR}/${MANAGED_MARKER}"
-    restore_path "$1" bin-marker "${OPT_DIR}/bin/${MANAGED_MARKER}"
-    restore_existence "$1" log "${LOG_DIR}"
-    restore_existence "$1" cache "${CACHE_DIR}"
+    restore_path "$1" logrotate "${LOGROTATE_PATH}" || { warn "回滚恢复 logrotate 配置失败，请手动检查。"; fail=1; }
+    restore_path "$1" sing-box-bin "${BIN_PATH}" || { warn "回滚恢复 sing-box 二进制失败，请手动检查。"; fail=1; }
+    restore_path "$1" cloudflared-bin "${CLOUDFLARED_BIN}" || { warn "回滚恢复 cloudflared 二进制失败，请手动检查。"; fail=1; }
+    restore_path "$1" opt-install.sh "${OPT_DIR}/install.sh" || { warn "回滚恢复 ${OPT_DIR}/install.sh 失败，请手动检查。"; fail=1; }
+    restore_path "$1" shortcut "${SHORTCUT_PATH}" || { warn "回滚恢复快捷命令 ${SHORTCUT_PATH} 失败，请手动检查。"; fail=1; }
+    restore_path "$1" opt-marker "${OPT_DIR}/${MANAGED_MARKER}" || fail=1
+    restore_path "$1" bin-marker "${OPT_DIR}/bin/${MANAGED_MARKER}" || fail=1
+    restore_existence "$1" log "${LOG_DIR}" || { warn "回滚清理 ${LOG_DIR} 失败，请手动检查。"; fail=1; }
+    restore_existence "$1" cache "${CACHE_DIR}" || { warn "回滚清理 ${CACHE_DIR} 失败，请手动检查。"; fail=1; }
     # opt/bin 目录本身：空了才删（预存外来文件在时 rmdir 失败保留）
     rmdir "${OPT_DIR}/bin" 2>/dev/null || true
     rmdir "${OPT_DIR}" 2>/dev/null || true
-    return 0
+    [ "${fail}" -eq 0 ]
 }
 
 begin_change() {
@@ -11533,9 +11602,14 @@ begin_change() {
     # CF 补偿日志在此开启。
     make_tmp
     CHANGE_BACKUP="${TMP_DIR}/change-backup"
-    rm -rf "${CHANGE_BACKUP}"
-    mkdir -p "${CHANGE_BACKUP}"
-    snapshot_managed_tree "${CHANGE_BACKUP}"
+    rm -rf "${CHANGE_BACKUP}" || die "清理旧事务快照失败，已停止（未做任何变更）。"
+    mkdir -p "${CHANGE_BACKUP}" || die "创建事务快照目录失败，已停止（未做任何变更）。"
+    if ! snapshot_managed_tree "${CHANGE_BACKUP}"; then
+        # 快照不完整就继续变更，回滚会恢复出残缺状态；
+        # 清掉备份标记防 trap 拿残缺快照回滚，直接停止。
+        CHANGE_BACKUP=""
+        die "事务快照失败（磁盘空间/权限？），已停止，未做任何变更。"
+    fi
     local u
     for u in ${KNOWN_UNITS}; do
         printf '%s %s %s\n' "${u}" \
@@ -11546,15 +11620,22 @@ begin_change() {
     CHANGE_OLD_FIREWALL_RULES="${CFG_FIREWALL_RULES}"
     snapshot_system_nginx
     CF_JOURNAL_FILE="${CHANGE_BACKUP}/cf-journal.jsonl"
-    : > "${CF_JOURNAL_FILE}"; chmod 600 "${CF_JOURNAL_FILE}"
+    if ! { : > "${CF_JOURNAL_FILE}" && chmod 600 "${CF_JOURNAL_FILE}"; }; then
+        CHANGE_BACKUP=""; CF_JOURNAL_FILE=""
+        die "创建 Cloudflare 补偿日志失败，已停止，未做任何变更。"
+    fi
     return 0
 }
 
 rollback_change() {
     [ -n "${CHANGE_BACKUP}" ] && [ -d "${CHANGE_BACKUP}" ] || return 0
     warn "变更失败，正在回滚旧配置..."
+    # 逐项累计失败：任一步没恢复到位最终明示回滚不完整
+    # 并返回 1，不无条件宣称已回滚（同 cloudflared 更新
+    # 回滚口径）。单项失败不中断其余恢复。
+    local fail=0
     # 1) Cloudflare 侧补偿（DNS/规则/SSL 恢复原值）
-    cf_journal_rollback || true
+    cf_journal_rollback || fail=1
     # 2) 防火墙：删本次新增、补回本次删除的脚本规则
     local backend entry rule
     backend="$(firewall_backend)"
@@ -11564,49 +11645,59 @@ rollback_change() {
             [ "${entry%%:*}" = "${backend}" ] || continue
             case ",${CHANGE_OLD_FIREWALL_RULES}," in
                 *",${entry},"*) ;;
-                *) firewall_remove_one "${backend}" "${entry#*:}" || true ;;
+                *) firewall_remove_one "${backend}" "${entry#*:}" \
+                    || { warn "回滚删除防火墙规则失败: ${entry}，请手动检查。"; fail=1; } ;;
             esac
         done
         for entry in ${CHANGE_OLD_FIREWALL_RULES}; do
             [ "${entry%%:*}" = "${backend}" ] || continue
             case ",${CFG_FIREWALL_RULES}," in
                 *",${entry},"*) ;;
-                *) firewall_add_one "${backend}" "${entry#*:}" || true ;;
+                *) firewall_add_one "${backend}" "${entry#*:}" \
+                    || { warn "回滚恢复防火墙规则失败: ${entry}，请手动检查。"; fail=1; } ;;
             esac
         done
         unset IFS
     fi
     CFG_FIREWALL_RULES="${CHANGE_OLD_FIREWALL_RULES}"
     # 3) 本机文件恢复（absent 只删新建、present 恢复预存）
-    restore_managed_tree "${CHANGE_BACKUP}"
+    restore_managed_tree "${CHANGE_BACKUP}" || fail=1
     # 4) units enable/active 状态恢复
-    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl daemon-reload >/dev/null 2>&1 \
+        || { warn "回滚时 systemctl daemon-reload 失败：磁盘上是旧 unit、systemd 内存里可能仍是新 unit，请手动 systemctl daemon-reload 后确认。"; fail=1; }
     if [ -f "${CHANGE_BACKUP}/unit-state" ]; then
         local unit enabled active
         while read -r unit enabled active; do
             [ -n "${unit}" ] || continue
             if [ "${enabled}" = "enabled" ]; then
-                systemctl enable "${unit}" >/dev/null 2>&1 || true
+                systemctl enable "${unit}" >/dev/null 2>&1 \
+                    || { warn "回滚恢复 ${unit} 开机自启失败，请手动确认。"; fail=1; }
             else
-                systemctl disable "${unit}" >/dev/null 2>&1 || true
+                systemctl disable "${unit}" >/dev/null 2>&1 \
+                    || { warn "回滚取消 ${unit} 开机自启失败，请手动确认。"; fail=1; }
             fi
             if [ "${active}" = "active" ]; then
                 restart_service "${unit}" >/dev/null 2>&1 \
-                    || systemctl start "${unit}" >/dev/null 2>&1 || true
+                    || systemctl start "${unit}" >/dev/null 2>&1 \
+                    || { warn "回滚恢复 ${unit} 运行状态失败，请手动 systemctl restart ${unit}。"; fail=1; }
             else
-                systemctl stop "${unit}" >/dev/null 2>&1 || true
+                systemctl stop "${unit}" >/dev/null 2>&1 \
+                    || { warn "回滚停止 ${unit} 失败，请手动确认服务状态。"; fail=1; }
             fi
         done < "${CHANGE_BACKUP}/unit-state"
     else
-        restart_service ${UNIT_SINGBOX} >/dev/null 2>&1 || true
-        reload_or_restart_service ${UNIT_NGINX} >/dev/null 2>&1 || true
+        restart_service ${UNIT_SINGBOX} >/dev/null 2>&1 \
+            || { warn "回滚重启 ${UNIT_SINGBOX} 失败，请手动确认。"; fail=1; }
+        reload_or_restart_service ${UNIT_NGINX} >/dev/null 2>&1 \
+            || { warn "回滚重启 ${UNIT_NGINX} 失败，请手动确认。"; fail=1; }
     fi
-    restore_system_nginx
+    restore_system_nginx || fail=1
     # 本次变更新建的系统用户（如 repair 补建）回滚时删除，
     # 不残留；预先存在的用户 CREATED_USER=0 不动。
     if [ "${CREATED_USER}" -eq 1 ]; then
         if id "${SERVICE_USER}" >/dev/null 2>&1; then
-            userdel "${SERVICE_USER}" >/dev/null 2>&1 || true
+            userdel "${SERVICE_USER}" >/dev/null 2>&1 \
+                || { warn "回滚删除本次新建服务用户 ${SERVICE_USER} 失败，请手动删除。"; fail=1; }
         fi
         # 只在本次确实新建过用户时清状态标记；普通变更回滚
         # 不能把状态文件读入的 CFG_USER_CREATED 内存值清零
@@ -11616,6 +11707,11 @@ rollback_change() {
     CREATED_USER=0
     CF_JOURNAL_FILE=""
     CHANGE_BACKUP=""
+    if [ "${fail}" -ne 0 ]; then
+        warn "变更回滚不完整（见上方逐项警告），请手动确认旧配置、unit 与服务状态。"
+        return 1
+    fi
+    return 0
 }
 
 finish_change() {
@@ -11678,8 +11774,10 @@ finish_change() {
         save_client_info || ok=0
     fi
     if [ "${ok}" -ne 1 ]; then
-        rollback_change
-        die "变更失败，已回滚旧配置。服务状态: singbox-lite=$(service_state ${UNIT_SINGBOX}) singbox-lite-nginx=$(service_state ${UNIT_NGINX}) singbox-lite-cloudflared=$(service_state ${UNIT_CLOUDFLARED})。用 journalctl -u singbox-lite -u singbox-lite-nginx -u singbox-lite-cloudflared 查看原因。"
+        if rollback_change; then
+            die "变更失败，已回滚旧配置。服务状态: singbox-lite=$(service_state ${UNIT_SINGBOX}) singbox-lite-nginx=$(service_state ${UNIT_NGINX}) singbox-lite-cloudflared=$(service_state ${UNIT_CLOUDFLARED})。用 journalctl -u singbox-lite -u singbox-lite-nginx -u singbox-lite-cloudflared 查看原因。"
+        fi
+        die "变更失败，回滚不完整（见上方逐项警告，请手动确认）。服务状态: singbox-lite=$(service_state ${UNIT_SINGBOX}) singbox-lite-nginx=$(service_state ${UNIT_NGINX}) singbox-lite-cloudflared=$(service_state ${UNIT_CLOUDFLARED})。用 journalctl -u singbox-lite -u singbox-lite-nginx -u singbox-lite-cloudflared 查看原因。"
     fi
     if [ "${1:-}" = "keep_backup" ]; then
         # 调用方还要做可能失败的收尾（如改域名删旧数据）：
@@ -11697,32 +11795,41 @@ snapshot_install_preexisting() {
     # logrotate/伪装站 index.html/etc 下文件），不误删预存。
     make_tmp
     INSTALL_BACKUP="${TMP_DIR}/install-backup"
-    rm -rf "${INSTALL_BACKUP}"
-    mkdir -p "${INSTALL_BACKUP}"
-    snapshot_managed_tree "${INSTALL_BACKUP}"
+    rm -rf "${INSTALL_BACKUP}" || die "清理旧安装快照失败，已停止（未做任何变更）。"
+    mkdir -p "${INSTALL_BACKUP}" || die "创建安装快照目录失败，已停止（未做任何变更）。"
+    if ! snapshot_managed_tree "${INSTALL_BACKUP}"; then
+        INSTALL_BACKUP=""
+        die "安装快照失败（磁盘空间/权限？），已停止，未做任何变更。"
+    fi
 }
 
 rollback_install() {
     warn "安装失败，正在清理本次安装写入的本机文件..."
+    local fail=0
     # Cloudflare 侧补偿：本次新建/改动的 DNS、规则、SSL 恢复原值
-    cf_journal_rollback || true
+    cf_journal_rollback || fail=1
     systemctl disable --now ${UNIT_SINGBOX} ${UNIT_NGINX} \
         ${UNIT_CLOUDFLARED} \
-        ${UNIT_DDNS_TIMER} ${UNIT_RENEW_TIMER} >/dev/null 2>&1 || true
-    remove_firewall_rules
+        ${UNIT_DDNS_TIMER} ${UNIT_RENEW_TIMER} >/dev/null 2>&1 \
+        || { warn "回滚停用服务失败，请手动确认服务状态。"; fail=1; }
+    remove_firewall_rules || fail=1
     # 证书不随回滚删除：备份到 /root 供重装复用，免重签撞限流。
     # 须在恢复 etc 快照前做（现证书可能正是本次新签的）。
     if [ -f "${CERT_PATH}" ] || [ -f "${CAMO_CERT_PATH}" ]; then
         # 逐对校验后备份：坏证书不覆盖已有好备份
-        [ -f "${CERT_PATH}" ] \
-            && backup_cert_pair "${CERT_PATH}" "${KEY_PATH}" cert.pem key.pem || true
-        [ -f "${CAMO_CERT_PATH}" ] \
-            && backup_cert_pair "${CAMO_CERT_PATH}" "${CAMO_KEY_PATH}" \
-                camo-cert.pem camo-key.pem || true
+        if [ -f "${CERT_PATH}" ]; then
+            backup_cert_pair "${CERT_PATH}" "${KEY_PATH}" cert.pem key.pem \
+                || { warn "证书备份失败，重装时可能需要重新签发。"; fail=1; }
+        fi
+        if [ -f "${CAMO_CERT_PATH}" ]; then
+            backup_cert_pair "${CAMO_CERT_PATH}" "${CAMO_KEY_PATH}" \
+                camo-cert.pem camo-key.pem \
+                || { warn "伪装站证书备份失败，重装时可能需要重新签发。"; fail=1; }
+        fi
     fi
     if [ -n "${INSTALL_BACKUP}" ] && [ -d "${INSTALL_BACKUP}" ]; then
         # 对称恢复：absent 只删本次新建，present 恢复预存原文件
-        restore_managed_tree "${INSTALL_BACKUP}"
+        restore_managed_tree "${INSTALL_BACKUP}" || fail=1
         INSTALL_BACKUP=""
     else
         # 无快照兜底（不应发生）：按标记删受管目录，失败不中断收尾
@@ -11730,14 +11837,21 @@ rollback_install() {
             "${UNIT_DIR}/${UNIT_CLOUDFLARED}" \
             "${UNIT_DIR}/${UNIT_DDNS}" "${UNIT_DIR}/${UNIT_DDNS_TIMER}" \
             "${UNIT_DIR}/${UNIT_RENEW}" "${UNIT_DIR}/${UNIT_RENEW_TIMER}" \
-            "${LOGROTATE_PATH}" "${SHORTCUT_PATH}"
-        remove_install_dirs || true
+            "${LOGROTATE_PATH}" "${SHORTCUT_PATH}" \
+            || { warn "回滚删除 unit/快捷命令失败，请手动检查。"; fail=1; }
+        remove_install_dirs || fail=1
     fi
-    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl daemon-reload >/dev/null 2>&1 \
+        || { warn "回滚时 systemctl daemon-reload 失败，请手动 systemctl daemon-reload 后确认。"; fail=1; }
     if [ "${CREATED_USER}" -eq 1 ] && id "${SERVICE_USER}" >/dev/null 2>&1; then
-        userdel "${SERVICE_USER}" >/dev/null 2>&1 || true
+        userdel "${SERVICE_USER}" >/dev/null 2>&1 \
+            || { warn "回滚删除本次新建服务用户 ${SERVICE_USER} 失败，请手动删除。"; fail=1; }
     fi
-    restore_system_nginx
+    restore_system_nginx || fail=1
+    if [ "${fail}" -ne 0 ]; then
+        warn "安装回滚不完整（见上方逐项警告），请手动确认残留文件、服务与 Cloudflare 侧状态。"
+        return 1
+    fi
     warn "本机已清理（预存同名文件已恢复原样）。Cloudflare DNS/Origin Rule/SSL 已按补偿日志恢复原值（失败项见上方警告，需手动确认）；已签证书计入 LE 限流无法撤销，证书文件已备份保留；apt 安装的软件包不卸载（见 README 回滚边界）。"
 }
 
@@ -11763,25 +11877,30 @@ rollback_update_singbox() {
     UPDATE_SINGBOX_NEW_CFG=""
     UPDATE_SINGBOX_OLD_CFG_BAK=""
     UPDATE_SINGBOX_OLD_BIN=""
+    local fail=0
     if [ "${armed}" -eq 1 ]; then
         warn "sing-box 更新中断/失败，正在恢复旧二进制与旧配置..."
         if [ -n "${old_bin}" ] && [ -f "${old_bin}" ]; then
             install -m 0755 "${old_bin}" "${BIN_PATH}" \
-                || warn "恢复旧 sing-box 二进制失败，请手动处理 ${BIN_PATH}。"
+                || { warn "恢复旧 sing-box 二进制失败，请手动处理 ${BIN_PATH}。"; fail=1; }
         fi
         if [ -n "${old_cfg_bak}" ] && [ -f "${old_cfg_bak}" ]; then
             mv "${old_cfg_bak}" "${CONFIG_PATH}" \
-                || warn "恢复旧配置失败，请手动处理 ${CONFIG_PATH}。"
+                || { warn "恢复旧配置失败，请手动处理 ${CONFIG_PATH}。"; fail=1; }
             chmod 600 "${CONFIG_PATH}" 2>/dev/null || true
             chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" \
                 2>/dev/null || true
         fi
-        [ -n "${new_cfg}" ] && rm -f "${new_cfg}"
+        [ -n "${new_cfg}" ] && { rm -f "${new_cfg}" || fail=1; }
         restart_service ${UNIT_SINGBOX} \
-            || warn "旧版 sing-box 服务重启失败，请手动 systemctl restart singbox-lite 并查看 journalctl -u singbox-lite。"
+            || { warn "旧版 sing-box 服务重启失败，请手动 systemctl restart singbox-lite 并查看 journalctl -u singbox-lite。"; fail=1; }
     else
-        [ -n "${new_cfg}" ] && rm -f "${new_cfg}"
-        [ -n "${old_cfg_bak}" ] && rm -f "${old_cfg_bak}"
+        [ -n "${new_cfg}" ] && { rm -f "${new_cfg}" || fail=1; }
+        [ -n "${old_cfg_bak}" ] && { rm -f "${old_cfg_bak}" || fail=1; }
+    fi
+    if [ "${fail}" -ne 0 ]; then
+        warn "sing-box 更新回滚不完整（见上方逐项警告），请手动确认旧二进制、配置与服务状态。"
+        return 1
     fi
     return 0
 }
@@ -12289,12 +12408,19 @@ backup_cert_pair() {
             return 0
         fi
     fi
-    ensure_managed_dir "${CERT_BACKUP_DIR}"
-    chmod 700 "${CERT_BACKUP_DIR}"
-    install -m 644 "${src_cert}" "${dst_cert}.tmp"
-    install -m 600 "${src_key}" "${dst_key}.tmp"
-    mv "${dst_cert}.tmp" "${dst_cert}"
-    mv "${dst_key}.tmp" "${dst_key}"
+    # 逐个检查：调用方在 || 上下文时 errexit 被抑制，
+    # install/mv 失败吞掉会报「已备份」实际备份残缺，
+    # 重装复用时才发现。失败清 tmp、保留旧备份原样。
+    ensure_managed_dir "${CERT_BACKUP_DIR}" || return 1
+    chmod 700 "${CERT_BACKUP_DIR}" || return 1
+    install -m 644 "${src_cert}" "${dst_cert}.tmp" \
+        || { rm -f "${dst_cert}.tmp"; return 1; }
+    install -m 600 "${src_key}" "${dst_key}.tmp" \
+        || { rm -f "${dst_cert}.tmp" "${dst_key}.tmp"; return 1; }
+    mv "${dst_cert}.tmp" "${dst_cert}" \
+        || { rm -f "${dst_cert}.tmp" "${dst_key}.tmp"; return 1; }
+    mv "${dst_key}.tmp" "${dst_key}" \
+        || { rm -f "${dst_key}.tmp"; return 1; }
     log "证书已备份到 ${dst_cert}（SAN: $(cert_sans "${src_cert}" | tr '\n' ',' | sed 's/,$//')，到期: $(cert_enddate "${src_cert}")）。"
     return 0
 }
@@ -12396,7 +12522,7 @@ cleanup_stale_acme_registrations() {
     done <<EOF_GROUPS
 ${groups}
 EOF_GROUPS
-    local dirs dir base domain conf le_domain le_alt reg_set
+    local dirs dir base domain conf le_domain le_alt reg_set fail=0
     local target_cert target_key belongs line c_first c_set c_cert c_key
     dirs="$(set +f; printf '%s\n' "${ACME_HOME}"/*_ecc)"
     while IFS= read -r dir; do
@@ -12436,13 +12562,14 @@ EOF_GROUPS
 ${current}
 EOF_CUR
         if [ "${belongs}" -eq 0 ]; then
-            # 无影响的内部动作，不打印提醒徒增担心。
-            rm -rf "${dir}"
+            # 删不掉的旧注册续期时会覆盖现证书，必须报失败
+            # 让调用方知道，不能静默留着。
+            rm -rf "${dir}" || { warn "清理旧 acme 注册 ${dir} 失败，续期可能覆盖现证书，请手动删除。"; fail=1; }
         fi
     done <<EOF_DIRS
 ${dirs}
 EOF_DIRS
-    return 0
+    [ "${fail}" -eq 0 ]
 }
 
 acme_conf_set() {
@@ -13366,14 +13493,17 @@ prompt_one_outbound() {
         case "${input}" in
             '{'*)
                 file="${TMP_DIR}/prompt-outbound-$$-${PROMPT_OB_SEQ}.json"
-                printf '%s\n' "${input}" > "${file}"
+                if ! printf '%s\n' "${input}" > "${file}"; then
+                    printf '写入临时文件失败，请重输（或回车跳过这条）。\n\n' >&2
+                    continue
+                fi
                 # 单行不完整时继续读到空行（多行粘贴）
                 if ! jq -e . "${file}" >/dev/null 2>&1; then
                     printf '继续粘贴 JSON（空行结束）:\n' >&2
                     local line
                     while IFS= read -r line; do
                         [ -n "${line}" ] || break
-                        printf '%s\n' "${line}" >> "${file}"
+                        printf '%s\n' "${line}" >> "${file}" || break
                     done
                 fi
                 ;;
@@ -18463,14 +18593,17 @@ cmd_update_cloudflared() {
     # logrotate（write_units 整套重写）+ 服务 enable/active
     # 状态，absent/present 对称。启动失败或中断（trap）时
     # rollback_update_cloudflared 同步恢复，不留新旧混搭。
-    local backup="${TMP_DIR}/cloudflared-update-backup" u
-    rm -rf "${backup}"
-    mkdir -p "${backup}/units"
-    snapshot_path "${backup}" cloudflared-bin "${CLOUDFLARED_BIN}"
+    local backup="${TMP_DIR}/cloudflared-update-backup" u snap_fail=0
+    rm -rf "${backup}" || snap_fail=1
+    mkdir -p "${backup}/units" || snap_fail=1
+    snapshot_path "${backup}" cloudflared-bin "${CLOUDFLARED_BIN}" || snap_fail=1
     for u in ${KNOWN_UNITS}; do
-        snapshot_path "${backup}/units" "${u}" "${UNIT_DIR}/${u}"
+        snapshot_path "${backup}/units" "${u}" "${UNIT_DIR}/${u}" || snap_fail=1
     done
-    snapshot_path "${backup}" logrotate "${LOGROTATE_PATH}"
+    snapshot_path "${backup}" logrotate "${LOGROTATE_PATH}" || snap_fail=1
+    if [ "${snap_fail}" -ne 0 ]; then
+        die "cloudflared 更新快照失败（磁盘空间/权限？），已停止，未替换旧二进制。"
+    fi
     UPDATE_CLOUDFLARED_BACKUP="${backup}"
     UPDATE_CLOUDFLARED_WAS_ENABLED="$(unit_state is-enabled ${UNIT_CLOUDFLARED} not-found)"
     UPDATE_CLOUDFLARED_WAS_ACTIVE="$(unit_state is-active ${UNIT_CLOUDFLARED} inactive)"
@@ -18911,10 +19044,11 @@ EOF_GROUPS
 }
 
 record_status() {
-    # $1 文件, $2 内容
-    mkdir -p "${ETC_DIR}"
-    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$2" > "$1"
-    chmod 600 "$1"
+    # $1 文件, $2 内容。写失败返回 1（状态文件是 doctor
+    # 判断 DDNS/续期健康度的依据，吞掉会留旧的「正常」）。
+    mkdir -p "${ETC_DIR}" || return 1
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$2" > "$1" || return 1
+    chmod 600 "$1" || return 1
 }
 
 refresh_config_for_public_ips() {
