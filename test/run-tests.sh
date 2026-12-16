@@ -3842,7 +3842,7 @@ fi
 
 # 24) outbound JSON 危险字段
 cat > "${TMP}/p2-danger.json" <<'EOF'
-{"type":"vless","server":"192.168.1.5","server_port":443,"uuid":"x",
+{"type":"vless","server":"192.168.1.5","server_port":443,"uuid":"123e4567-e89b-12d3-a456-426614174000",
  "detour":"direct","tls":{"enabled":true,"insecure":true,
  "certificate_path":"/etc/passwd"},"bogus_field":1}
 EOF
@@ -4136,9 +4136,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.8.19"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.8.19' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.8.19" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.8.20"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.8.20' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.8.20" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -4616,7 +4616,7 @@ CFG_WARP_ENABLED=0
 gen_credentials direct all
 write_singbox_config "${TMP}/golden-config.json"
 P1_CIDRS="$(jq -c '[.route.rules[] | select(.ip_cidr) | .ip_cidr][0]' "${TMP}/golden-config.json")"
-P1_CIDRS_WANT='["0.0.0.0/8","10.0.0.0/8","100.64.0.0/10","127.0.0.0/8","169.254.0.0/16","172.16.0.0/12","192.0.0.0/24","192.0.2.0/24","192.168.0.0/16","198.51.100.0/24","198.18.0.0/15","203.0.113.0/24","224.0.0.0/4","240.0.0.0/4","::/128","::1/128","64:ff9b::/96","64:ff9b:1::/48","100::/64","2001:db8::/32","fc00::/7","fe80::/10","ff00::/8","::ffff:0:0/104","::ffff:a00:0/104","::ffff:6440:0/106","::ffff:7f00:0/104","::ffff:a9fe:0/112","::ffff:ac10:0/108","::ffff:c000:0/120","::ffff:c000:200/120","::ffff:c0a8:0/112","::ffff:c612:0/111","::ffff:c633:6400/120","::ffff:cb00:7100/120","::ffff:e000:0/100","::ffff:f000:0/100","8.8.8.8/32","2001:4860:4860::8888/128"]'
+P1_CIDRS_WANT='["0.0.0.0/8","10.0.0.0/8","100.64.0.0/10","127.0.0.0/8","169.254.0.0/16","172.16.0.0/12","192.0.0.0/24","192.0.2.0/24","192.168.0.0/16","198.51.100.0/24","198.18.0.0/15","203.0.113.0/24","224.0.0.0/4","240.0.0.0/4","::/128","::1/128","64:ff9b::/96","64:ff9b:1::/48","100::/64","2001:db8::/32","fc00::/7","fe80::/10","ff00::/8","::ffff:0:0/104","::ffff:a00:0/104","::ffff:6440:0/106","::ffff:7f00:0/104","::ffff:a9fe:0/112","::ffff:ac10:0/108","::ffff:c000:0/120","::ffff:c000:200/120","::ffff:c0a8:0/112","::ffff:c612:0/111","::ffff:c633:6400/120","::ffff:cb00:7100/120","::ffff:e000:0/100","::ffff:f000:0/100","::/104","::a00:0/104","::6440:0/106","::7f00:0/104","::a9fe:0/112","::ac10:0/108","::c000:0/120","::c0a8:0/112","::e000:0/100","::f000:0/100","::ffff:0:0:0/104","::ffff:0:a00:0/104","::ffff:0:6440:0/106","::ffff:0:7f00:0/104","::ffff:0:a9fe:0/112","::ffff:0:ac10:0/108","::ffff:0:c000:0/120","::ffff:0:c0a8:0/112","::ffff:0:e000:0/100","::ffff:0:f000:0/100","2001::/32","2002:0::/24","2002:a00::/24","2002:6440::/26","2002:7f00::/24","2002:a9fe::/32","2002:ac10::/28","2002:c000::/40","2002:c0a8::/32","2002:e000::/20","2002:f000::/20","8.8.8.8/32","2001:4860:4860::8888/128"]'
 [ "${P1_CIDRS}" = "${P1_CIDRS_WANT}" ] \
     && ok "审查6 private_cidrs golden清单锁定" \
     || bad "审查6 private_cidrs: ${P1_CIDRS}"
@@ -8246,7 +8246,7 @@ else bad "v2.8.6 实际端口显示: summary=${V286_SUMMARY} status=${V286_STATU
 # README：精简后保留必备内容，新增抗封锁设计；
 # 正常说明默认随机/自定/存量不迁移/改端口重新导入，
 # 不写默认随机高位的原因解释
-if grep -q '当前版本 v2.8.19' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.20' "${SCRIPT_DIR}/README.md" \
     && grep -q 'AnyTLS 端口 TCP（默认随机 20000–59999）' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量 AnyTLS 端口不迁移' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量 AnyTLS 端口不迁移' "${SCRIPT_DIR}/README.md" \
@@ -8483,7 +8483,7 @@ CFG_CDN_DOMAIN="${V287_SAVED_CDN_DOMAIN}"
 CFG_CDN_ORIGIN_PORT="${V287_SAVED_CDN_ORIGIN}"
 CFG_FEATURES="reality,anytls,hy2,cdn,camo"; write_env_file
 # README 同步两项新功能且保持精简/抗封锁节不动
-if grep -q '当前版本 v2.8.19' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.20' "${SCRIPT_DIR}/README.md" \
     && grep -q '裸格式代理' "${SCRIPT_DIR}/README.md" \
     && grep -q 'IP:端口:用户:密码' "${SCRIPT_DIR}/README.md" \
     && grep -q '自动探测 socks5/http' "${SCRIPT_DIR}/README.md" \
@@ -9469,6 +9469,979 @@ if [ "${V2819_DELFAIL_OK}" = "1" ] \
     && grep -q 'tunnel 域名已更新为 tunxfinal.example.com' <<< "${V2819_DELFAIL_OUT}"; then
     ok "v2.8.19 删旧隧道失败警告手动删且不回滚新隧道"
 else bad "v2.8.19 删旧失败: ${V2819_DELFAIL_OUT}"; fi
+reset_cfg
+
+# ---- 审计批1（高优先1-5）----
+# 1) 粘贴 JSON 注入 curl 配置：server/handshake.server
+# 含换行等控制字符或非法主机字符，校验阶段拒绝（--yes
+# 也不放行）；curl 路径含控制字符直接拒绝且不调用 curl。
+printf '%s' '{"type":"socks","tag":"x","server":"203.0.113.1\noutput = \"/tmp/pwn\"","server_port":1080}' \
+    > "${TMP}/aud1-inj.json"
+if (ASSUME_YES=1 validate_outbound_json "${TMP}/aud1-inj.json") >/dev/null 2>&1; then
+    bad "审计1 server换行注入应拒绝"
+else ok "审计1 server换行注入curl配置拒绝"; fi
+printf '%s' '{"type":"shadowtls","tag":"x","server":"203.0.113.1","server_port":443,"password":"p","handshake":{"server":"a.example.com\noutput=\"/tmp/pwn\"","server_port":443}}' \
+    > "${TMP}/aud1-hs-inj.json"
+printf '%s' '{"type":"socks","tag":"x","server":"bad host.example.com","server_port":1080}' \
+    > "${TMP}/aud1-badhost.json"
+if (ASSUME_YES=1 validate_outbound_json "${TMP}/aud1-hs-inj.json") >/dev/null 2>&1 \
+    || (ASSUME_YES=1 validate_outbound_json "${TMP}/aud1-badhost.json") >/dev/null 2>&1; then
+    bad "审计1 handshake.server注入/非法主机应拒绝"
+else ok "审计1 handshake.server注入与非法主机字符拒绝"; fi
+printf '%s' '{"type":"socks","tag":"x","server":"relay.example.invalid.","server_port":1080}' \
+    > "${TMP}/aud1-ok.json"
+printf '%s' '{"type":"socks","tag":"x","server":"[2001:db8::1]","server_port":1080}' \
+    > "${TMP}/aud1-ok6.json"
+if (ASSUME_YES=1 validate_outbound_json "${TMP}/aud1-ok.json") >/dev/null 2>&1 \
+    && (ASSUME_YES=1 validate_outbound_json "${TMP}/aud1-ok6.json") >/dev/null 2>&1; then
+    ok "审计1 合法尾点域名与方括号IPv6 server通过"
+else bad "审计1 合法server误拒"; fi
+rm -f "${TMP}/aud1-curl-called"
+AUD1_ESC="$(curl_proxy_config_escape "$(printf 'a"b\\c\nd')")"
+if ( curl() { : > "${TMP}/aud1-curl-called"; printf '203.0.113.1'; }
+     curl_via_proxy_ip socks 203.0.113.1 1080 user \
+         "$(printf 'p\noutput=\"/tmp/pwn\"')" ) >/dev/null 2>&1; then
+    bad "审计1 curl密码换行应拒绝"
+elif [ -e "${TMP}/aud1-curl-called" ]; then
+    bad "审计1 curl控制字符不应调用curl"
+else
+    case "${AUD1_ESC}" in
+        *$'\n'*) bad "审计1 curl转义残留真实换行: ${AUD1_ESC}" ;;
+        *'\n'*) ok "审计1 curl含控制字符拒绝且转义无真实换行" ;;
+        *) bad "审计1 curl转义缺失: ${AUD1_ESC}" ;;
+    esac
+fi
+
+# 2) JSON server 私网绕过：尾点/方括号/%zone/单标签解析
+AUD1_DANGER_OK=1
+for AUD1_HOST in 'localhost.' 'foo.local.' 'metadata.google.internal.' \
+    'fe80::1%eth0' '127.0.0.1.' '[::1]'; do
+    jq -cn --arg s "${AUD1_HOST}" \
+        '{type:"socks",tag:"x",server:$s,server_port:1080}' \
+        > "${TMP}/aud1-danger.json"
+    [ -n "$(outbound_json_dangers "${TMP}/aud1-danger.json")" ] \
+        || AUD1_DANGER_OK=0
+done
+if [ "${AUD1_DANGER_OK}" -eq 1 ]; then
+    ok "审计2 尾点内网域名/尾点私网IP/%zone链路本地报危险"
+else bad "审计2 私网绕过形式漏报"; fi
+jq -cn '{type:"socks",tag:"x",server:"router",server_port:1080}' \
+    > "${TMP}/aud1-router.json"
+AUD1_ROUTER_PRIV="$(
+    getent() { printf '192.168.1.1 STREAM router\n'; }
+    outbound_json_dangers "${TMP}/aud1-router.json")"
+if [ -n "${AUD1_ROUTER_PRIV}" ]; then
+    ok "审计2 单标签router解析到私网报危险"
+else bad "审计2 单标签router私网漏报"; fi
+AUD1_ROUTER_PUB="$(
+    getent() { printf '203.0.113.9 STREAM router\n'; }
+    outbound_json_dangers "${TMP}/aud1-router.json")"
+if [ -z "${AUD1_ROUTER_PUB}" ]; then
+    ok "审计2 单标签解析公网不误报"
+else bad "审计2 单标签公网误报: ${AUD1_ROUTER_PUB}"; fi
+
+# 3) 菜单删协议 purge 失败被吞：逐文件收集错误处理完
+# 再返回；cmd_disable 检查并整体回滚（旧凭据不残留复活，
+# 功能未被删除）。
+AUD1_CRED="${TMP}/aud1-creds"; mkdir -p "${AUD1_CRED}"
+printf '{broken' > "${AUD1_CRED}/aaa.json"
+printf '{"uuid":"old-direct","bindings":"all"}\n' > "${AUD1_CRED}/direct.json"
+printf '{"uuid":"old-zzz","bindings":"reality,anytls"}\n' > "${AUD1_CRED}/zzz.json"
+( CREDENTIALS_DIR="${AUD1_CRED}"; purge_feature_credentials reality ) \
+    >/dev/null 2>&1
+AUD1_PURGE_RC=$?
+if [ "${AUD1_PURGE_RC}" -ne 0 ] \
+    && [ -z "$(jq -r .uuid "${AUD1_CRED}/direct.json")" ] \
+    && [ -z "$(jq -r .uuid "${AUD1_CRED}/zzz.json")" ] \
+    && [ "$(jq -r .bindings "${AUD1_CRED}/zzz.json")" = "anytls" ] \
+    && [ ! -e "${AUD1_CRED}/aaa.json.tmp" ] \
+    && [ ! -e "${AUD1_CRED}/direct.json.tmp" ]; then
+    ok "审计3 purge损坏文件收集错误且其余文件照常清理"
+else bad "审计3 purge收集错误: rc=${AUD1_PURGE_RC}"; fi
+reset_cfg
+CFG_FEATURES="reality,ss2022,camo"; CFG_ZONE="example.com"
+CFG_CAMO_ZONE="example.com"; CFG_CAMO_PREFIX="www"
+CFG_CAMO_DOMAIN="www.example.com"; CFG_REALITY_TARGET="www.debian.org"
+CFG_SS_PORT=34568; CFG_SS_SERVER_PSK="YXVkMXNlcnZlcnBzaw=="
+gen_credentials direct all
+AUD1_OLD_SS="$(cred_field direct ss_user_psk)"
+write_env_file
+printf '{broken' > "${CREDENTIALS_DIR}/aaa-corrupt.json"
+if ( systemctl() { return 0; }
+     ASSUME_YES=1 cmd_disable ss2022 ) >"${TMP}/aud1-disable.log" 2>&1; then
+    bad "审计3 凭据损坏时cmd_disable应失败回滚"
+else
+    read_env_file
+    if feature_enabled ss2022 \
+        && [ "$(cred_field direct ss_user_psk)" = "${AUD1_OLD_SS}" ] \
+        && [ -n "${AUD1_OLD_SS}" ] \
+        && grep -q '清理凭据失败' "${TMP}/aud1-disable.log" \
+        && grep -q '已回滚' "${TMP}/aud1-disable.log" \
+        && [ ! -e "${CREDENTIALS_DIR}/aaa-corrupt.json.tmp" ] \
+        && [ ! -e "${CREDENTIALS_DIR}/direct.json.tmp" ]; then
+        ok "审计3 cmd_disable purge失败回滚且旧凭据完整保留"
+    else bad "审计3 cmd_disable回滚: feat=${CFG_FEATURES} log=$(cat "${TMP}/aud1-disable.log")"; fi
+fi
+rm -f "${CREDENTIALS_DIR}/aaa-corrupt.json"
+reset_cfg
+
+# 4) env/nodes/凭据写失败不发布截断：生产者失败删 tmp
+# 返回 1，旧文件原样保留。
+AUD1_ENV_SUM="$(sha256sum "${ENV_PATH}" | awk '{print $1}')"
+if ( b64_encode() { printf 'partial'; return 1; }; write_env_file ) \
+        >/dev/null 2>&1; then
+    bad "审计4 write_env_file生产者失败应返回1"
+elif [ "$(sha256sum "${ENV_PATH}" | awk '{print $1}')" = "${AUD1_ENV_SUM}" ] \
+    && [ ! -e "${ENV_PATH}.tmp" ]; then
+    ok "审计4 write_env_file失败保留旧状态且无tmp残留"
+else bad "审计4 write_env_file失败发布截断"; fi
+printf 'old-nodes\n' > "${NODES_PATH}"
+if ( print_client_info() { printf 'partial'; return 1; }
+     save_client_info ) >/dev/null 2>&1; then
+    bad "审计4 save_client_info生产者失败应返回1"
+elif [ "$(cat "${NODES_PATH}")" = "old-nodes" ] \
+    && [ ! -e "${NODES_PATH}.tmp" ]; then
+    ok "审计4 save_client_info失败保留旧nodes且无tmp残留"
+else bad "审计4 save_client_info失败发布截断"; fi
+AUD1_CRED2="${TMP}/aud1-creds2"; mkdir -p "${AUD1_CRED2}"
+printf '{"uuid":"old-relay","bindings":"none"}\n' > "${AUD1_CRED2}/relay.json"
+if ( CREDENTIALS_DIR="${AUD1_CRED2}"
+     jq() { printf 'partial'; return 1; }
+     gen_credentials relay none ) >/dev/null 2>&1; then
+    bad "审计4 gen_credentials生产者失败应返回1"
+elif grep -q 'old-relay' "${AUD1_CRED2}/relay.json" \
+    && [ ! -e "${AUD1_CRED2}/relay.json.tmp" ]; then
+    ok "审计4 gen_credentials失败保留旧凭据且无tmp残留"
+else bad "审计4 gen_credentials失败发布截断"; fi
+if ( CREDENTIALS_DIR="${AUD1_CRED2}"
+     jq() { printf 'partial'; return 1; }
+     reset_credential_fields relay reality ) >/dev/null 2>&1; then
+    bad "审计4 reset_credential_fields生产者失败应返回1"
+elif grep -q 'old-relay' "${AUD1_CRED2}/relay.json" \
+    && [ ! -e "${AUD1_CRED2}/relay.json.tmp" ]; then
+    ok "审计4 reset_credential_fields失败保留旧凭据且无tmp残留"
+else bad "审计4 reset_credential_fields失败发布截断"; fi
+AUD1_WG_PRIV="$(openssl rand -base64 32 | tr -d '\n')"
+AUD1_WG_PEER="$(openssl rand -base64 32 | tr -d '\n')"
+jq -cn --arg priv "${AUD1_WG_PRIV}" --arg peer "${AUD1_WG_PEER}" \
+    '{mode:"free",private_key:$priv,peer_public_key:$peer,
+      endpoint_address:"engage.cloudflareclient.com",endpoint_port:2408,
+      addresses:["172.16.0.2/32"],reserved:[1,2,3],mtu:1280}' \
+    > "${TMP}/aud1-warp-src.json"
+printf 'old-warp-cred\n' > "${WARP_CRED_PATH}"
+if ( jq() {
+         if [ "$1" = "-c" ]; then printf 'partial'; return 1; fi
+         command jq "$@"
+     }
+     warp_write_cred "${TMP}/aud1-warp-src.json" ) >/dev/null 2>&1; then
+    bad "审计4 warp_write_cred生产者失败应返回1"
+elif [ "$(cat "${WARP_CRED_PATH}")" = "old-warp-cred" ] \
+    && [ ! -e "${WARP_CRED_PATH}.tmp" ]; then
+    ok "审计4 warp_write_cred失败保留旧凭据且无tmp残留"
+else bad "审计4 warp_write_cred失败发布截断"; fi
+
+# 5) config/nginx.conf 原子写：mktemp -> check -> mv，
+# 校验/生成失败旧配置原样保留、无 tmp 残留。
+printf 'old-config\n' > "${CONFIG_PATH}"
+printf '#!/bin/sh\nexit 1\n' > "${TMP}/aud1-bin-fail"
+chmod +x "${TMP}/aud1-bin-fail"
+if ( BIN_PATH="${TMP}/aud1-bin-fail"
+     write_singbox_config() { printf '{"new":true}\n' > "$1"; }
+     publish_singbox_config ) >/dev/null 2>&1; then
+    bad "审计5 sing-box check失败应拒绝发布"
+elif [ "$(cat "${CONFIG_PATH}")" = "old-config" ] \
+    && ! compgen -G "${ETC_DIR}/.config-publish.*" >/dev/null; then
+    ok "审计5 config校验失败保留旧配置且无tmp残留"
+else bad "审计5 config校验失败发布截断"; fi
+printf '#!/bin/sh\nexit 0\n' > "${TMP}/aud1-bin-ok"
+chmod +x "${TMP}/aud1-bin-ok"
+if ( BIN_PATH="${TMP}/aud1-bin-ok"
+     write_singbox_config() { printf '{"new":true}\n' > "$1"; }
+     publish_singbox_config ) >/dev/null 2>&1 \
+    && grep -q '"new":true' "${CONFIG_PATH}" \
+    && [ "$(stat -c '%a' "${CONFIG_PATH}")" = "600" ]; then
+    ok "审计5 config校验通过原子发布且权限600"
+else bad "审计5 config原子发布成功路径"; fi
+printf 'old-nginx\n' > "${NGINX_CONF}"
+if ( write_nginx_config() { printf 'partial' > "$1"; return 1; }
+     publish_nginx_config ) >/dev/null 2>&1; then
+    bad "审计5 nginx生成失败应拒绝发布"
+elif [ "$(cat "${NGINX_CONF}")" = "old-nginx" ] \
+    && ! compgen -G "${ETC_DIR}/.nginx-publish.*" >/dev/null; then
+    ok "审计5 nginx生成失败保留旧配置且无tmp残留"
+else bad "审计5 nginx生成失败发布截断"; fi
+if ( write_nginx_config() { printf 'this is not nginx;\n' > "$1"; }
+     publish_nginx_config ) >/dev/null 2>&1; then
+    bad "审计5 nginx -t失败应拒绝发布"
+elif [ "$(cat "${NGINX_CONF}")" = "old-nginx" ] \
+    && ! compgen -G "${ETC_DIR}/.nginx-publish.*" >/dev/null; then
+    ok "审计5 nginx校验失败保留旧配置且无tmp残留"
+else bad "审计5 nginx校验失败发布截断"; fi
+if ( write_nginx_config() {
+         printf 'error_log %s;\npid %s;\nevents { worker_connections 64; }\n' \
+             "${TMP}/aud1-nginx-error.log" "${TMP}/aud1-nginx.pid" > "$1"
+     }
+     publish_nginx_config ) >/dev/null 2>&1 \
+    && grep -q 'worker_connections' "${NGINX_CONF}" \
+    && [ "$(stat -c '%a' "${NGINX_CONF}")" = "644" ]; then
+    ok "审计5 nginx校验通过原子发布且权限644"
+else bad "审计5 nginx原子发布成功路径"; fi
+if grep -q 'publish_singbox_config' "${SCRIPT_DIR}/install.sh" \
+    && grep -q 'publish_nginx_config' "${SCRIPT_DIR}/install.sh" \
+    && ! grep -q 'write_singbox_config "${CONFIG_PATH}"' \
+        "${SCRIPT_DIR}/install.sh" \
+    && ! grep -q 'write_nginx_config "${NGINX_CONF}"' \
+        "${SCRIPT_DIR}/install.sh"; then
+    ok "审计5 finish/install均走原子发布不再原地覆写"
+else bad "审计5 仍有原地覆写配置路径"; fi
+reset_cfg
+
+# ---- 审计批2（中6-12）----
+# 6) base64 字段损坏：读严格校验报错、拒绝写回覆盖
+AUD2_ENV_BAK="${TMP}/aud2-env.bak"
+cp "${ENV_PATH}" "${AUD2_ENV_BAK}" 2>/dev/null || : > "${AUD2_ENV_BAK}"
+reset_cfg
+CFG_FEATURES="ss2022,camo"; CFG_ZONE="example.com"
+CFG_CAMO_ZONE="example.com"; CFG_CAMO_PREFIX="www"
+CFG_CAMO_DOMAIN="www.example.com"
+CFG_HY2_OBFS_PASSWORD="aud2-secret-value"
+write_env_file
+AUD2_GOOD_SUM="$(sha256sum "${ENV_PATH}" | awk '{print $1}')"
+read_env_file
+[ "${CFG_HY2_OBFS_PASSWORD}" = "aud2-secret-value" ] \
+    && ok "审计6 合法b64字段往返" || bad "审计6 合法b64往返"
+sed -i 's|^HY2_OBFS_PASSWORD_B64=.*|HY2_OBFS_PASSWORD_B64=!!!not-base64!!!|' \
+    "${ENV_PATH}"
+AUD2_CORRUPT_SUM="$(sha256sum "${ENV_PATH}" | awk '{print $1}')"
+if (read_env_file) >"${TMP}/aud2-read.log" 2>&1; then
+    bad "审计6 b64损坏读应报错"
+elif grep -q 'HY2_OBFS_PASSWORD_B64.*base64 已损坏' "${TMP}/aud2-read.log" \
+    && ! grep -q 'not-base64' "${TMP}/aud2-read.log"; then
+    ok "审计6 b64损坏读报错且不回显损坏值"
+else bad "审计6 b64损坏读: $(cat "${TMP}/aud2-read.log")"; fi
+if (read_env_file soft) >/dev/null 2>&1; then
+    bad "审计6 b64损坏soft读应返回1"
+else ok "审计6 b64损坏soft读返回1不die菜单"; fi
+if (read_env_file uninstall) >"${TMP}/aud2-uninst.log" 2>&1 \
+    && grep -q '卸载容错继续' "${TMP}/aud2-uninst.log"; then
+    ok "审计6 b64损坏卸载容错继续"
+else bad "审计6 卸载容错: $(cat "${TMP}/aud2-uninst.log")"; fi
+# 内存标记与磁盘扫描两条写回路径都拒绝，旧文件不变
+if (read_env_file uninstall >/dev/null 2>&1; write_env_file) \
+        >/dev/null 2>&1; then
+    bad "审计6 损坏后写回覆盖应拒绝"
+elif [ "$(sha256sum "${ENV_PATH}" | awk '{print $1}')" \
+        != "${AUD2_CORRUPT_SUM}" ]; then
+    bad "审计6 写回拒绝但文件已变"
+else ok "审计6 损坏标记拒绝写回且旧文件不变"; fi
+if (reset_cfg; write_env_file) >/dev/null 2>&1; then
+    bad "审计6 磁盘损坏b64写回覆盖应拒绝"
+elif [ "$(sha256sum "${ENV_PATH}" | awk '{print $1}')" \
+        = "${AUD2_CORRUPT_SUM}" ]; then
+    ok "审计6 磁盘扫描拒绝写回覆盖损坏状态"
+else bad "审计6 磁盘扫描写回文件已变"; fi
+cp "${AUD2_ENV_BAK}" "${ENV_PATH}"
+reset_cfg
+
+# 7) 裸格式危险确认前不真连探测：先validate后探测
+rm -f "${TMP}/aud2-probed"
+if ( DANGER_CONFIRMED_HASHES=" "; ASSUME_YES=0
+     outbound_probe_proxy_type() { : > "${TMP}/aud2-probed"; printf 'socks'; }
+     parse_outbound_link "192.168.1.1:1080:u:p" "${TMP}/aud2-bare.json" \
+         </dev/null ) >"${TMP}/aud2-bare.log" 2>&1; then
+    bad "审计7 裸格式私网未确认应拒绝"
+elif [ -e "${TMP}/aud2-probed" ]; then
+    bad "审计7 危险确认前已真连探测"
+elif grep -q '真连探测前须确认' "${TMP}/aud2-bare.log"; then
+    ok "审计7 裸格式私网确认前不探测"
+else bad "审计7 裸格式私网: $(cat "${TMP}/aud2-bare.log")"; fi
+AUD2_BARE_YES="$(
+    DANGER_CONFIRMED_HASHES=" "; ASSUME_YES=1
+    outbound_probe_proxy_type() { printf 'socks'; }
+    parse_outbound_link "192.168.1.1:1080:u:p" "${TMP}/aud2-bare.json" \
+        >/dev/null 2>&1 && printf 'parsed '
+    ASSUME_YES=0
+    validate_outbound_json "${TMP}/aud2-bare.json" </dev/null >/dev/null 2>&1 \
+        && printf 'validated'
+)"
+[ "${AUD2_BARE_YES}" = "parsed validated" ] \
+    && ok "审计7 裸格式--yes确认后探测且不重复确认" \
+    || bad "审计7 裸格式确认后: ${AUD2_BARE_YES}"
+
+# 8) UUID/method/Reality参数/headers校验
+AUD2_U="123e4567-e89b-12d3-a456-426614174000"
+if parse_outbound_link "vless://not-a-uuid@203.0.113.5:443?security=tls&sni=e.com" \
+        "${TMP}/aud2-x.json" >/dev/null 2>&1 \
+    || parse_outbound_link "tuic://bad:pw@203.0.113.9:443?sni=e.com" \
+        "${TMP}/aud2-x.json" >/dev/null 2>&1 \
+    || parse_outbound_link "ss://rc4-md5:pw@203.0.113.5:8388" \
+        "${TMP}/aud2-x.json" >/dev/null 2>&1; then
+    bad "审计8 坏uuid/ss method应拒绝"
+else ok "审计8 链接uuid与ss method白名单拒绝"; fi
+parse_outbound_link \
+    "vless://123E4567E89B12D3A456426614174000@203.0.113.5:443?security=tls&sni=e.com" \
+    "${TMP}/aud2-uuid.json" >/dev/null 2>&1 \
+    && [ "$(jq -r .uuid "${TMP}/aud2-uuid.json")" = "${AUD2_U}" ] \
+    && ok "审计8 UUID大写无连字符规范化" || bad "审计8 UUID规范化"
+if parse_outbound_link \
+        "vless://${AUD2_U}@203.0.113.5:443?security=reality&sni=e.com&pbk=short&sid=abcd" \
+        "${TMP}/aud2-x.json" >/dev/null 2>&1 \
+    || parse_outbound_link \
+        "vless://${AUD2_U}@203.0.113.5:443?security=reality&sni=e.com&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=xyz" \
+        "${TMP}/aud2-x.json" >/dev/null 2>&1 \
+    || parse_outbound_link \
+        "vless://${AUD2_U}@203.0.113.5:443?security=tls&sni=e.com&fp=bogusfp" \
+        "${TMP}/aud2-x.json" >/dev/null 2>&1; then
+    bad "审计8 坏pbk/sid/fp应拒绝"
+else ok "审计8 Reality pbk/sid与fp校验拒绝"; fi
+if parse_outbound_link \
+        "trojan://pw@203.0.113.7:443?sni=e.com&type=ws&path=%2Fws&host=e.com%0d%0aX-Evil:%201" \
+        "${TMP}/aud2-x.json" >/dev/null 2>&1; then
+    bad "审计8 headers CRLF应拒绝"
+else ok "审计8 链接host头CRLF注入拒绝"; fi
+printf '%s' '{"type":"vless","server":"203.0.113.1","server_port":443,"uuid":"123e4567-e89b-12d3-a456-426614174000","transport":{"type":"ws","headers":{"Host":"a.example.com\r\nX-Evil: 1"}}}' \
+    > "${TMP}/aud2-hdr.json"
+if (ASSUME_YES=1 validate_outbound_json "${TMP}/aud2-hdr.json") \
+        >/dev/null 2>&1; then
+    bad "审计8 JSON headers CRLF应拒绝"
+else ok "审计8 JSON headers CRLF拒绝"; fi
+
+# 9) vmess/ss旧式标准base64含/不截断（只剥?query）
+parse_outbound_link \
+    "vmess://eyJ2IjogIjIiLCAicHMiOiAiPz8/Vk0iLCAiYWRkIjogIjIwMy4wLjExMy42IiwgInBvcnQiOiAiNDQzIiwgImlkIjogIjEyM2U0NTY3LWU4OWItMTJkMy1hNDU2LTQyNjYxNDE3NDAwMCIsICJhaWQiOiAiMCIsICJuZXQiOiAidGNwIiwgInRscyI6ICJ0bHMiLCAic25pIjogImUuY29tIn0=" \
+    "${TMP}/aud2-vmess-slash.json" >/dev/null 2>&1 \
+    && [ "$(jq -r '.server + " " + .uuid' "${TMP}/aud2-vmess-slash.json")" \
+         = "203.0.113.6 ${AUD2_U}" ] \
+    && ok "审计9 vmess标准base64含斜杠不截断" \
+    || bad "审计9 vmess含斜杠解析"
+parse_outbound_link \
+    "ss://YWVzLTI1Ni1nY206Pz8/cHdAMjAzLjAuMTEzLjU6ODM4OA==#old" \
+    "${TMP}/aud2-ss-slash.json" >/dev/null 2>&1 \
+    && [ "$(jq -r '.method + " " + .server' "${TMP}/aud2-ss-slash.json")" \
+         = "aes-256-gcm 203.0.113.5" ] \
+    && ok "审计9 ss旧式标准base64含斜杠不截断" \
+    || bad "审计9 ss旧式含斜杠解析"
+if parse_outbound_link \
+        "ss://YWVzLTI1Ni1nY206Pz8/cHdAMjAzLjAuMTEzLjU6ODM4OA==?plugin=obfs-local" \
+        "${TMP}/aud2-x.json" >/dev/null 2>&1; then
+    bad "审计9 ss旧式query plugin应拒绝"
+else ok "审计9 ss旧式只剥query且plugin仍拒绝"; fi
+
+# 10) query键大小写/重复/未知关键参数
+parse_outbound_link \
+    "vless://${AUD2_U}@203.0.113.5:443?Security=REALITY&SNI=www.microsoft.com&FP=Chrome&PBK=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&SID=ABCD" \
+    "${TMP}/aud2-case.json" >/dev/null 2>&1 \
+    && [ "$(jq -r '.tls.server_name + " " + .tls.utls.fingerprint + " " + .tls.reality.short_id' \
+            "${TMP}/aud2-case.json")" = "www.microsoft.com chrome abcd" ] \
+    && ok "审计10 query键大小写不敏感" || bad "审计10 query大小写"
+if parse_outbound_link \
+        "trojan://pw@203.0.113.7:443?sni=a.example.com&SNI=b.example.com" \
+        "${TMP}/aud2-x.json" >/dev/null 2>&1 \
+    || parse_outbound_link \
+        "trojan://pw@203.0.113.7:443?sni=a.example.com&serverName=b.example.com" \
+        "${TMP}/aud2-x.json" >/dev/null 2>&1; then
+    bad "审计10 query重复/别名冲突应拒绝"
+else ok "审计10 query重复键与别名冲突拒绝"; fi
+AUD2_WARN_OUT="$(
+    parse_outbound_link \
+        "hysteria2://pw@203.0.113.8:443?sni=e.com&mport=20000-30000" \
+        "${TMP}/aud2-mport.json" 2>&1
+    parse_outbound_link \
+        "vless://${AUD2_U}@203.0.113.5:443?security=reality&sni=e.com&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&spx=%2Fpath" \
+        "${TMP}/aud2-spx.json" 2>&1
+)"
+if grep -q '参数 mport 本脚本不支持' <<< "${AUD2_WARN_OUT}" \
+    && grep -q '参数 spx 本脚本不支持' <<< "${AUD2_WARN_OUT}" \
+    && [ "$(jq -r .type "${TMP}/aud2-mport.json")" = "hysteria2" ]; then
+    ok "审计10 mport/spx未知关键参数明示警告不静默降级"
+else bad "审计10 mport/spx警告: ${AUD2_WARN_OUT}"; fi
+
+# 11) JSON必填字段与TLS必需性
+AUD2_JSON_OK=1
+for AUD2_BAD_JSON in \
+    '{"type":"trojan","server":"203.0.113.1","server_port":443,"password":"p"}' \
+    '{"type":"anytls","server":"203.0.113.1","server_port":443,"password":"p","tls":{"enabled":false}}' \
+    '{"type":"hysteria2","server":"203.0.113.1","server_port":443,"password":"p"}' \
+    '{"type":"tuic","server":"203.0.113.1","server_port":443,"password":"p","tls":{"enabled":true}}' \
+    '{"type":"tuic","server":"203.0.113.1","server_port":443,"uuid":"123e4567-e89b-12d3-a456-426614174000","password":"p"}' \
+    '{"type":"shadowtls","server":"203.0.113.1","server_port":443,"password":"p"}' \
+    '{"type":"ssh","server":"203.0.113.1","server_port":22}' \
+    '{"type":"shadowsocks","server":"203.0.113.1","server_port":8388,"method":"aes-128-ctr","password":"p"}'; do
+    printf '%s' "${AUD2_BAD_JSON}" > "${TMP}/aud2-bad.json"
+    (ASSUME_YES=1 validate_outbound_json "${TMP}/aud2-bad.json") \
+        >/dev/null 2>&1 && AUD2_JSON_OK=0
+done
+[ "${AUD2_JSON_OK}" -eq 1 ] \
+    && ok "审计11 trojan/anytls/hy2/tuic无tls及必填缺失拒绝" \
+    || bad "审计11 JSON必填/TLS必需性漏放"
+printf '%s' '{"type":"trojan","server":"203.0.113.1","server_port":443,"password":"p","tls":{"enabled":true,"server_name":"e.example.com"}}' \
+    > "${TMP}/aud2-good.json"
+(ASSUME_YES=1 validate_outbound_json "${TMP}/aud2-good.json") \
+        >/dev/null 2>&1 \
+    && ok "审计11 合法trojan带tls通过" || bad "审计11 合法trojan误拒"
+
+# 12) 危险字段误报/漏报
+printf '%s' '{"type":"hysteria2","server":"203.0.113.8","server_port":443,"password":"p","tls":{"enabled":true},"obfs":{"type":"gecko","password":"x","min_packet_size":512,"max_packet_size":1200},"tcp_multi_path":true,"transport":{"type":"ws","path":"/ws","headers":{"x_path":"/a","detour":"h"}}}' \
+    > "${TMP}/aud2-clean.json"
+[ -z "$(outbound_json_dangers "${TMP}/aud2-clean.json")" ] \
+    && ok "审计12 gecko/tcp_multi_path/headers x_path不误报" \
+    || bad "审计12 误报: $(outbound_json_dangers "${TMP}/aud2-clean.json")"
+printf '%s' '{"type":"trojan","server":"203.0.113.8","server_port":443,"password":"p","domain_strategy":"ipv4_only","tls":{"enabled":true,"disable_sni":true,"certificate_path":"/etc/passwd"},"multiplex":{"enabled":true,"brutal":{"enabled":true,"bogus":1}},"udp_over_tcp":{"enabled":true,"bogus2":1},"domain_resolver":{"server":"local","bogus3":1}}' \
+    > "${TMP}/aud2-danger.json"
+AUD2_DANGERS="$(outbound_json_dangers "${TMP}/aud2-danger.json")"
+if grep -q 'certificate_path' <<< "${AUD2_DANGERS}" \
+    && grep -q 'tls.disable_sni=true' <<< "${AUD2_DANGERS}" \
+    && grep -q 'domain_strategy=ipv4_only' <<< "${AUD2_DANGERS}" \
+    && grep -q 'multiplex.brutal.bogus' <<< "${AUD2_DANGERS}" \
+    && grep -q 'udp_over_tcp.bogus2' <<< "${AUD2_DANGERS}" \
+    && grep -q 'domain_resolver.bogus3' <<< "${AUD2_DANGERS}"; then
+    ok "审计12 嵌套未知/disable_sni/domain_strategy漏报补齐"
+else bad "审计12 漏报: ${AUD2_DANGERS}"; fi
+reset_cfg
+
+
+# ---- 审计批3（中低/低13-21）----
+# 13) 交互安装 --node-name-prefix 校验 + 21) 前缀长度上限
+if ( CLI_NODE_NAME_PREFIX_SET=1 CLI_NODE_NAME_PREFIX='bad prefix!' \
+        apply_cli_install_defaults ) >/dev/null 2>&1; then
+    bad "审计13 交互--node-name-prefix非法应拒绝"
+else ok "审计13 交互安装节点名前缀补校验"; fi
+if ( CLI_NODE_NAME_PREFIX_SET=1 CLI_NODE_NAME_PREFIX='HK-01' \
+        apply_cli_install_defaults \
+        && [ "${CFG_NODE_NAME_PREFIX}" = "HK-01" ] ) >/dev/null 2>&1; then
+    ok "审计13 合法交互前缀通过"
+else bad "审计13 合法前缀误拒"; fi
+AUD3_P32="$(printf 'A%.0s' $(seq 1 32))"
+AUD3_P33="$(printf 'A%.0s' $(seq 1 33))"
+if valid_node_name_prefix "${AUD3_P32}" \
+    && ! valid_node_name_prefix "${AUD3_P33}"; then
+    ok "审计21 节点名前缀32位上限"
+else bad "审计21 前缀长度上限"; fi
+
+# 14) 删出站清 .tmp + add 查孤儿凭据不复活
+reset_cfg
+CFG_FEATURES="reality,anytls,hy2,cdn,camo"
+CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.com"
+CFG_CAMO_PREFIX="www"; CFG_CAMO_DOMAIN="www.example.com"
+CFG_CDN_PREFIX="cdn"; CFG_CDN_DOMAIN="cdn.example.com"
+CFG_REALITY_TARGET="www.debian.org"; CFG_PUBLIC_IPV4="203.0.113.10"
+make_test_cert "${CERT_PATH}" "${KEY_PATH}" 365 www.example.com \
+    www.example.com,cdn.example.com
+cat > "${TMP}/fake-sing-box" <<'STUB'
+#!/bin/sh
+if [ "$1" = "generate" ] && [ "$2" = "uuid" ]; then
+    cat /proc/sys/kernel/random/uuid; exit 0
+fi
+exit 0
+STUB
+chmod +x "${TMP}/fake-sing-box"
+BIN_PATH="${TMP}/fake-sing-box"
+gen_credentials direct all
+write_env_file
+ASSUME_YES=1; CLI_BIND_SET=0; CLI_BIND_FEATURES=""
+printf '%s' '{"type":"socks","server":"198.51.100.20","server_port":1080,"version":"5"}' \
+    > "${TMP}/aud3-ob.json"
+( cmd_add_outbound aud3-relay "${TMP}/aud3-ob.json" none ) >/dev/null 2>&1
+printf 'stale' > "${OUTBOUNDS_DIR}/aud3-relay.json.tmp"
+printf 'stale' > "${CREDENTIALS_DIR}/aud3-relay.json.tmp"
+( cmd_remove_outbound aud3-relay ) >/dev/null 2>&1
+if [ ! -e "${OUTBOUNDS_DIR}/aud3-relay.json" ] \
+    && [ ! -e "${OUTBOUNDS_DIR}/aud3-relay.json.tmp" ] \
+    && [ ! -e "${CREDENTIALS_DIR}/aud3-relay.json" ] \
+    && [ ! -e "${CREDENTIALS_DIR}/aud3-relay.json.tmp" ]; then
+    ok "审计14 删出站清json与tmp"
+else bad "审计14 删出站tmp残留"; fi
+printf '%s' '{"uuid":"old-orphan-uuid","bindings":"reality"}' \
+    > "${CREDENTIALS_DIR}/aud3-orphan.json"
+AUD3_ORPHAN_OUT="$(cmd_add_outbound aud3-orphan "${TMP}/aud3-ob.json" none 2>&1)"
+if grep -q '孤儿凭据' <<< "${AUD3_ORPHAN_OUT}" \
+    && [ "$(cred_field aud3-orphan uuid)" != "old-orphan-uuid" ] \
+    && [ -z "$(outbound_bindings aud3-orphan)" ]; then
+    ok "审计14 add查孤儿凭据丢弃不复活旧uuid/绑定"
+else bad "审计14 孤儿凭据复活: $(cat "${CREDENTIALS_DIR}/aud3-orphan.json" 2>/dev/null)"; fi
+( cmd_remove_outbound aud3-orphan ) >/dev/null 2>&1
+reset_cfg
+
+# 15) 状态重复键/超大版本号 + 21) 状态 CRLF
+AUD3_ENV="${TMP}/aud3-env"
+printf 'STATE_VERSION=999999999999999999999999999999\nSCRIPT_VERSION=%s\nFEATURES=reality\n' \
+    "${SCRIPT_VERSION}" > "${AUD3_ENV}"
+if ( ENV_PATH="${AUD3_ENV}"; check_state_writable ) >/dev/null 2>&1; then
+    bad "审计15 超大STATE_VERSION应拒绝写入"
+else ok "审计15 超大版本号判定不溢出绕过"; fi
+printf 'STATE_VERSION=999\nSTATE_VERSION=2\nSCRIPT_VERSION=%s\nFEATURES=reality\n' \
+    "${SCRIPT_VERSION}" > "${AUD3_ENV}"
+AUD3_DUP_OUT="$( ( ENV_PATH="${AUD3_ENV}"; read_env_file; \
+    printf 'feat=%s sv=%s' "${CFG_FEATURES}" "$(state_file_value STATE_VERSION)" ) 2>&1 )"
+if grep -q '重复出现' <<< "${AUD3_DUP_OUT}" \
+    && grep -q 'feat=reality sv=2' <<< "${AUD3_DUP_OUT}" \
+    && ( ENV_PATH="${AUD3_ENV}"; check_state_writable ) >/dev/null 2>&1; then
+    ok "审计15 重复键后行胜出且警告、版本门口径一致"
+else bad "审计15 重复键: ${AUD3_DUP_OUT}"; fi
+printf 'STATE_VERSION=2\nSTATE_VERSION=999\nSCRIPT_VERSION=%s\nFEATURES=reality\n' \
+    "${SCRIPT_VERSION}" > "${AUD3_ENV}"
+if ( ENV_PATH="${AUD3_ENV}"; check_state_writable ) >/dev/null 2>&1; then
+    bad "审计15 重复键后行新版本应拒绝写入"
+else ok "审计15 重复键后行新版本拒绝写入"; fi
+printf 'STATE_VERSION=2\r\nSCRIPT_VERSION=%s\r\nFEATURES=reality\r\n' \
+    "${SCRIPT_VERSION}" > "${AUD3_ENV}"
+AUD3_CRLF="$( ( ENV_PATH="${AUD3_ENV}"; read_env_file; \
+    printf '[%s][%s]' "${CFG_FEATURES}" "${CFG_STATE_VERSION}" ) 2>&1 )"
+if [ "${AUD3_CRLF}" = "[reality][2]" ]; then
+    ok "审计21 状态CRLF行尾CR不进值"
+else bad "审计21 状态CRLF: ${AUD3_CRLF}"; fi
+printf 'STATE_VERSION=2\nSCRIPT_VERSION=%s\nFEATURES=reality\nSS_SERVER_PSK_B64=!!!bad!!!\nSS_SERVER_PSK_B64=%s\n' \
+    "${SCRIPT_VERSION}" "$(printf 'psk' | openssl base64 -A)" > "${AUD3_ENV}"
+if ( ENV_PATH="${AUD3_ENV}"; read_env_file \
+        && [ "${CFG_SS_SERVER_PSK}" = "psk" ] \
+        && write_env_file ) >/dev/null 2>&1; then
+    ok "审计15 b64重复键后行有效不误拦写回"
+else bad "审计15 b64重复键写回误拦"; fi
+reset_cfg
+
+# 16) yaml_dq_escape DEL/C1/U+FFFE/U+2028/非法UTF-8
+AUD3_YAML_ESC="$(yaml_dq_escape "$(printf 'a\x7fb\xc2\x85c\xe2\x80\xa8d\xef\xbf\xbee\xef\xbf\xbf')" 2>/dev/null)"
+if [ "${AUD3_YAML_ESC}" = 'a\u007fb\u0085c\u2028d\ufffee\uffff' ]; then
+    ok "审计16 yaml转义DEL/C1/2028/FFFE/FFFF"
+else bad "审计16 yaml转义: ${AUD3_YAML_ESC}"; fi
+AUD3_YAML_BAD="$(yaml_dq_escape "$(printf 'x\xffy')" 2>"${TMP}/aud3-yaml.err")"
+if [ "${AUD3_YAML_BAD}" = 'x\u00ffy' ] \
+    && grep -q '非法 UTF-8' "${TMP}/aud3-yaml.err"; then
+    ok "审计16/21 yaml非法UTF-8转义并警告"
+else bad "审计16 yaml非法UTF-8: ${AUD3_YAML_BAD}"; fi
+[ "$(yaml_dq_escape 'plain-1_2')" = 'plain-1_2' ] \
+    && ok "审计16 yaml普通值不变" || bad "审计16 yaml普通值改写"
+
+# 17) 生成路径信任磁盘状态
+AUD3_OB="${TMP}/aud3-outbounds"; AUD3_CR="${TMP}/aud3-creds"
+mkdir -p "${AUD3_OB}" "${AUD3_CR}"
+printf '%s' '{"type":"socks","tag":"reject","server":"198.51.100.1","server_port":1080}' \
+    > "${AUD3_OB}/reject.json"
+printf '%s' '{"type":"direct","tag":"direct"}' > "${AUD3_OB}/direct.json"
+printf '%s' '{"type":"socks","tag":"a b","server":"198.51.100.1","server_port":1080}' \
+    > "${AUD3_OB}/a b.json"
+AUD3_DISK_OUT="$( ( OUTBOUNDS_DIR="${AUD3_OB}"; CREDENTIALS_DIR="${AUD3_CR}"; \
+    validate_disk_outbounds ) 2>&1 )"
+AUD3_DISK_RC=$?
+if [ "${AUD3_DISK_RC}" -ne 0 ] \
+    && grep -q 'reject.json' <<< "${AUD3_DISK_OUT}" \
+    && grep -q 'direct.json' <<< "${AUD3_DISK_OUT}" \
+    && grep -q 'a b.json' <<< "${AUD3_DISK_OUT}"; then
+    ok "审计17 reject/direct/空格名出站文件明确报错不静默丢弃"
+else bad "审计17 磁盘状态: rc=${AUD3_DISK_RC} ${AUD3_DISK_OUT}"; fi
+rm -f "${AUD3_OB}/reject.json" "${AUD3_OB}/direct.json" "${AUD3_OB}/a b.json"
+printf '{broken' > "${AUD3_OB}/relay1.json"
+printf '%s' '{"type":"socks","tag":"other","server":"198.51.100.1","server_port":1080}' \
+    > "${AUD3_OB}/relay2.json"
+printf '%s' '{"uuid":"u1","bindings":"reality"}' > "${AUD3_CR}/ghost.json"
+AUD3_DISK_OUT="$( ( OUTBOUNDS_DIR="${AUD3_OB}"; CREDENTIALS_DIR="${AUD3_CR}"; \
+    CFG_FEATURES="reality"; validate_disk_outbounds ) 2>&1 )"
+AUD3_DISK_RC=$?
+if [ "${AUD3_DISK_RC}" -ne 0 ] \
+    && grep -q 'relay1.json 损坏' <<< "${AUD3_DISK_OUT}" \
+    && grep -q 'tag（other）与文件名不一致' <<< "${AUD3_DISK_OUT}" \
+    && grep -q 'ghost 绑定了协议但缺少出站文件' <<< "${AUD3_DISK_OUT}"; then
+    ok "审计17 出站损坏/tag不一致/绑定缺文件明确报错"
+else bad "审计17 损坏类: rc=${AUD3_DISK_RC} ${AUD3_DISK_OUT}"; fi
+rm -f "${AUD3_OB}/relay1.json" "${AUD3_CR}/ghost.json"
+printf '%s' '{"type":"socks","tag":"relay2","server":"198.51.100.1","server_port":1080}' \
+    > "${AUD3_OB}/relay2.json"
+if ( OUTBOUNDS_DIR="${AUD3_OB}"; CREDENTIALS_DIR="${AUD3_CR}"; \
+        CFG_FEATURES="reality"; validate_disk_outbounds ) >/dev/null 2>&1; then
+    ok "审计17 合法磁盘出站通过"
+else bad "审计17 合法出站误拒"; fi
+printf '%s' '{"type":"socks","tag":"reject","server":"198.51.100.1","server_port":1080}' \
+    > "${AUD3_OB}/reject.json"
+printf '%s' '{"uuid":"u-reject","bindings":"reality"}' > "${AUD3_CR}/reject.json"
+if ( OUTBOUNDS_DIR="${AUD3_OB}"; CREDENTIALS_DIR="${AUD3_CR}"; \
+        CFG_FEATURES="reality"; write_singbox_config "${TMP}/aud3-cfg.json" ) \
+        >/dev/null 2>&1; then
+    bad "审计17 write_singbox_config应拒绝reject.json重复tag"
+else ok "审计17 生成配置拒绝重复tag磁盘状态"; fi
+reset_cfg
+
+# 18) 保留名大小写与 sanitize 一致
+if ! validate_outbound_name Direct && ! validate_outbound_name REJECT \
+    && ! validate_outbound_name Proxy \
+    && [ "$(sanitize_outbound_name reject)" = "reject-relay" ] \
+    && [ "$(sanitize_outbound_name Reject)" = "Reject-relay" ] \
+    && [ "$(sanitize_outbound_name DIRECT)" = "DIRECT-relay" ]; then
+    ok "审计18 保留名大小写不敏感且sanitize含reject"
+else bad "审计18 保留名/sanitize不一致"; fi
+AUD3_SAN_ERR="$(sanitize_outbound_name "$(printf '%%ff%%fe')" 2>&1 >/dev/null)"
+case "${AUD3_SAN_ERR}" in
+    *'非法 UTF-8'*) ok "审计21 链接名非法UTF-8替换提示" ;;
+    *) bad "审计21 非法UTF-8无提示: ${AUD3_SAN_ERR}" ;;
+esac
+
+# 19) 路由私网异形 IPv6 与 is_private_ip 对齐
+if is_private_ip "::7f00:1" && is_private_ip "::ffff:0:7f00:1" \
+    && is_private_ip "2002:7f00::1" && is_private_ip "2001::1" \
+    && ! is_private_ip "2002:cb00:7100::1" \
+    && cidr_covers_private "::7f00:0/104" \
+    && cidr_covers_private "::ffff:0:7f00:0/104" \
+    && cidr_covers_private "2002:7f00::/24" \
+    && cidr_covers_private "2001::/32"; then
+    ok "审计19 compatible/SIIT/6to4/Teredo内嵌回环判私网"
+else bad "审计19 异形IPv6私网漏判"; fi
+reset_cfg; CFG_FEATURES="reality"; CFG_PORT=443
+CFG_REALITY_TARGET="www.debian.org"
+mkdir -p "${AUD3_OB}" "${AUD3_CR}"; ( set +f; rm -f "${AUD3_OB}"/*.json "${AUD3_CR}"/*.json )
+( OUTBOUNDS_DIR="${AUD3_OB}"; CREDENTIALS_DIR="${AUD3_CR}"; \
+  gen_credentials direct all; write_singbox_config "${TMP}/aud3-cfg.json" ) \
+    >/dev/null 2>&1
+if grep -q '"::7f00:0/104"' "${TMP}/aud3-cfg.json" \
+    && grep -q '"::ffff:0:7f00:0/104"' "${TMP}/aud3-cfg.json" \
+    && grep -q '"2002:7f00::/24"' "${TMP}/aud3-cfg.json" \
+    && grep -q '"2001::/32"' "${TMP}/aud3-cfg.json" \
+    && jq -e . "${TMP}/aud3-cfg.json" >/dev/null; then
+    ok "审计19 路由私网段含compatible/SIIT/6to4/Teredo"
+else bad "审计19 路由私网段缺失"; fi
+reset_cfg
+
+# 20) 密码特殊字符不静默改写
+AUD3_PW_OK=1
+for AUD3_LINK in \
+    'trojan://p%00ss@203.0.113.1:443?sni=e.example.com' \
+    'trojan://p#ss@203.0.113.1:443' \
+    'trojan://p?ss@203.0.113.1:443' \
+    'trojan://p/ss@203.0.113.1:443'; do
+    AUD3_PW_OUT="$(parse_outbound_link "${AUD3_LINK}" "${TMP}/aud3-pw.json" 2>&1)"
+    [ $? -ne 0 ] || AUD3_PW_OK=0
+    case "${AUD3_PW_OUT}" in
+        *'%00'*|*'未编码'*) ;;
+        *) AUD3_PW_OK=0 ;;
+    esac
+done
+[ "${AUD3_PW_OK}" -eq 1 ] \
+    && ok "审计20 %00/未编码#?/明确报错不静默截断" \
+    || bad "审计20 密码特殊字符静默改写"
+if parse_outbound_link 'trojan://p%23ss%3Fx%2Fy@203.0.113.1:443?sni=e.example.com' \
+        "${TMP}/aud3-pw.json" >/dev/null 2>&1 \
+    && [ "$(jq -r .password "${TMP}/aud3-pw.json")" = 'p#ss?x/y' ] \
+    && parse_outbound_link 'trojan://pw@203.0.113.1:443?sni=e.example.com#name@x' \
+        "${TMP}/aud3-pw.json" >/dev/null 2>&1; then
+    ok "审计20 百分号编码密码正确解码、名称含@不误拒"
+else bad "审计20 编码密码/名称误拒"; fi
+AUD3_BARE_OUT="$( ( outbound_probe_proxy_type() { printf 'socks'; }; \
+    parse_outbound_link '203.0.113.1:1080:user:p@ss' "${TMP}/aud3-bare.json" \
+    && jq -r '"\(.server) \(.server_port) \(.username) \(.password)"' \
+        "${TMP}/aud3-bare.json" ) 2>&1 )"
+if [ "${AUD3_BARE_OUT}" = "203.0.113.1 1080 user p@ss" ]; then
+    ok "审计20 裸格式冒号形式密码含@不误判"
+else bad "审计20 裸格式@误判: ${AUD3_BARE_OUT}"; fi
+
+# 21) print_client_info uuid/域名转义
+reset_cfg; CFG_FEATURES="reality"; CFG_PORT=443
+CFG_REALITY_TARGET='evil.example.com: injected'
+CFG_PUBLIC_IPV4="203.0.113.10"
+mkdir -p "${AUD3_OB}" "${AUD3_CR}"; ( set +f; rm -f "${AUD3_OB}"/*.json "${AUD3_CR}"/*.json )
+AUD3_INFO="$( ( OUTBOUNDS_DIR="${AUD3_OB}"; CREDENTIALS_DIR="${AUD3_CR}"; \
+    gen_credentials direct all; \
+    jq '.uuid = "bad\"uuid"' "${AUD3_CR}/direct.json" > "${AUD3_CR}/d.tmp" \
+        && mv "${AUD3_CR}/d.tmp" "${AUD3_CR}/direct.json"; \
+    print_client_info all ) 2>&1 )"
+if grep -q 'vless://bad%22uuid@' <<< "${AUD3_INFO}" \
+    && grep -q 'uuid: "bad\\"uuid"' <<< "${AUD3_INFO}" \
+    && grep -q 'servername: "evil.example.com: injected"' <<< "${AUD3_INFO}" \
+    && grep -q 'server: 203.0.113.10' <<< "${AUD3_INFO}"; then
+    ok "审计21 print_client_info uuid/域名转义且正常值格式不变"
+else bad "审计21 print转义: ${AUD3_INFO}"; fi
+reset_cfg
+
+# 21) SS_ALLOW_IP / gecko 参数校验
+reset_cfg; CFG_FEATURES="ss2022"; CFG_SS_PORT=34569
+CFG_SS_SERVER_PSK="YXVkM3NlcnZlcnBzaw=="; CFG_SS_ALLOW_IP='evil", "x": "1'
+mkdir -p "${AUD3_OB}" "${AUD3_CR}"; ( set +f; rm -f "${AUD3_OB}"/*.json "${AUD3_CR}"/*.json )
+AUD3_SS_OUT="$( ( OUTBOUNDS_DIR="${AUD3_OB}"; CREDENTIALS_DIR="${AUD3_CR}"; \
+    gen_credentials direct all; write_singbox_config "${TMP}/aud3-cfg.json" ) 2>&1 )"
+if [ $? -ne 0 ] && grep -q 'SS_ALLOW_IP 不合法' <<< "${AUD3_SS_OUT}"; then
+    ok "审计21 SS_ALLOW_IP非法停生成不注入JSON"
+else bad "审计21 SS_ALLOW_IP: ${AUD3_SS_OUT}"; fi
+reset_cfg; CFG_HY2_OBFS_TYPE="gecko"
+CFG_HY2_GECKO_MIN="99999999999999999999"; CFG_HY2_GECKO_MAX="99999999999999999999"
+ensure_hy2_obfs
+if [ "${CFG_HY2_GECKO_MIN}" -ge 128 ] \
+    && [ "${CFG_HY2_GECKO_MIN}" -lt "${CFG_HY2_GECKO_MAX}" ] \
+    && [ "${CFG_HY2_GECKO_MAX}" -le 1452 ] \
+    && ! anytls_padding_valid 'stop=99999999999999999999;0=1-2'; then
+    ok "审计21 gecko/padding超大参数判废重生成"
+else bad "审计21 gecko超大参数: ${CFG_HY2_GECKO_MIN}/${CFG_HY2_GECKO_MAX}"; fi
+reset_cfg
+
+# 21) 删 camo 清旧伪装页文件（外来文件保留）
+AUD3_WEB="${TMP}/aud3-web"; mkdir -p "${AUD3_WEB}/assets"
+for AUD3_F in index.html notice.html systems.html help.html 404.html \
+        login.html announcements.html favicon.svg robots.txt; do
+    printf 'old' > "${AUD3_WEB}/${AUD3_F}"
+done
+printf 'old' > "${AUD3_WEB}/assets/style.css"
+printf 'old' > "${AUD3_WEB}/assets/app.js"
+printf 'mine' > "${AUD3_WEB}/keep.txt"
+( WEB_ROOT="${AUD3_WEB}"; purge_feature_state camo ) >/dev/null 2>&1
+if [ ! -e "${AUD3_WEB}/index.html" ] && [ ! -e "${AUD3_WEB}/login.html" ] \
+    && [ ! -e "${AUD3_WEB}/assets/style.css" ] \
+    && [ -e "${AUD3_WEB}/keep.txt" ]; then
+    ok "审计21 删camo清旧伪装页且保留外来文件"
+else bad "审计21 camo旧页清理"; fi
+reset_cfg
+
+# ---- 审计批4（GPT三项）: systemd沙箱 / cloudflared更新事务 / 临时Token文件 ----
+# 1) sing-box unit 沙箱补强（CapabilityBoundingSet 与 Ambient 同限、
+#    AF 含 NETLINK 供接口监听/WG userspace、无 SystemCallFilter）
+reset_cfg; CFG_FEATURES="reality,tunnel,camo"
+write_units
+AUD4_SB_UNIT="${UNIT_DIR}/${UNIT_SINGBOX}"
+AUD4_CF_UNIT="${UNIT_DIR}/${UNIT_CLOUDFLARED}"
+if grep -qx 'AmbientCapabilities=CAP_NET_BIND_SERVICE' "${AUD4_SB_UNIT}" \
+    && grep -qx 'CapabilityBoundingSet=CAP_NET_BIND_SERVICE' "${AUD4_SB_UNIT}" \
+    && grep -qx 'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK' "${AUD4_SB_UNIT}" \
+    && grep -qx 'PrivateDevices=true' "${AUD4_SB_UNIT}" \
+    && grep -qx 'ProtectKernelTunables=true' "${AUD4_SB_UNIT}" \
+    && grep -qx 'ProtectKernelModules=true' "${AUD4_SB_UNIT}" \
+    && grep -qx 'ProtectControlGroups=true' "${AUD4_SB_UNIT}" \
+    && grep -qx 'RestrictNamespaces=true' "${AUD4_SB_UNIT}" \
+    && grep -qx 'RestrictSUIDSGID=true' "${AUD4_SB_UNIT}" \
+    && grep -qx 'LockPersonality=true' "${AUD4_SB_UNIT}" \
+    && grep -qx 'RestrictRealtime=true' "${AUD4_SB_UNIT}" \
+    && ! grep -q '^SystemCallFilter=' "${AUD4_SB_UNIT}"; then
+    ok "批4 sing-box unit沙箱补强且无SystemCallFilter"
+else bad "批4 sing-box unit沙箱"; cat "${AUD4_SB_UNIT}"; fi
+# 2) cloudflared unit 同理：能力集清空、AF 不含 NETLINK（存量已验证）
+if grep -qx 'CapabilityBoundingSet=' "${AUD4_CF_UNIT}" \
+    && grep -qx 'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX' "${AUD4_CF_UNIT}" \
+    && grep -qx 'RestrictNamespaces=true' "${AUD4_CF_UNIT}" \
+    && grep -qx 'RestrictSUIDSGID=true' "${AUD4_CF_UNIT}" \
+    && grep -qx 'LockPersonality=true' "${AUD4_CF_UNIT}" \
+    && grep -qx 'RestrictRealtime=true' "${AUD4_CF_UNIT}" \
+    && ! grep -q 'AmbientCapabilities' "${AUD4_CF_UNIT}" \
+    && ! grep -q '^SystemCallFilter=' "${AUD4_CF_UNIT}"; then
+    ok "批4 cloudflared unit沙箱补强且无SystemCallFilter"
+else bad "批4 cloudflared unit沙箱"; cat "${AUD4_CF_UNIT}"; fi
+# 3) repair 重写 units 才生效的路径 + REPAIR_SINCE 不抬
+if sed -n '/^cmd_repair()/,/^}/p' "${SCRIPT_DIR}/install.sh" \
+        | grep -q 'finish_change' \
+    && sed -n '/^finish_change()/,/^}/p' "${SCRIPT_DIR}/install.sh" \
+        | grep -q 'write_units' \
+    && sed -n '/^finish_change()/,/^}/p' "${SCRIPT_DIR}/install.sh" \
+        | grep -q 'daemon-reload' \
+    && grep -qx 'REPAIR_SINCE="2.8.7"' "${SCRIPT_DIR}/install.sh"; then
+    ok "批4 repair经finish_change重写units且REPAIR_SINCE保持2.8.7"
+else bad "批4 repair重写units路径"; fi
+reset_cfg
+
+# 4) cloudflared 更新事务：启动失败同步恢复旧二进制+旧units+
+#    logrotate，并按更新前服务状态恢复（disabled/inactive）
+mkdir -p "$(dirname "${CLOUDFLARED_BIN}")" "${UNIT_DIR}" \
+    "$(dirname "${LOGROTATE_PATH}")"
+printf 'OLD-BIN\n' > "${CLOUDFLARED_BIN}"; chmod +x "${CLOUDFLARED_BIN}"
+printf 'OLD-CF-UNIT\n' > "${AUD4_CF_UNIT}"
+printf 'OLD-SB-UNIT\n' > "${AUD4_SB_UNIT}"
+printf 'OLD-LOGROTATE\n' > "${LOGROTATE_PATH}"
+AUD4_SYSLOG="${TMP}/aud4-systemctl.log"; : > "${AUD4_SYSLOG}"
+AUD4_UPD_OUT="$(
+    require_installed() { :; }
+    cloudflared_current_version() { printf '2026.1.0'; }
+    download_cloudflared() {
+        printf 'NEW-BIN\n' > "$2"; DOWNLOADED_CLOUDFLARED_VERSION="2026.2.0"
+    }
+    systemctl() {
+        printf '%s\n' "$*" >> "${AUD4_SYSLOG}"
+        case "$1" in
+            is-enabled) printf 'disabled\n'; return 1 ;;
+            is-active) printf 'inactive\n'; return 1 ;;
+        esac
+        return 0
+    }
+    restart_service() { return 1; }
+    TMP_DIR=""; TMP_OWNER_PID=""
+    CFG_FEATURES="tunnel,camo" ASSUME_YES=1 \
+        UPD_CLOUDFLARED_LATEST="2026.2.0" cmd_update_cloudflared 2>&1
+)"
+AUD4_UPD_RC=$?
+if [ "${AUD4_UPD_RC}" -ne 0 ] \
+    && [ "$(cat "${CLOUDFLARED_BIN}")" = "OLD-BIN" ] \
+    && [ "$(cat "${AUD4_CF_UNIT}")" = "OLD-CF-UNIT" ] \
+    && [ "$(cat "${AUD4_SB_UNIT}")" = "OLD-SB-UNIT" ] \
+    && [ "$(cat "${LOGROTATE_PATH}")" = "OLD-LOGROTATE" ] \
+    && grep -qx 'daemon-reload' "${AUD4_SYSLOG}" \
+    && grep -qx "disable ${UNIT_CLOUDFLARED}" "${AUD4_SYSLOG}" \
+    && grep -qx "stop ${UNIT_CLOUDFLARED}" "${AUD4_SYSLOG}"; then
+    ok "批4 cloudflared更新失败恢复旧二进制+旧unit+原服务状态(disabled/inactive)"
+else
+    bad "批4 cloudflared事务回滚: rc=${AUD4_UPD_RC} bin=$(cat "${CLOUDFLARED_BIN}" 2>/dev/null) unit=$(cat "${AUD4_CF_UNIT}" 2>/dev/null) out=${AUD4_UPD_OUT}"; cat "${AUD4_SYSLOG}"
+fi
+# 5) 同事务 enabled/active：回滚恢复 enable 并重启旧版
+: > "${AUD4_SYSLOG}"
+AUD4_RESTART_COUNT="${TMP}/aud4-restart.count"; printf '0' > "${AUD4_RESTART_COUNT}"
+AUD4_UPD_OUT="$(
+    require_installed() { :; }
+    cloudflared_current_version() { printf '2026.1.0'; }
+    download_cloudflared() {
+        printf 'NEW-BIN\n' > "$2"; DOWNLOADED_CLOUDFLARED_VERSION="2026.2.0"
+    }
+    systemctl() {
+        printf '%s\n' "$*" >> "${AUD4_SYSLOG}"
+        case "$1" in
+            is-enabled) printf 'enabled\n' ;;
+            is-active) printf 'active\n' ;;
+        esac
+        return 0
+    }
+    restart_service() {
+        n="$(cat "${AUD4_RESTART_COUNT}")"; n=$((n + 1))
+        printf '%s' "${n}" > "${AUD4_RESTART_COUNT}"
+        [ "${n}" -ge 2 ]
+    }
+    TMP_DIR=""; TMP_OWNER_PID=""
+    CFG_FEATURES="tunnel,camo" ASSUME_YES=1 \
+        UPD_CLOUDFLARED_LATEST="2026.2.0" cmd_update_cloudflared 2>&1
+)"
+AUD4_UPD_RC=$?
+if [ "${AUD4_UPD_RC}" -ne 0 ] \
+    && [ "$(cat "${CLOUDFLARED_BIN}")" = "OLD-BIN" ] \
+    && [ "$(cat "${AUD4_CF_UNIT}")" = "OLD-CF-UNIT" ] \
+    && [ "$(cat "${AUD4_RESTART_COUNT}")" = "2" ] \
+    && grep -qx "enable ${UNIT_CLOUDFLARED}" "${AUD4_SYSLOG}"; then
+    ok "批4 cloudflared更新失败恢复enabled/active并重启旧版"
+else bad "批4 cloudflared事务enabled/active: rc=${AUD4_UPD_RC} restarts=$(cat "${AUD4_RESTART_COUNT}") out=${AUD4_UPD_OUT}"; fi
+# 6) 原本无二进制/unit（补装失败）：absent 对称删除本次新建
+rm -f "${CLOUDFLARED_BIN}" "${AUD4_CF_UNIT}"
+: > "${AUD4_SYSLOG}"
+AUD4_UPD_OUT="$(
+    require_installed() { :; }
+    cloudflared_current_version() { printf ''; }
+    download_cloudflared() {
+        printf 'NEW-BIN\n' > "$2"; DOWNLOADED_CLOUDFLARED_VERSION="2026.2.0"
+    }
+    systemctl() {
+        printf '%s\n' "$*" >> "${AUD4_SYSLOG}"
+        case "$1" in
+            is-enabled) printf 'not-found\n'; return 1 ;;
+            is-active) printf 'inactive\n'; return 1 ;;
+        esac
+        return 0
+    }
+    restart_service() { return 1; }
+    TMP_DIR=""; TMP_OWNER_PID=""
+    CFG_FEATURES="tunnel,camo" ASSUME_YES=1 \
+        UPD_CLOUDFLARED_LATEST="2026.2.0" cmd_update_cloudflared 2>&1
+)"
+AUD4_UPD_RC=$?
+if [ "${AUD4_UPD_RC}" -ne 0 ] \
+    && [ ! -e "${CLOUDFLARED_BIN}" ] \
+    && [ ! -e "${AUD4_CF_UNIT}" ] \
+    && grep -qx "disable ${UNIT_CLOUDFLARED}" "${AUD4_SYSLOG}" \
+    && grep -qx "stop ${UNIT_CLOUDFLARED}" "${AUD4_SYSLOG}"; then
+    ok "批4 cloudflared补装失败删本次新建二进制/unit"
+else bad "批4 cloudflared补装回滚: rc=${AUD4_UPD_RC} out=${AUD4_UPD_OUT}"; fi
+# trap 接入静态断言（中断走同一回滚）
+if sed -n '/^on_exit_trap()/,/^}/p' "${SCRIPT_DIR}/install.sh" \
+        | grep -q 'rollback_update_cloudflared'; then
+    ok "批4 cloudflared事务中断trap回滚接入"
+else bad "批4 cloudflared trap接入"; fi
+reset_cfg; CFG_FEATURES="reality,tunnel,camo"; write_units; reset_cfg
+
+# 7) 临时 Token 文件：独立 0700 目录 + 属主 pid 命名
+AUD4_TMPDIR="${TMP}/aud4-tmp"; mkdir -p "${AUD4_TMPDIR}"
+AUD4_SECRET_DIR="$(TMPDIR="${AUD4_TMPDIR}" make_secret_tmpdir)"
+if [ -d "${AUD4_SECRET_DIR}" ] \
+    && [ "$(stat -c '%a' "${AUD4_SECRET_DIR}")" = "700" ] \
+    && case "${AUD4_SECRET_DIR}" in
+           "${AUD4_TMPDIR}/singbox-lite-secret.$$."*) true ;;
+           *) false ;;
+       esac; then
+    ok "批4 secret临时目录0700且带属主pid"
+else bad "批4 secret临时目录: ${AUD4_SECRET_DIR}"; fi
+rm -rf "${AUD4_SECRET_DIR}"
+# 8) 启动清理：属主已死删、属主活着留、旧版裸文件超1小时删/新鲜留
+sleep 30 & AUD4_DEAD_PID=$!
+kill "${AUD4_DEAD_PID}" 2>/dev/null; wait "${AUD4_DEAD_PID}" 2>/dev/null
+mkdir -p "${AUD4_TMPDIR}/singbox-lite-secret.${AUD4_DEAD_PID}.AbC123" \
+         "${AUD4_TMPDIR}/singbox-lite-secret.$$.XyZ789"
+printf 'token' > "${AUD4_TMPDIR}/singbox-lite-secret.${AUD4_DEAD_PID}.AbC123/cf-curl.cfg"
+printf 'token' > "${AUD4_TMPDIR}/singbox-lite-cf.old123"
+printf 'token' > "${AUD4_TMPDIR}/singbox-lite-warpbody.fresh1"
+touch -d '2 hours ago' "${AUD4_TMPDIR}/singbox-lite-cf.old123"
+TMPDIR="${AUD4_TMPDIR}" cleanup_stale_secret_tmpdirs
+if [ ! -e "${AUD4_TMPDIR}/singbox-lite-secret.${AUD4_DEAD_PID}.AbC123" ] \
+    && [ -d "${AUD4_TMPDIR}/singbox-lite-secret.$$.XyZ789" ] \
+    && [ ! -e "${AUD4_TMPDIR}/singbox-lite-cf.old123" ] \
+    && [ -e "${AUD4_TMPDIR}/singbox-lite-warpbody.fresh1" ]; then
+    ok "批4 启动清理残留(死属主/旧裸文件删,活属主/新鲜留)"
+else bad "批4 启动清理残留"; ls -la "${AUD4_TMPDIR}"; fi
+rm -rf "${AUD4_TMPDIR}"
+# 9) cf_api_raw / WARP 注册走 secret 目录且用完不残留
+AUD4_TMPDIR2="${TMP}/aud4-tmp2"; mkdir -p "${AUD4_TMPDIR2}"
+CFG_TOKEN="test-token-""dummy"
+AUD4_CF_OUT="$(TMPDIR="${AUD4_TMPDIR2}" cf_api_raw GET "/zones" 2>&1)"; AUD4_CF_RC=$?
+if [ "${AUD4_CF_RC}" -eq 0 ] \
+    && [ -z "$(ls -A "${AUD4_TMPDIR2}")" ] \
+    && sed -n '/^cf_api_raw()/,/^}/p' "${SCRIPT_DIR}/install.sh" \
+        | grep -q 'make_secret_tmpdir' \
+    && ! sed -n '/^cf_api_raw()/,/^}/p' "${SCRIPT_DIR}/install.sh" \
+        | grep -q 'mktemp.*singbox-lite-cf' \
+    && sed -n '/^warp_register_api_once()/,/^}/p' "${SCRIPT_DIR}/install.sh" \
+        | grep -q 'make_secret_tmpdir' \
+    && ! sed -n '/^warp_register_api_once()/,/^}/p' "${SCRIPT_DIR}/install.sh" \
+        | grep -q 'mktemp.*singbox-lite-warp'; then
+    ok "批4 cf/WARP curl配置进0700目录且不残留"
+else bad "批4 cf/WARP secret目录 rc=${AUD4_CF_RC} out=${AUD4_CF_OUT}"; ls -la "${AUD4_TMPDIR2}"; fi
+rm -rf "${AUD4_TMPDIR2}"
+# 10) main 启动清理接线
+if sed -n '/^main()/,/^}/p' "${SCRIPT_DIR}/install.sh" \
+        | grep -q 'cleanup_stale_secret_tmpdirs'; then
+    ok "批4 main启动清理残留接线"
+else bad "批4 main启动清理接线"; fi
+reset_cfg
+
+# 11) 多级菜单取消回上一级：出站管理五子选择（添加/编辑/删除/
+#     改绑定/改名）取消回出站管理菜单，不跳修改菜单；
+#     出站管理选 0 才回修改菜单（菜单出现次数断言）
+reset_cfg; CFG_FEATURES="reality,hy2,camo"; CFG_PORT=443
+write_env_file; write_units
+mkdir -p "${OUTBOUNDS_DIR}" "${CREDENTIALS_DIR}" "$(dirname "${BIN_PATH}")"
+[ -x "${BIN_PATH}" ] || { printf '#!/bin/sh\nexit 0\n' > "${BIN_PATH}"; chmod +x "${BIN_PATH}"; }
+printf '{"type":"socks","server":"203.0.113.1","server_port":1080}\n' \
+    > "${OUTBOUNDS_DIR}/relay-menu.json"
+printf '{"bindings":""}\n' > "${CREDENTIALS_DIR}/relay-menu.json"
+AUD4_MENU_OK=1
+for AUD4_SUB in 1 2 3 4 5; do
+    AUD4_MENU_OUT="$(printf '2\n%s\n0\n0\n0\n' "${AUD4_SUB}" \
+        | menu_modify 2>&1)"
+    [ "$(grep -c '2) 编辑出站' <<< "${AUD4_MENU_OUT}")" -eq 2 ] \
+        || AUD4_MENU_OK=0
+    [ "$(grep -c '2) 出站管理' <<< "${AUD4_MENU_OUT}")" -eq 2 ] \
+        || AUD4_MENU_OK=0
+done
+[ "${AUD4_MENU_OK}" -eq 1 ] \
+    && ok "批4 出站管理五子选择取消回出站菜单不跳级" \
+    || bad "批4 出站菜单取消跳级: ${AUD4_MENU_OUT}"
+rm -f "${OUTBOUNDS_DIR}/relay-menu.json" "${CREDENTIALS_DIR}/relay-menu.json"
+# 12) 其他多级菜单同类：增删协议/端口/CDN/域名子输入取消回子菜单，
+#     重置/Hy2 子菜单选 0 回修改菜单，日志行数取消回日志菜单
+AUD4_MENU2_OK=1
+AUD4_M="$(printf '1\n1\n0\n0\n0\n' | menu_modify 2>&1)"
+[ "$(grep -c '1) 增加协议' <<< "${AUD4_M}")" -eq 2 ] || AUD4_MENU2_OK=0
+AUD4_M="$(printf '3\n1\n0\n0\n0\n' | menu_modify 2>&1)"
+[ "$(grep -c '1) 改主端口' <<< "${AUD4_M}")" -eq 2 ] || AUD4_MENU2_OK=0
+AUD4_M="$(printf '4\n1\n0\n0\n0\n' | menu_modify 2>&1)"
+[ "$(grep -c '1) 改回源端口' <<< "${AUD4_M}")" -eq 2 ] || AUD4_MENU2_OK=0
+AUD4_M="$(printf '6\n1\n0\n0\n0\n' | menu_modify 2>&1)"
+[ "$(grep -c '改哪个？' <<< "${AUD4_M}")" -eq 2 ] || AUD4_MENU2_OK=0
+AUD4_M="$(printf '8\n0\n0\n' | menu_modify 2>&1)"
+[ "$(grep -c '重置凭据（只换凭据' <<< "${AUD4_M}")" -eq 1 ] \
+    && [ "$(grep -c '8) 重置凭据' <<< "${AUD4_M}")" -eq 2 ] \
+    || AUD4_MENU2_OK=0
+AUD4_M="$(printf '11\n0\n0\n' | menu_modify 2>&1)"
+[ "$(grep -c 'Hy2 混淆类型（当前' <<< "${AUD4_M}")" -eq 1 ] \
+    && [ "$(grep -c '11) Hy2 混淆' <<< "${AUD4_M}")" -eq 2 ] \
+    || AUD4_MENU2_OK=0
+AUD4_M="$(printf '1\n0\n0\n' | menu_logs 2>&1)"
+[ "$(grep -c '查看日志:' <<< "${AUD4_M}")" -eq 2 ] || AUD4_MENU2_OK=0
+[ "${AUD4_MENU2_OK}" -eq 1 ] \
+    && ok "批4 其他子菜单取消回上一级不跳级" \
+    || bad "批4 其他子菜单取消跳级: ${AUD4_M}"
 reset_cfg
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
