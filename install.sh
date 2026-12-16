@@ -41,7 +41,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.8.16"
+SCRIPT_VERSION="2.8.17"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -1498,6 +1498,21 @@ invalid_input() {
 # 非 tty 只打开始/完成两行静态日志。进度走 /dev/tty（无则
 # stderr），不污染 stdout 命令替换捕获。嵌套调用只跑命令。
 PROGRESS_ACTIVE=0
+PROGRESS_SPINNER_PID=""
+PROGRESS_OUT=""
+progress_stop() {
+    # 停 spinner 并清行/恢复光标。die 在菜单子 shell 里 exit
+    # 时 with_progress 尾部清理跑不到，on_exit_trap 调这里
+    # 收尾；无 spinner 时无操作。
+    [ -n "${PROGRESS_SPINNER_PID}" ] || return 0
+    kill "${PROGRESS_SPINNER_PID}" 2>/dev/null || true
+    wait "${PROGRESS_SPINNER_PID}" 2>/dev/null || true
+    PROGRESS_SPINNER_PID=""
+    [ -n "${PROGRESS_OUT}" ] \
+        && printf '\r\033[K\033[?25h' >"${PROGRESS_OUT}" 2>/dev/null
+    PROGRESS_OUT=""
+    return 0
+}
 progress_available() {
     [ "${SINGBOX_LITE_NO_PROGRESS:-0}" != "1" ] \
         && [ -t 2 ] && [ "${TERM:-}" != "dumb" ]
@@ -1524,6 +1539,11 @@ with_progress() {
     fi
     local out=/dev/stderr
     [ -w /dev/tty ] && out=/dev/tty
+    # spinner 存活判断看启动它的 shell（BASHPID），不能用 $$：
+    # $$ 在子 shell 里仍是主进程，菜单子 shell 被 die 退出后
+    # spinner 会成孤儿继续刷屏（v2.8.17 修复增 Tunnel 失败
+    # 回菜单后运行中残留）。
+    local owner="${BASHPID}"
     local delay="${SINGBOX_LITE_PROGRESS_DELAY:-2}"
     # 显示延迟可细到 0.1 秒（内部 API 等待用 0.3 秒：一串
     # 单个 <2 秒的请求总时长很长，若每个请求都等 2 秒才
@@ -1536,14 +1556,14 @@ with_progress() {
         # 不拖慢短操作。
         local waited=0
         while [ "${waited}" -lt "${delay_tenths}" ]; do
-            kill -0 $$ 2>/dev/null || exit 0
+            kill -0 "${owner}" 2>/dev/null || exit 0
             sleep 0.1
             waited=$((waited + 1))
         done
         printf '\033[?25l' >"${out}" 2>/dev/null
         local frames=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
         local i=0
-        while kill -0 $$ 2>/dev/null; do
+        while kill -0 "${owner}" 2>/dev/null; do
             printf '\r\033[K%s 运行中：%s… %ss' "${frames[$((i % 10))]}" \
                 "${label}" "$((SECONDS - start))" >"${out}" 2>/dev/null
             i=$((i + 1))
@@ -1551,14 +1571,13 @@ with_progress() {
         done
         printf '\r\033[K\033[?25h' >"${out}" 2>/dev/null
     ) &
-    local spinner_pid=$!
+    PROGRESS_SPINNER_PID=$!
+    PROGRESS_OUT="${out}"
     PROGRESS_ACTIVE=1
     "$@" || rc=$?
     PROGRESS_ACTIVE=0
-    kill "${spinner_pid}" 2>/dev/null || true
-    wait "${spinner_pid}" 2>/dev/null || true
+    progress_stop
     elapsed=$((SECONDS - start))
-    printf '\r\033[K\033[?25h' >"${out}" 2>/dev/null
     # 短操作（未到延迟）不打完成行，避免闪一下又一行噪音。
     if [ "${elapsed}" -ge "${delay}" ]; then
         if [ "${rc}" -eq 0 ]; then
@@ -6392,9 +6411,14 @@ _cf_ensure_tunnel_inner() {
     ensure_tunnel_name
     [ -n "${CFG_TUNNEL_ZONE_ID}" ] \
         || CFG_TUNNEL_ZONE_ID="$(cf_zone_id_for "${CFG_TUNNEL_ZONE}")"
+    # account id 每次现取比对：存量值可能来自旧 Token/旧 zone
+    # （换 Token 后增 Tunnel、选了与探针时不同的主域名），
+    # 拿旧 account id + 新 Token 建隧道必报 10000（v2.8.17）。
+    local fresh_account=""
+    fresh_account="$(cf_account_id_for_zone "${CFG_TUNNEL_ZONE}" || true)"
+    [ -n "${fresh_account}" ] && CFG_CF_ACCOUNT_ID="${fresh_account}"
     if [ -z "${CFG_CF_ACCOUNT_ID}" ]; then
-        CFG_CF_ACCOUNT_ID="$(cf_account_id_for_zone "${CFG_TUNNEL_ZONE}")" \
-            || die "查不到 Tunnel 主域名 ${CFG_TUNNEL_ZONE} 所属 Cloudflare 账户，无法建隧道。检查 Token 的 Account 权限（Cloudflare Tunnel Edit 须包含该账户）。"
+        die "查不到 Tunnel 主域名 ${CFG_TUNNEL_ZONE} 所属 Cloudflare 账户，无法建隧道。检查 Token 的 Account 权限（Cloudflare Tunnel Edit 须包含该账户）。"
     fi
     if ! cf_probe_tunnel "${CFG_CF_ACCOUNT_ID}"; then
         die "Tunnel 权限不足，缺: ${CF_MISSING_PERMISSIONS}。请给 Token 补上该权限后重试。"
@@ -6422,7 +6446,7 @@ _cf_ensure_tunnel_inner() {
             body="$(jq -cn --arg n "${CFG_TUNNEL_NAME}" \
                 '{name:$n,config_src:"cloudflare"}')"
             if ! resp="$(cf_api_raw POST "/accounts/${CFG_CF_ACCOUNT_ID}/cfd_tunnel" "${body}")"; then
-                die "创建 Cloudflare Tunnel 失败 (HTTP ${CF_HTTP_CODE}): $(cf_error_text "${resp}")。检查 Token 是否有 Account Cloudflare Tunnel Edit 权限。"
+                die "创建 Cloudflare Tunnel 失败 (HTTP ${CF_HTTP_CODE}): $(cf_error_text "${resp}")。排查：Token 权限须为 Account Cloudflare Tunnel Edit（不是 Read），且 Account Resources 须包含主域名 ${CFG_TUNNEL_ZONE} 所属账户；刚换过 Token 的话确认新 Token 的账户范围覆盖该账户。"
             fi
             CFG_TUNNEL_ID="$(printf '%s' "${resp}" | jq -r '.result.id // empty')"
             token="$(printf '%s' "${resp}" | jq -r '.result.token // empty')"
@@ -10329,6 +10353,8 @@ on_exit_trap() {
         esac
     fi
     TRAP_RUNNING=1
+    # 先停进度 spinner 清行，避免回滚输出与运行中行交错/残留
+    progress_stop
     # sing-box 更新事务优先收尾（旧二进制备份在 TMP_DIR，
     # 必须在 cleanup_tmp 之前恢复/清理临时配置）
     if [ "${UPDATE_SINGBOX_SWAP_ARMED}" -eq 1 ] \
@@ -14845,6 +14871,14 @@ cmd_enable() {
                 CFG_TUNNEL_ZONE="$(choose_zone "Tunnel " "${CFG_TUNNEL_ZONE:-${CFG_CAMO_ZONE:-${CFG_ZONE}}}")" \
                     || return 1
                 CFG_TUNNEL_ZONE_ID="$(cf_zone_id_for "${CFG_TUNNEL_ZONE}")"
+                # ensure_cf_for_feature 的探针在选主域名之前，
+                # 选的 zone 变了 account id 必须现取重探，否则
+                # 旧 account 建隧道报 10000（v2.8.17）。
+                CFG_CF_ACCOUNT_ID="$(cf_account_id_for_zone "${CFG_TUNNEL_ZONE}" || true)"
+                if [ -z "${CFG_CF_ACCOUNT_ID}" ] \
+                    || ! cf_probe_tunnel "${CFG_CF_ACCOUNT_ID}"; then
+                    die "Tunnel 权限不足，缺: ${CF_MISSING_PERMISSIONS:-Account Cloudflare Tunnel Edit}。请给 Token 补上该权限后重试。"
+                fi
                 CFG_TUNNEL_PREFIX="$(prompt_tunnel_prefix "${CFG_TUNNEL_ZONE}")" \
                     || return 1
                 prompt_tunnel_name || return 1
@@ -15486,6 +15520,11 @@ cmd_set_token() {
                 die "新 Token Tunnel 权限不足，缺: ${missing3}。旧 Token 保留未换。"
             fi
             CFG_CF_ACCOUNT_ID="${t_account}"
+        else
+            # Tunnel 未启用时存量 account id 是旧 Token/旧 zone
+            # 残留，换 Token 后必须清掉，增 Tunnel 时现取，
+            # 否则旧 account + 新 Token 建隧道报 10000。
+            CFG_CF_ACCOUNT_ID=""
         fi
         # 分主域名时伪装 zone 也要探，不能换完才发现伪装域名没权限
         if separate_camo_zone; then
@@ -15497,6 +15536,9 @@ cmd_set_token() {
             fi
         fi
     fi
+    # Tunnel 未启用时清存量 account id（needs_cf 为假也清），
+    # 增 Tunnel 时现取，避免旧 account + 新 Token 报 10000。
+    feature_enabled tunnel || CFG_CF_ACCOUNT_ID=""
     if ! confirm "新 Token 验证通过（主域名 ${CFG_ZONE}$(separate_camo_zone && printf '、伪装主域名 %s' "${CFG_CAMO_ZONE}")权限均已探），确认替换？"; then
         CFG_TOKEN="${old_token}"
         return 1

@@ -4136,9 +4136,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.8.16"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.8.16' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.8.16" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.8.17"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.8.17' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.8.17" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -8245,7 +8245,7 @@ else bad "v2.8.6 实际端口显示: summary=${V286_SUMMARY} status=${V286_STATU
 # README：精简后保留必备内容，新增抗封锁设计；
 # 正常说明默认随机/自定/存量不迁移/改端口重新导入，
 # 不写默认随机高位的原因解释
-if grep -q '当前版本 v2.8.16' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.17' "${SCRIPT_DIR}/README.md" \
     && grep -q 'AnyTLS 端口 TCP（默认随机 20000–59999）' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量 AnyTLS 端口不迁移' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量 AnyTLS 端口不迁移' "${SCRIPT_DIR}/README.md" \
@@ -8482,7 +8482,7 @@ CFG_CDN_DOMAIN="${V287_SAVED_CDN_DOMAIN}"
 CFG_CDN_ORIGIN_PORT="${V287_SAVED_CDN_ORIGIN}"
 CFG_FEATURES="reality,anytls,hy2,cdn,camo"; write_env_file
 # README 同步两项新功能且保持精简/抗封锁节不动
-if grep -q '当前版本 v2.8.16' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.17' "${SCRIPT_DIR}/README.md" \
     && grep -q '裸格式代理' "${SCRIPT_DIR}/README.md" \
     && grep -q 'IP:端口:用户:密码' "${SCRIPT_DIR}/README.md" \
     && grep -q '自动探测 socks5/http' "${SCRIPT_DIR}/README.md" \
@@ -8648,6 +8648,21 @@ case "$1" in
         printf 'RESULT:DONE\n' ;;
     progressapi)
         with_progress_tty '读取 Cloudflare 域名' sleep 1
+        printf 'RESULT:DONE\n' ;;
+    progressdie)
+        # 模拟菜单子 shell 里 die：with_progress 尾部清理跑不到，
+        # spinner 不得成孤儿在回菜单后继续刷运行中
+        _die_fn() { sleep 1; die '模拟创建失败'; }
+        SINGBOX_LITE_PROGRESS_DELAY=0
+        ( install_traps; with_progress '创建测试' _die_fn ) || true
+        printf 'MARKER\n'
+        sleep 1
+        printf 'RESULT:DONE\n' ;;
+    progressfail)
+        SINGBOX_LITE_PROGRESS_DELAY=0
+        with_progress '失败等待' bash -c 'sleep 1; exit 3' || true
+        printf 'MARKER\n'
+        sleep 1
         printf 'RESULT:DONE\n' ;;
     longmenu)
         menu_choose '测试菜单:' '0' '退出' '选择: ' \
@@ -9187,6 +9202,48 @@ if [ "$(cf_api_label GET '/zones?per_page=50&page=1')" = "读取 Cloudflare 域�
     && grep -q 'with_progress_tty "校验 Cloudflare 域名权限"' "${SCRIPT_DIR}/install.sh"; then
     ok "v2.8.16 API进度文案与阶段聚合"
 else bad "v2.8.16 API文案/聚合"; fi
+
+# ---- v2.8.17 进度 spinner 残留（die/失败路径）----
+V2817_DIE="$(run_v289_pty progressdie '')"
+V2817_FAIL="$(run_v289_pty progressfail '')"
+# MARKER 之后不得再有运行中行（spinner 已停并清行）
+V2817_DIE_TAIL="${V2817_DIE##*MARKER}"
+V2817_FAIL_TAIL="${V2817_FAIL##*MARKER}"
+if grep -q '运行中：创建测试' <<< "${V2817_DIE}" \
+    && grep -q '模拟创建失败' <<< "${V2817_DIE}" \
+    && ! grep -q '运行中' <<< "${V2817_DIE_TAIL}" \
+    && grep -q 'RESULT:DONE' <<< "${V2817_DIE}"; then
+    ok "v2.8.17 die退出子shell后spinner不残留"
+else bad "v2.8.17 die残留: ${V2817_DIE}"; fi
+if grep -q '运行中：失败等待' <<< "${V2817_FAIL}" \
+    && ! grep -q '运行中' <<< "${V2817_FAIL_TAIL}" \
+    && grep -q 'RESULT:DONE' <<< "${V2817_FAIL}"; then
+    ok "v2.8.17 命令失败后spinner不残留"
+else bad "v2.8.17 失败残留: ${V2817_FAIL}"; fi
+
+# ---- v2.8.17 换 Token/选 zone 后 account id 自愈 ----
+# 存量旧 account id + cf_ensure_tunnel 现取刷新（mock zone
+# example.com 属 acct123）：旧值不得残留。
+reset_cfg
+CFG_FEATURES="ss2022,camo"; CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.com"
+CFG_TUNNEL_ZONE="example.com"; CFG_TUNNEL_DOMAIN="tunheal.example.com"
+CFG_TUNNEL_PREFIX="tunheal"; CFG_TUNNEL_NAME="HEAL-TEST"; CFG_TUNNEL_ID=""
+CFG_CF_ACCOUNT_ID="stale-old-account"
+CFG_TOKEN="test-token-dummy"
+CF_ZONES_JSON="[]"; cf_list_zones >/dev/null
+CF_JOURNAL_FILE="${TMP}/v2817-journal.jsonl"; : > "${CF_JOURNAL_FILE}"
+if cf_ensure_tunnel >"${TMP}/v2817-heal.log" 2>&1 \
+    && [ "${CFG_CF_ACCOUNT_ID}" = "acct123" ] && [ -n "${CFG_TUNNEL_ID}" ]; then
+    ok "v2.8.17 存量旧account增Tunnel现取自愈"
+else bad "v2.8.17 account自愈: acct=${CFG_CF_ACCOUNT_ID} $(cat "${TMP}/v2817-heal.log")"; fi
+# 换 Token（Tunnel 未启用）清存量 account id；选 zone 后重探
+V2817_SETTOKEN="$(sed -n '/^cmd_set_token/,/^}/p' "${SCRIPT_DIR}/install.sh")"
+V2817_ENABLE="$(sed -n '/^cmd_enable/,/^}/p' "${SCRIPT_DIR}/install.sh")"
+if grep -q 'feature_enabled tunnel || CFG_CF_ACCOUNT_ID=""' <<< "${V2817_SETTOKEN}" \
+    && grep -q '选的 zone 变了 account id 必须现取重探' <<< "${V2817_ENABLE}"; then
+    ok "v2.8.17 换Token清account且选zone后重探"
+else bad "v2.8.17 换Token/选zone account刷新"; fi
+reset_cfg
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]
