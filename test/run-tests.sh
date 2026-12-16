@@ -1149,7 +1149,7 @@ grep -q '更新完成: nginx 1.26.3-3ubuntu1' <<< "${MENU_UPD_OUT}" \
     && grep -q 'apt-get install -y --only-upgrade nginx libnginx-mod-stream' "${TMP}/apt.log" \
     && ok "自动检查多选更新 nginx" || bad "自动检查多选更新 nginx: ${MENU_UPD_OUT}"
 export PATH="${OLD_PATH}"
-unset SINGBOX_LITE_ALLOW_FILE_UPDATE SINGBOX_LITE_UPDATE_URL SINGBOX_LITE_GITHUB_API
+unset SINGBOX_LITE_ALLOW_FILE_UPDATE SINGBOX_LITE_UPDATE_URL SINGBOX_LITE_GITHUB_API SINGBOX_LITE_ACME_GITHUB_API
 
 
 # ---- 基础依赖预检（提前到 CF 输入之前）----
@@ -4129,9 +4129,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.8.21"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.8.21' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.8.21" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.8.22"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.8.22' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.8.22" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -7402,6 +7402,7 @@ if [ "${UPD_CLOUDFLARED_STATE}" = "update" ] \
 else bad "v2.8.0 合并更新: ${UPD_CLOUDFLARED_STATE} ${UPD_SELECTABLE[*]} ${V280_TABLE}"; fi
 CFG_FEATURES="reality,camo"
 check_updates >"${TMP}/v280-check2.log" 2>&1
+unset SINGBOX_LITE_CLOUDFLARED_GITHUB_API
 V280_TABLE2="$(print_update_table)"
 if [ "${UPD_CLOUDFLARED_STATE}" = "not-needed" ] \
     && ! grep -qw cloudflared <<< "${UPD_SELECTABLE[*]}" \
@@ -8239,7 +8240,7 @@ else bad "v2.8.6 实际端口显示: summary=${V286_SUMMARY} status=${V286_STATU
 # README：精简后保留必备内容，新增抗封锁设计；
 # 正常说明默认随机/自定/存量不迁移/改端口重新导入，
 # 不写默认随机高位的原因解释
-if grep -q '当前版本 v2.8.21' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.22' "${SCRIPT_DIR}/README.md" \
     && grep -q 'AnyTLS 端口 TCP（默认随机 20000–59999）' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量 AnyTLS 端口不迁移' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量 AnyTLS 端口不迁移' "${SCRIPT_DIR}/README.md" \
@@ -8476,7 +8477,7 @@ CFG_CDN_DOMAIN="${V287_SAVED_CDN_DOMAIN}"
 CFG_CDN_ORIGIN_PORT="${V287_SAVED_CDN_ORIGIN}"
 CFG_FEATURES="reality,anytls,hy2,cdn,camo"; write_env_file
 # README 同步两项新功能且保持精简/抗封锁节不动
-if grep -q '当前版本 v2.8.21' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.22' "${SCRIPT_DIR}/README.md" \
     && grep -q '裸格式代理' "${SCRIPT_DIR}/README.md" \
     && grep -q 'IP:端口:用户:密码' "${SCRIPT_DIR}/README.md" \
     && grep -q '自动探测 socks5/http' "${SCRIPT_DIR}/README.md" \
@@ -10431,6 +10432,7 @@ AUD4_M="$(printf '1\n0\n0\n' | menu_logs 2>&1)"
 reset_cfg
 
 # ---- v2.8.21 GPT四项+Gemini六项 ----
+unset SINGBOX_LITE_GITHUB_API SINGBOX_LITE_CLOUDFLARED_GITHUB_API SINGBOX_LITE_ACME_GITHUB_API SINGBOX_LITE_UPDATE_URL SINGBOX_LITE_ALLOW_FILE_UPDATE
 # 1) WARP 请求头 curl 注入：环境变量/候选含换行拒绝
 V21_WARP_OUT="$(warp_register_api_once 'pubkey' "$(printf 'v0a2158|a-1|okhttp\noutput = /tmp/evil')" 2>&1)"
 V21_WARP_RC=$?
@@ -10539,7 +10541,7 @@ V21_YAML_OK=1
 [ "$(yaml_scalar '.inf')" = '".inf"' ] || V21_YAML_OK=0
 [ "$(yaml_scalar '.NaN')" = '".NaN"' ] || V21_YAML_OK=0
 [ "$(yaml_scalar 'example.com')" = 'example.com' ] || V21_YAML_OK=0
-grep -q 'short-id: "$(yaml_dq_escape' "${SCRIPT_DIR}/install.sh" || V21_YAML_OK=0
+grep -q 'short-id: \\"$(yaml_dq_escape' "${SCRIPT_DIR}/install.sh" || V21_YAML_OK=0
 [ "${V21_YAML_OK}" -eq 1 ] \
     && ok "v2.8.21 yaml short-id科学计数/关键字大小写加引号" \
     || bad "v2.8.21 yaml_scalar"
@@ -10610,6 +10612,194 @@ else bad "v2.8.21 ETC白名单残留未清"; ls -a "${ETC_DIR}"; fi
 grep -qx 'REPAIR_SINCE="2.8.7"' "${SCRIPT_DIR}/install.sh" \
     && ok "v2.8.21 REPAIR_SINCE保持2.8.7静默加固" \
     || bad "v2.8.21 REPAIR_SINCE被抬"
+reset_cfg
+
+
+# ---- v2.8.22 GPT三项+Gemini三项 ----
+# 1) short-id 引号转义回归：科学计数形态输出带引号且 YAML 解析为字符串
+reset_cfg
+CFG_FEATURES="reality,camo"; CFG_PORT=443
+CFG_CAMO_DOMAIN="www.example.com"; CFG_REALITY_TARGET="www.microsoft.com"
+CFG_REALITY_PUBLIC_KEY="test-public-key"
+CFG_REALITY_SHORT_ID="123456789012e456"
+CFG_PUBLIC_IPV4="203.0.113.10"; CFG_PUBLIC_IPV6=""
+OUTBOUNDS_DIR="${TMP}/v22-outbounds"; CREDENTIALS_DIR="${TMP}/v22-creds"
+mkdir -p "${OUTBOUNDS_DIR}" "${CREDENTIALS_DIR}"
+gen_credentials direct all
+V22_YAML="$(print_client_info yaml)"
+if grep -q 'short-id: "123456789012e456"' <<< "${V22_YAML}"; then
+    ok "v2.8.22 short-id输出带引号"
+else bad "v2.8.22 short-id无引号: $(grep 'short-id' <<< "${V22_YAML}")"; fi
+printf '%s\n' "${V22_YAML}" > "${TMP}/v22.yaml"
+python3 - "${TMP}/v22.yaml" <<'PYEOF' && ok "v2.8.22 short-id YAML解析为字符串非浮点" || bad "v2.8.22 short-id YAML解析"
+import sys
+try:
+    import yaml
+except ImportError:
+    # 无 PyYAML 时退化为字面断言（引号已由上一项锁定）
+    assert 'short-id: "123456789012e456"' in open(sys.argv[1]).read()
+    raise SystemExit(0)
+text = open(sys.argv[1]).read()
+frag = text.split("--- Clash Verge (Mihomo) YAML 片段 ---\n", 1)[1]
+frag = "\n".join(l for l in frag.splitlines() if not l.startswith("===="))
+lines = frag.splitlines(); cut = len(lines)
+for i, l in enumerate(lines):
+    if i > 0 and l and not l.startswith((" ", "-")) and not l.startswith(("proxies:", "proxy-groups:")):
+        cut = i; break
+doc = yaml.safe_load("\n".join(lines[:cut]))
+sid = doc["proxies"][0]["reality-opts"]["short-id"]
+assert sid == "123456789012e456" and isinstance(sid, str), repr(sid)
+PYEOF
+# 2) yaml_scalar -.inf/+.inf 与冒号结尾加引号
+V22_YAML_OK=1
+[ "$(yaml_scalar '-.inf')" = '"-.inf"' ] || V22_YAML_OK=0
+[ "$(yaml_scalar '+.Inf')" = '"+.Inf"' ] || V22_YAML_OK=0
+[ "$(yaml_scalar '2001:db8::')" = '"2001:db8::"' ] || V22_YAML_OK=0
+[ "$(yaml_scalar '2001:db8::10')" = '2001:db8::10' ] || V22_YAML_OK=0
+[ "${V22_YAML_OK}" -eq 1 ] \
+    && ok "v2.8.22 yaml_scalar带点无穷与冒号结尾加引号" \
+    || bad "v2.8.22 yaml_scalar边界"
+reset_cfg
+# 3) rollback_update_cloudflared 回滚阶段错误累计
+mkdir -p "$(dirname "${CLOUDFLARED_BIN}")" "${UNIT_DIR}" "$(dirname "${LOGROTATE_PATH}")"
+V22_BAK="${TMP}/v22-cf-backup"; mkdir -p "${V22_BAK}/units"
+printf 'OLD-BIN\n' > "${V22_BAK}/cloudflared-bin"
+printf 'OLD-CF-UNIT\n' > "${V22_BAK}/units/${UNIT_CLOUDFLARED}"
+printf 'NEW-BIN\n' > "${CLOUDFLARED_BIN}"; chmod +x "${CLOUDFLARED_BIN}"
+printf 'NEW-CF-UNIT\n' > "${UNIT_DIR}/${UNIT_CLOUDFLARED}"
+V22_RB_OUT="$(
+    systemctl() {
+        case "$1" in
+            daemon-reload) return 1 ;;
+            enable) return 1 ;;
+        esac
+        return 0
+    }
+    restart_service() { return 0; }
+    UPDATE_CLOUDFLARED_BACKUP="${V22_BAK}"
+    UPDATE_CLOUDFLARED_WAS_ENABLED="enabled"
+    UPDATE_CLOUDFLARED_WAS_ACTIVE="active"
+    UPDATE_CLOUDFLARED_SWAP_ARMED=1
+    rollback_update_cloudflared 2>&1
+)"
+V22_RB_RC=$?
+if [ "${V22_RB_RC}" -ne 0 ] \
+    && grep -q '回滚不完整' <<< "${V22_RB_OUT}" \
+    && grep -q 'daemon-reload 失败' <<< "${V22_RB_OUT}" \
+    && [ "$(cat "${CLOUDFLARED_BIN}")" = "OLD-BIN" ]; then
+    ok "v2.8.22 cloudflared回滚daemon-reload/enable失败累计报不完整"
+else bad "v2.8.22 回滚错误累计: rc=${V22_RB_RC} out=${V22_RB_OUT}"; fi
+V22_RB_OUT="$(
+    systemctl() { return 0; }
+    restart_service() { return 0; }
+    UPDATE_CLOUDFLARED_BACKUP="${V22_BAK}"
+    UPDATE_CLOUDFLARED_WAS_ENABLED="enabled"
+    UPDATE_CLOUDFLARED_WAS_ACTIVE="active"
+    UPDATE_CLOUDFLARED_SWAP_ARMED=1
+    rollback_update_cloudflared 2>&1
+)"
+V22_RB_RC=$?
+if [ "${V22_RB_RC}" -eq 0 ] && ! grep -q '回滚不完整' <<< "${V22_RB_OUT}"; then
+    ok "v2.8.22 cloudflared回滚全成功返回0"
+else bad "v2.8.22 回滚成功路径: rc=${V22_RB_RC} out=${V22_RB_OUT}"; fi
+reset_cfg
+# 4) WARP API 地址覆盖校验（官方/本机放行，第三方/userinfo拒绝）
+V22_WARP_OK=1
+( SINGBOX_WARP_API_BASE='https://api.cloudflareclient.com/v0a2158' WARP_API_BASE='' validate_env_overrides ) 2>/dev/null || V22_WARP_OK=0
+( SINGBOX_WARP_API_BASE="http://127.0.0.1:${WARP_MOCK_PORT}/v0a2158" WARP_API_BASE='' validate_env_overrides ) 2>/dev/null || V22_WARP_OK=0
+( SINGBOX_WARP_API_BASE='https://attacker.example/v0a2158' WARP_API_BASE='' validate_env_overrides ) 2>/dev/null && V22_WARP_OK=0
+( SINGBOX_WARP_API_BASE='http://127.0.0.1:80@attacker.example/v0a2158' WARP_API_BASE='' validate_env_overrides ) 2>/dev/null && V22_WARP_OK=0
+( SINGBOX_WARP_API_BASE='' WARP_API_BASE='https://api.cloudflareclient.com.evil.example/v0a2158' validate_env_overrides ) 2>/dev/null && V22_WARP_OK=0
+( SINGBOX_WARP_API_BASE='' WARP_API_BASE='' WARP_API_HOST='https://api.cloudflareclient.com' validate_env_overrides ) 2>/dev/null || V22_WARP_OK=0
+( SINGBOX_WARP_API_BASE='' WARP_API_BASE='' WARP_API_HOST="http://127.0.0.1:${WARP_MOCK_PORT}" validate_env_overrides ) 2>/dev/null || V22_WARP_OK=0
+( SINGBOX_WARP_API_BASE='' WARP_API_BASE='' WARP_API_HOST='https://attacker.example' validate_env_overrides ) 2>/dev/null && V22_WARP_OK=0
+[ "${V22_WARP_OK}" -eq 1 ] \
+    && ok "v2.8.22 WARP API地址官方/本机放行第三方拒绝" \
+    || bad "v2.8.22 WARP API地址校验"
+# 注册路径本身也拒绝第三方 base（不发请求）
+V22_WARP_OUT="$(SINGBOX_WARP_API_BASE='https://attacker.example/v0a2158' warp_register_api_once 'pubkey' 'v0a2158|a-1|okhttp' 2>&1)"
+V22_WARP_RC=$?
+if [ "${V22_WARP_RC}" -ne 0 ] && grep -q '不在允许范围' <<< "${V22_WARP_OUT}"; then
+    ok "v2.8.22 WARP注册拒绝第三方API地址"
+else bad "v2.8.22 WARP注册地址拒绝: rc=${V22_WARP_RC} out=${V22_WARP_OUT}"; fi
+# 5) CF_API_BASE 末尾斜杠去尾不拼双斜杠
+V22_CF_OUT="$(
+    CF_API_BASE='https://api.cloudflare.com/client/v4/'
+    SINGBOX_WARP_API_BASE='' WARP_API_BASE=''
+    validate_env_overrides 2>/dev/null
+    printf '%s' "${CF_API_BASE}"
+)"
+V22_CF_OUT2="$(
+    CF_API_BASE="http://127.0.0.1:${MOCK_PORT}///"
+    SINGBOX_WARP_API_BASE='' WARP_API_BASE=''
+    validate_env_overrides 2>/dev/null
+    printf '%s' "${CF_API_BASE}"
+)"
+if [ "${V22_CF_OUT}" = 'https://api.cloudflare.com/client/v4' ] \
+    && [ "${V22_CF_OUT2}" = "http://127.0.0.1:${MOCK_PORT}" ]; then
+    ok "v2.8.22 CF_API_BASE末尾斜杠去尾"
+else bad "v2.8.22 CF尾斜杠: [${V22_CF_OUT}] [${V22_CF_OUT2}]"; fi
+reset_cfg
+
+
+# ---- v2.8.22 自审计追加 ----
+# yaml_scalar/yaml_dq_escape 边界全扫：产物经 YAML 解析类型不变
+V22_SWEEP="${TMP}/v22-yaml-sweep.yaml"; : > "${V22_SWEEP}"
+V22_I=0
+for V22_V in '' 'true' 'True' 'TRUE' 'false' 'False' 'null' 'Null' '~' \
+        'yes' 'Yes' 'no' 'on' 'off' '.inf' '-.inf' '+.inf' '-inf' '+inf' \
+        '.nan' '.NaN' '123456789012e456' '1e999' '1E5' '-1.5e-3' '0123' \
+        '0' '-0' '3.14' '2001:db8::' '2001:db8::10' '::1' 'example.com' \
+        'a"b' 'a\b' 'a:b' 'a #b' '-abc' '_abc' 'a_b-c.d'; do
+    V22_I=$((V22_I + 1))
+    printf 'k%d: %s\n' "${V22_I}" "$(yaml_scalar "${V22_V}")" >> "${V22_SWEEP}"
+    printf '%s\n' "${V22_V}" >> "${TMP}/v22-yaml-expect.txt"
+done
+python3 - "${V22_SWEEP}" "${TMP}/v22-yaml-expect.txt" <<'PYEOF' && ok "v2.8.22自审计 yaml_scalar全扫解析类型不变" || bad "v2.8.22自审计 yaml全扫"
+import sys
+try:
+    import yaml
+except ImportError:
+    # 无 PyYAML（测试机）：退化为产物字面断言——危险形态必须带引号
+    text = open(sys.argv[1]).read()
+    for risky in ['"true"', '"-.inf"', '"+.inf"', '"123456789012e456"',
+                  '"2001:db8::"', '"0123"', '""']:
+        assert risky in text, risky
+    raise SystemExit(0)
+doc = yaml.safe_load(open(sys.argv[1]))
+expect = open(sys.argv[2]).read().splitlines()
+assert len(doc) == len(expect), (len(doc), len(expect))
+for i, exp in enumerate(expect, 1):
+    val = doc[f"k{i}"]
+    # 空串 yaml_scalar 输出 "" 解析为空串；其余须原样字符串
+    assert isinstance(val, str) and val == exp, (i, exp, repr(val))
+PYEOF
+rm -f "${TMP}/v22-yaml-expect.txt"
+# 环境变量全入口：GitHub API/更新源/sha/数值/控制字符
+V22_ENV_OK=1
+( SINGBOX_LITE_GITHUB_API='https://api.github.com/repos/SagerNet/sing-box/releases/latest' validate_env_overrides ) 2>/dev/null || V22_ENV_OK=0
+( SINGBOX_LITE_GITHUB_API='https://api.github.com/repos/evil/sing-box/releases/latest' validate_env_overrides ) 2>/dev/null && V22_ENV_OK=0
+( SINGBOX_LITE_CLOUDFLARED_GITHUB_API='https://attacker.example/x' validate_env_overrides ) 2>/dev/null && V22_ENV_OK=0
+( SINGBOX_LITE_ACME_GITHUB_API="http://127.0.0.1:${MOCK_PORT}/acme.json" validate_env_overrides ) 2>/dev/null || V22_ENV_OK=0
+( SINGBOX_LITE_UPDATE_URL='https://raw.githubusercontent.com/ahua80-arch/singbox/main/install.sh' validate_env_overrides ) 2>/dev/null || V22_ENV_OK=0
+( SINGBOX_LITE_UPDATE_URL='https://attacker.example/install.sh' validate_env_overrides ) 2>/dev/null && V22_ENV_OK=0
+( SINGBOX_LITE_UPDATE_URL="file://${TMP}/x.sh" validate_env_overrides ) 2>/dev/null && V22_ENV_OK=0
+( SINGBOX_LITE_ALLOW_FILE_UPDATE=1 SINGBOX_LITE_UPDATE_URL="file://${TMP}/x.sh" validate_env_overrides ) 2>/dev/null || V22_ENV_OK=0
+( SINGBOX_LITE_UPDATE_SHA256='xyz' validate_env_overrides ) 2>/dev/null && V22_ENV_OK=0
+( SINGBOX_LITE_ACME_SHA256='0000000000000000000000000000000000000000000000000000000000000000' validate_env_overrides ) 2>/dev/null || V22_ENV_OK=0
+( SINGBOX_LITE_PROGRESS_DELAY='1;evil' validate_env_overrides ) 2>/dev/null && V22_ENV_OK=0
+( SINGBOX_LITE_TEST_TIMEOUT='8' validate_env_overrides ) 2>/dev/null || V22_ENV_OK=0
+( SINGBOX_WARP_USER_AGENT="$(printf 'ok\noutput=/tmp/x')" validate_env_overrides ) 2>/dev/null && V22_ENV_OK=0
+[ "${V22_ENV_OK}" -eq 1 ] \
+    && ok "v2.8.22自审计 环境变量全入口校验" \
+    || bad "v2.8.22自审计 环境变量校验"
+# PROGRESS_DELAY 算术注入：恶意值不得执行命令
+rm -f "${TMP}/v22-arith-pwn"
+( SINGBOX_LITE_PROGRESS_DELAY="x[\$(touch ${TMP}/v22-arith-pwn)]" \
+    with_progress '自审计' true ) >/dev/null 2>&1 || true
+if [ ! -e "${TMP}/v22-arith-pwn" ]; then
+    ok "v2.8.22自审计 PROGRESS_DELAY算术注入不执行"
+else bad "v2.8.22自审计 PROGRESS_DELAY算术注入"; fi
 reset_cfg
 
 

@@ -41,7 +41,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.8.21"
+SCRIPT_VERSION="2.8.22"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -90,6 +90,11 @@ OS_RELEASE_FILE="${SINGBOX_LITE_OS_RELEASE:-/etc/os-release}"
 GITHUB_API_LATEST="https://api.github.com/repos/SagerNet/sing-box/releases/latest"
 CLOUDFLARED_GITHUB_API_LATEST="https://api.github.com/repos/cloudflare/cloudflared/releases/latest"
 CF_API_BASE="${SINGBOX_CF_API_BASE:-https://api.cloudflare.com/client/v4}"
+# 去尾斜杠：请求拼接为 ${CF_API_BASE}${path}（path 以 / 开头），
+# 尾斜杠会拼出双斜杠。
+while [ "${CF_API_BASE}" != "${CF_API_BASE%/}" ]; do
+    CF_API_BASE="${CF_API_BASE%/}"
+done
 WARP_API_HOST="${SINGBOX_WARP_API_HOST:-https://api.cloudflareclient.com}"
 # WARP 注册无公开的客户端版本查询接口：内置已知版本候选（新→旧），
 # 注册被版本相关错误拒绝时自动换下一候选重试，成功版本存状态优先用。
@@ -348,6 +353,21 @@ log()  { printf '%s\n\n' "$*"; }
 warn() { printf '警告: %s\n\n' "$*" >&2; }
 die()  { printf '错误: %s\n\n' "$*" >&2; exit 1; }
 
+warp_api_base_allowed() {
+    # $1 WARP API base（含路径，如官方 .../v0a2158 或本机
+    # mock）：只允许官方 https://api.cloudflareclient.com
+    # 或本机 127.0.0.1/localhost（严格正则防 userinfo 形态）。
+    printf '%s' "$1" | grep -Eq \
+        '^https://api\.cloudflareclient\.com(/[A-Za-z0-9._~/-]*)?$|^https?://(127\.0\.0\.1|localhost)(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$'
+}
+
+warp_api_host_allowed() {
+    # $1 WARP API host（不含路径，后拼 /<api_path>）：同上
+    # 只允许官方或本机 mock。
+    printf '%s' "$1" | grep -Eq \
+        '^https://api\.cloudflareclient\.com/?$|^https?://(127\.0\.0\.1|localhost)(:[0-9]+)?/?$'
+}
+
 validate_env_overrides() {
     # 环境变量覆盖校验（main 入口执行，source 测试不触发）：
     # 这些变量以 root 身份决定路径与 API 目标，含控制字符/
@@ -373,6 +393,80 @@ validate_env_overrides() {
         '^https://api\.cloudflare\.com/client/v4/?$|^https?://(127\.0\.0\.1|localhost)(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$'; then
         die "SINGBOX_CF_API_BASE 不在允许范围（只允许官方 https://api.cloudflare.com/client/v4 或本机 127.0.0.1/localhost 测试地址，拒绝把 Cloudflare Token 发往第三方）: ${CF_API_BASE}"
     fi
+    # 去尾斜杠防 ${CF_API_BASE}${path} 拼出双斜杠（初始化
+    # 已去一遍，这里兜住校验前被改写的值）。
+    while [ "${CF_API_BASE}" != "${CF_API_BASE%/}" ]; do
+        CF_API_BASE="${CF_API_BASE%/}"
+    done
+    # WARP API 地址覆盖与 CF 同策略：注册请求体含公钥/
+    # install_id/FCM token，只许官方或本机 mock。
+    local warp_base="${SINGBOX_WARP_API_BASE:-${WARP_API_BASE:-}}"
+    if [ -n "${warp_base}" ] && ! warp_api_base_allowed "${warp_base}"; then
+        die "SINGBOX_WARP_API_BASE/WARP_API_BASE 不在允许范围（只允许官方 https://api.cloudflareclient.com 或本机 127.0.0.1/localhost 测试地址，拒绝把 WARP 注册数据发往第三方）: ${warp_base}"
+    fi
+    if ! warp_api_host_allowed "${WARP_API_HOST}"; then
+        die "SINGBOX_WARP_API_HOST 不在允许范围（只允许官方 https://api.cloudflareclient.com 或本机 127.0.0.1/localhost 测试地址，拒绝把 WARP 注册数据发往第三方）: ${WARP_API_HOST}"
+    fi
+    # GitHub API 覆盖决定二进制下载来源与 digest 出处：
+    # 只允许对应官方仓库 releases/latest、本机 mock，或
+    # 显式 ALLOW_FILE_UPDATE 时的 file://（测试夹具）。
+    local gh_var gh_val gh_repo
+    for gh_var in SINGBOX_LITE_GITHUB_API SINGBOX_LITE_CLOUDFLARED_GITHUB_API SINGBOX_LITE_ACME_GITHUB_API; do
+        gh_val="${!gh_var:-}"
+        [ -n "${gh_val}" ] || continue
+        case "${gh_var}" in
+            SINGBOX_LITE_GITHUB_API) gh_repo="SagerNet/sing-box" ;;
+            SINGBOX_LITE_CLOUDFLARED_GITHUB_API) gh_repo="cloudflare/cloudflared" ;;
+            *) gh_repo="acmesh-official/acme.sh" ;;
+        esac
+        if printf '%s' "${gh_val}" | grep -Eq \
+            "^https://api\.github\.com/repos/${gh_repo}/releases/latest$|^https?://(127\.0\.0\.1|localhost)(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$"; then
+            :
+        elif [ "${SINGBOX_LITE_ALLOW_FILE_UPDATE:-0}" = "1" ]; then
+            case "${gh_val}" in
+                file://*) ;;
+                *) die "${gh_var} 不在允许范围（只允许官方 api.github.com 仓库地址或本机测试地址）: ${gh_val}" ;;
+            esac
+        else
+            die "${gh_var} 不在允许范围（只允许官方 api.github.com 仓库地址或本机测试地址）: ${gh_val}"
+        fi
+    done
+    # 脚本更新来源（script_update_url 使用处再查一遍）。
+    if [ -n "${SINGBOX_LITE_UPDATE_URL:-}" ]; then
+        script_update_url >/dev/null
+    fi
+    # sha256 覆盖必须是规范十六进制，防把校验值改成
+    # 永不匹配/含控制字符的形态悄悄改变校验语义。
+    local sha_var sha_val
+    for sha_var in SINGBOX_LITE_UPDATE_SHA256 SINGBOX_LITE_ACME_SHA256; do
+        sha_val="${!sha_var:-}"
+        [ -n "${sha_val}" ] || continue
+        printf '%s' "${sha_val}" | grep -Eq '^[0-9a-fA-F]{64}$' \
+            || die "${sha_var} 必须是 64 位十六进制 sha256: ${sha_val}"
+    done
+    # 数值型覆盖只允许纯数字（部分参与算术求值，非数字
+    # 形态会被 bash 二次求值）。
+    local num_var num_val
+    for num_var in SINGBOX_LITE_LOCK_WAIT SINGBOX_LITE_LOCK_GRACE_TRIES \
+            SINGBOX_LITE_KILL_TRIES SINGBOX_LITE_RESTART_TRIES \
+            SINGBOX_LITE_TEST_TIMEOUT SINGBOX_LITE_PROGRESS_DELAY; do
+        num_val="${!num_var:-}"
+        [ -n "${num_val}" ] || continue
+        case "${num_val}" in
+            *[!0-9]*) die "${num_var} 必须是纯数字: ${num_val}" ;;
+        esac
+    done
+    # 路径/版本类覆盖拒控制字符（拼进命令参数/配置前防线；
+    # WARP 版本/UA 注册处另有检查，这里入口先拦）。
+    local ctl_var ctl_val
+    for ctl_var in SINGBOX_LITE_OS_RELEASE SINGBOX_ENV_FILE \
+            SINGBOX_WARP_CLIENT_VERSION SINGBOX_WARP_USER_AGENT; do
+        ctl_val="${!ctl_var:-}"
+        [ -n "${ctl_val}" ] || continue
+        if value_has_control_chars "${ctl_val}"; then
+            die "${ctl_var} 含控制字符，已拒绝。"
+        fi
+    done
 }
 
 cleanup_tmp() {
@@ -1663,6 +1757,11 @@ with_progress() {
     # 回菜单后运行中残留）。
     local owner="${BASHPID}"
     local delay="${SINGBOX_LITE_PROGRESS_DELAY:-2}"
+    # delay 参与 $((delay * 10)) 算术求值：非数字值（如
+    # 数组下标形态）会被 bash 二次求值执行命令，必须先
+    # 限定纯数字再进算术。
+    case "${delay}" in ''|*[!0-9]*) delay=2 ;; esac
+    delay="$(normalize_number "${delay}")"
     # 显示延迟可细到 0.1 秒（内部 API 等待用 0.3 秒：一串
     # 单个 <2 秒的请求总时长很长，若每个请求都等 2 秒才
     # 显示，整段等待全程空白）。完成行阈值与显示延迟分离，
@@ -2185,7 +2284,7 @@ yaml_scalar() {
     local lower
     lower="$(printf '%s' "$1" | tr 'A-Z' 'a-z')"
     case "${lower}" in
-        ''|true|false|null|yes|no|on|off|'~'|'.inf'|'-inf'|'+inf'|'.nan')
+        ''|true|false|null|yes|no|on|off|'~'|'.inf'|'-inf'|'+inf'|'-.inf'|'+.inf'|'.nan')
             printf '"%s"' "$(yaml_dq_escape "$1")"; return 0 ;;
     esac
     # 科学计数形态（如 short-id 恰为 123456789012e456）会被
@@ -2194,6 +2293,10 @@ yaml_scalar() {
         printf '"%s"' "$(yaml_dq_escape "$1")"; return 0
     fi
     case "$1" in
+        *:)
+            # 以冒号结尾（如 IPv6 2001:db8::）plain 输出会被
+            # YAML 解析器判成 mapping key，必须加引号。
+            printf '"%s"' "$(yaml_dq_escape "$1")" ;;
         *[!A-Za-z0-9._:-]*)
             printf '"%s"' "$(yaml_dq_escape "$1")" ;;
         *[!0-9]*)
@@ -8129,6 +8232,14 @@ warp_register_api_once() {
     else
         base_url="${WARP_API_HOST}/${api_path}"
     fi
+    while [ "${base_url}" != "${base_url%/}" ]; do
+        base_url="${base_url%/}"
+    done
+    if ! warp_api_base_allowed "${base_url}"; then
+        rm -rf "${tmp_dir}"
+        printf 'WARP API 地址不在允许范围（只允许官方 https://api.cloudflareclient.com 或本机测试地址），已拒绝注册请求。' >&2
+        return 1
+    fi
     local curl_args=(-sS --connect-timeout 10 --max-time 30
         -K "${tmp_cfg}" -X POST -o "${tmp_out}" -w '%{http_code}'
         --data "@${tmp_body}")
@@ -10880,7 +10991,7 @@ print_client_info() {
     client-fingerprint: chrome
     reality-opts:
       public-key: $(yaml_scalar "${CFG_REALITY_PUBLIC_KEY}")
-      short-id: "$(yaml_dq_escape "${CFG_REALITY_SHORT_ID}")""
+      short-id: \"$(yaml_dq_escape "${CFG_REALITY_SHORT_ID}")\""
                         ;;
                     anytls)
                         local pw
@@ -11164,6 +11275,8 @@ save_client_info() {
 wait_service_active() {
     # $1 服务名；轮询等待 active，超时返回 1
     local svc="$1" tries="${SINGBOX_LITE_RESTART_TRIES:-20}" i=0
+    case "${tries}" in ''|*[!0-9]*) tries=20 ;; esac
+    tries="$(normalize_number "${tries}")"
     while [ "${i}" -lt "${tries}" ]; do
         systemctl is-active --quiet "${svc}" 2>/dev/null && return 0
         i=$((i + 1))
@@ -11678,11 +11791,15 @@ rollback_update_cloudflared() {
     # 共用，幂等）：旧二进制与旧 units/logrotate 同步恢复
     # （absent/present 对称，原本没有的删掉本次新建），
     # daemon-reload 后按更新前 enable/active 状态恢复启停。
-    # 先清全局再动手，防 trap 重入二次回滚。
+    # 先清全局再动手，防 trap 重入二次回滚。任一步恢复失败
+    # 累计并返回 1、明示回滚不完整，不无条件宣称已恢复
+    # （回滚时 daemon-reload 失败会留磁盘旧 unit/内存新
+    # unit 不一致，吞掉就没人知道）。
     [ "${UPDATE_CLOUDFLARED_SWAP_ARMED}" -eq 1 ] || return 0
     local backup="${UPDATE_CLOUDFLARED_BACKUP}"
     local was_enabled="${UPDATE_CLOUDFLARED_WAS_ENABLED}"
     local was_active="${UPDATE_CLOUDFLARED_WAS_ACTIVE}"
+    local fail=0
     UPDATE_CLOUDFLARED_SWAP_ARMED=0
     UPDATE_CLOUDFLARED_BACKUP=""
     UPDATE_CLOUDFLARED_WAS_ENABLED=""
@@ -11690,26 +11807,36 @@ rollback_update_cloudflared() {
     warn "cloudflared 更新失败/中断，正在恢复旧二进制与旧 unit..."
     if [ -n "${backup}" ] && [ -d "${backup}" ]; then
         restore_path "${backup}" cloudflared-bin "${CLOUDFLARED_BIN}" \
-            || warn "恢复旧 cloudflared 二进制失败，请手动处理 ${CLOUDFLARED_BIN}。"
+            || { warn "恢复旧 cloudflared 二进制失败，请手动处理 ${CLOUDFLARED_BIN}。"; fail=1; }
         local u
         for u in ${KNOWN_UNITS}; do
             restore_path "${backup}/units" "${u}" "${UNIT_DIR}/${u}" \
-                || warn "恢复旧 unit ${u} 失败，请手动处理。"
+                || { warn "恢复旧 unit ${u} 失败，请手动处理。"; fail=1; }
         done
         restore_path "${backup}" logrotate "${LOGROTATE_PATH}" \
-            || warn "恢复旧 logrotate 配置失败，请手动处理。"
+            || { warn "恢复旧 logrotate 配置失败，请手动处理。"; fail=1; }
     fi
-    systemctl daemon-reload >/dev/null 2>&1 || true
+    if ! systemctl daemon-reload >/dev/null 2>&1; then
+        warn "回滚时 systemctl daemon-reload 失败：磁盘上是旧 unit、systemd 内存里可能仍是新 unit，请手动 systemctl daemon-reload 后确认。"
+        fail=1
+    fi
     if [ "${was_enabled}" = "enabled" ]; then
-        systemctl enable ${UNIT_CLOUDFLARED} >/dev/null 2>&1 || true
+        systemctl enable ${UNIT_CLOUDFLARED} >/dev/null 2>&1 \
+            || { warn "回滚时 systemctl enable ${UNIT_CLOUDFLARED} 失败，服务开机自启状态未恢复，请手动确认。"; fail=1; }
     else
-        systemctl disable ${UNIT_CLOUDFLARED} >/dev/null 2>&1 || true
+        systemctl disable ${UNIT_CLOUDFLARED} >/dev/null 2>&1 \
+            || { warn "回滚时 systemctl disable ${UNIT_CLOUDFLARED} 失败，服务开机自启状态未恢复，请手动确认。"; fail=1; }
     fi
     if [ "${was_active}" = "active" ]; then
         restart_service ${UNIT_CLOUDFLARED} \
-            || warn "旧版 cloudflared 服务重启失败，请手动 systemctl restart singbox-lite-cloudflared 并查看 journalctl -u singbox-lite-cloudflared。"
+            || { warn "旧版 cloudflared 服务重启失败，请手动 systemctl restart singbox-lite-cloudflared 并查看 journalctl -u singbox-lite-cloudflared。"; fail=1; }
     else
-        systemctl stop ${UNIT_CLOUDFLARED} >/dev/null 2>&1 || true
+        systemctl stop ${UNIT_CLOUDFLARED} >/dev/null 2>&1 \
+            || { warn "回滚时 systemctl stop ${UNIT_CLOUDFLARED} 失败，请手动确认服务状态。"; fail=1; }
+    fi
+    if [ "${fail}" -ne 0 ]; then
+        warn "cloudflared 回滚不完整（见上方逐项警告），请手动确认旧二进制、unit 与服务状态后重试更新。"
+        return 1
     fi
     return 0
 }
@@ -11739,7 +11866,7 @@ on_exit_trap() {
     # cloudflared 更新事务同理（备份在 TMP_DIR，
     # 必须在 cleanup_tmp 之前恢复）
     if [ "${UPDATE_CLOUDFLARED_SWAP_ARMED}" -eq 1 ]; then
-        rollback_update_cloudflared
+        rollback_update_cloudflared || true
     fi
     if [ "${INSTALL_ARMED}" -eq 1 ] && [ "${INSTALL_OK}" -ne 1 ]; then
         rollback_install
@@ -17500,13 +17627,20 @@ update_state_for() {
 
 script_update_url() {
     local url="${SINGBOX_LITE_UPDATE_URL:-${DEFAULT_UPDATE_URL}}"
-    case "${url}" in
-        https://*) ;;
-        file://*)
-            [ "${SINGBOX_LITE_ALLOW_FILE_UPDATE:-0}" = "1" ] \
-                || die "脚本更新来源必须是 https 地址: ${url}" ;;
-        *) die "脚本更新来源必须是 https 地址: ${url}" ;;
-    esac
+    # 更新脚本以 root 执行：来源只允许官方仓库 raw 地址、
+    # 本机测试地址，或显式 ALLOW_FILE_UPDATE 时的 file://；
+    # 任意 https 第三方地址拒绝（环境变量重定向防线）。
+    if printf '%s' "${url}" | grep -Eq \
+        '^https://raw\.githubusercontent\.com/ahua80-arch/singbox/[A-Za-z0-9._/-]+$|^https?://(127\.0\.0\.1|localhost)(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$'; then
+        :
+    elif [ "${SINGBOX_LITE_ALLOW_FILE_UPDATE:-0}" = "1" ]; then
+        case "${url}" in
+            file://*) ;;
+            *) die "脚本更新来源不在允许范围（只允许官方仓库 raw 地址或本机测试地址）: ${url}" ;;
+        esac
+    else
+        die "脚本更新来源不在允许范围（只允许官方仓库 raw 地址或本机测试地址）: ${url}"
+    fi
     printf '%s' "${url}"
 }
 
@@ -18349,12 +18483,18 @@ cmd_update_cloudflared() {
     # 必须回滚报错。enable 失败同理（原 enabled 状态恢复
     # 不了即更新不完整），走同一回滚路径。
     if ! systemctl daemon-reload >/dev/null 2>&1; then
-        rollback_update_cloudflared
-        die "cloudflared 更新失败：systemd daemon-reload 失败，已恢复旧版 ${current:-未安装}（旧 unit 与服务状态同步恢复）。"
+        if rollback_update_cloudflared; then
+            die "cloudflared 更新失败：systemd daemon-reload 失败，已恢复旧版 ${current:-未安装}（旧 unit 与服务状态同步恢复）。"
+        else
+            die "cloudflared 更新失败：systemd daemon-reload 失败，且回滚不完整（见上方警告），请手动确认旧二进制、unit 与服务状态。"
+        fi
     fi
     if ! systemctl enable ${UNIT_CLOUDFLARED} >/dev/null 2>&1; then
-        rollback_update_cloudflared
-        die "cloudflared 更新失败：systemctl enable ${UNIT_CLOUDFLARED} 失败，已恢复旧版 ${current:-未安装}（旧 unit 与服务状态同步恢复）。"
+        if rollback_update_cloudflared; then
+            die "cloudflared 更新失败：systemctl enable ${UNIT_CLOUDFLARED} 失败，已恢复旧版 ${current:-未安装}（旧 unit 与服务状态同步恢复）。"
+        else
+            die "cloudflared 更新失败：systemctl enable ${UNIT_CLOUDFLARED} 失败，且回滚不完整（见上方警告），请手动确认旧二进制、unit 与服务状态。"
+        fi
     fi
     if restart_service ${UNIT_CLOUDFLARED}; then
         UPDATE_CLOUDFLARED_SWAP_ARMED=0
@@ -18363,8 +18503,11 @@ cmd_update_cloudflared() {
         UPDATE_CLOUDFLARED_WAS_ACTIVE=""
         log "更新完成: cloudflared ${DOWNLOADED_CLOUDFLARED_VERSION}，Tunnel 服务运行正常。"
     else
-        rollback_update_cloudflared
-        die "cloudflared 更新失败，已恢复旧版 ${current:-未安装}（旧 unit 与服务状态同步恢复）。用 journalctl -u singbox-lite-cloudflared 查看原因。"
+        if rollback_update_cloudflared; then
+            die "cloudflared 更新失败，已恢复旧版 ${current:-未安装}（旧 unit 与服务状态同步恢复）。用 journalctl -u singbox-lite-cloudflared 查看原因。"
+        else
+            die "cloudflared 更新失败，且回滚不完整（见上方警告），请手动确认旧二进制、unit 与服务状态。用 journalctl -u singbox-lite-cloudflared 查看原因。"
+        fi
     fi
 }
 
