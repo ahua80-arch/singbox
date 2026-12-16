@@ -312,7 +312,7 @@ if grep -qE '^(vless|anytls|hysteria2|ss)://' <<< "${YAML_INFO}"; then
 else
     ok "yaml 模式不含节点链接"
 fi
-print_client_info outbound | grep -q '未启用 SS2022' \
+grep -q '未启用 SS2022' <<< "$(print_client_info outbound)" \
     && ok "未启用SS2022不显示中转 JSON" || bad "未启用SS2022不显示中转 JSON"
 ALL_INFO="$(print_client_info all)"
 grep -q 'proxies:' <<< "${ALL_INFO}" \
@@ -1283,15 +1283,15 @@ fi
 CFG_FEATURES="anytls,camo"; CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.org"
 CFG_CAMO_DOMAIN="www.example.org"
 [ "$(cert_groups | wc -l)" = "1" ] \
-    && cert_groups | grep -q 'www.example.org' \
+    && grep -q 'www.example.org' <<< "$(cert_groups)" \
     && ok "无CDN时伪装证书一张" || bad "无CDN时伪装证书一张"
 CFG_FEATURES="anytls,cdn,camo"; CFG_CDN_DOMAIN="cdn.example.com"
 [ "$(cert_groups | wc -l)" = "2" ] \
     && ok "分主域名伪装/CDN两张证书" || bad "分主域名伪装/CDN两张证书"
 # 防火墙规则含 AnyTLS 端口
 CFG_FEATURES="anytls,hy2,camo"; CFG_PORT=443; CFG_ANYTLS_PORT=8443
-needed_firewall_rules | grep -qx '8443/tcp' \
-    && needed_firewall_rules | grep -qx '443/udp' \
+grep -qx '8443/tcp' <<< "$(needed_firewall_rules)" \
+    && grep -qx '443/udp' <<< "$(needed_firewall_rules)" \
     && ok "防火墙规则含 AnyTLS/Hy2 端口" || bad "防火墙规则含 AnyTLS/Hy2 端口"
 
 # 存量 root 属主 camo-key 迁移修正：只 chown sing-box 要读的伪装私钥
@@ -2329,8 +2329,8 @@ CFG_WARP_ENABLED=1; CFG_WARP_MODE="zero-trust"; CFG_WARP_READY=1
 CFG_WARP_DOMAINS="*.openai.com,example.org"
 rm -f "${WARP_CRED_PATH}"
 if warp_active; then bad "v2.6.0 存量ZT不应active"
-elif warp_ready_problem | grep -q 'Zero Trust 模式已在 v2.6.0 取消' \
-    && warp_ready_problem | grep -q 'warp rebuild 改免费临时账号'; then
+elif grep -q 'Zero Trust 模式已在 v2.6.0 取消' <<< "$(warp_ready_problem)" \
+    && grep -q 'warp rebuild 改免费临时账号' <<< "$(warp_ready_problem)"; then
     ok "v2.6.0 存量ZT未迁移不生效且提示迁移"
 else bad "v2.6.0 存量ZT提示: $(warp_ready_problem)"; fi
 if warp_attempt_register 0 >/dev/null 2>&1; then
@@ -2365,8 +2365,8 @@ PYEOF
 CFG_WARP_ENABLED=1; CFG_WARP_MODE="manual"; CFG_WARP_READY=1
 CFG_WARP_DOMAINS="example.org"
 if warp_active; then bad "v2.6.0 存量manual不应active"
-elif warp_ready_problem | grep -q '手动 wg-quick 模式已在 v2.6.0 取消' \
-    && warp_ready_problem | grep -q 'warp rebuild 改免费临时账号'; then
+elif grep -q '手动 wg-quick 模式已在 v2.6.0 取消' <<< "$(warp_ready_problem)" \
+    && grep -q 'warp rebuild 改免费临时账号' <<< "$(warp_ready_problem)"; then
     ok "v2.6.0 存量manual未迁移不生效且提示迁移"
 else bad "v2.6.0 存量manual提示: $(warp_ready_problem)"; fi
 warp_status_text > "${TMP}/warp-manual-status.txt"
@@ -2602,8 +2602,7 @@ else bad "test-nodes 不通 rc=${TEST_NODES_RC}"; fi
 unset -f curl
 # 回归（v2.4.3）：ip_query_via_socks 不得带 --noproxy '*' 绕过 SOCKS 直连
 # （曾造成 test-nodes/doctor WARP 出口假阳性）；socks 端口无效必须失败。
-if sed -n '/^ip_query_via_socks()/,/^}/p' "${SCRIPT_DIR}/install.sh" \
-    | grep -v '^[[:space:]]*#' | grep -q -- '--noproxy'; then
+if grep -q -- '--noproxy' <<< "$(sed -n '/^ip_query_via_socks()/,/^}/p' "${SCRIPT_DIR}/install.sh" | grep -v '^[[:space:]]*#')"; then
     bad "ip_query_via_socks 仍带 --noproxy（绕过 SOCKS）"
 else
     ok "ip_query_via_socks 不带 --noproxy"
@@ -2685,7 +2684,7 @@ if separate_camo_cert \
     && [ "$(camo_cert_path)" = "${CAMO_CERT_PATH}" ] \
     && [ "$(camo_key_path)" = "${CAMO_KEY_PATH}" ] \
     && [ "$(cert_groups | wc -l)" = "1" ] \
-    && cert_groups | grep -q "^camo|www.example.org|${CAMO_CERT_PATH}|"; then
+    && grep -q "^camo|www.example.org|${CAMO_CERT_PATH}|" <<< "$(cert_groups)"; then
     ok "分主域名禁用CDN伪装证书仍独立"
 else bad "分主域名禁用CDN伪装证书: $(cert_groups)"; fi
 write_nginx_config "${TMP}/nginx-sep-nocdn.conf"
@@ -3212,8 +3211,8 @@ else
     bad "edit绑定校验: $(cat "${TMP}/edit-bind.log")"
 fi
 rm -f "${OUTBOUNDS_DIR}/relay-x.json"
-if sed -n '/^cmd_set_token/,/^}/p' "${SCRIPT_DIR}/install.sh" | grep -q 'CFG_CAMO_ZONE_ID.*cf_zone_id_for' \
-    && sed -n '/^cmd_set_token/,/^}/p' "${SCRIPT_DIR}/install.sh" | grep -q 'cf_probe_zone "${CFG_CAMO_ZONE_ID}"'; then
+if grep -q 'CFG_CAMO_ZONE_ID.*cf_zone_id_for' <<< "$(sed -n '/^cmd_set_token/,/^}/p' "${SCRIPT_DIR}/install.sh")" \
+    && grep -q 'cf_probe_zone "${CFG_CAMO_ZONE_ID}"' <<< "$(sed -n '/^cmd_set_token/,/^}/p' "${SCRIPT_DIR}/install.sh")"; then
     ok "set-token探双zone"
 else
     bad "set-token探双zone"
@@ -3717,10 +3716,8 @@ fi
 cp -a "${TMP}/p2-env-good" "${ENV_PATH}"
 read_env_file
 # 21) 迁移由新脚本子进程执行
-if sed -n '/^cmd_update_script/,/^}/p' "${SCRIPT_DIR}/install.sh" \
-        | grep -q '__migrate-state' \
-    && ! sed -n '/^cmd_update_script/,/^}/p' "${SCRIPT_DIR}/install.sh" \
-        | grep -qE '^[[:space:]]+migrate_state$'; then
+if grep -q '__migrate-state' <<< "$(sed -n '/^cmd_update_script/,/^}/p' "${SCRIPT_DIR}/install.sh")" \
+    && ! grep -qE '^[[:space:]]+migrate_state$' <<< "$(sed -n '/^cmd_update_script/,/^}/p' "${SCRIPT_DIR}/install.sh")"; then
     ok "脚本更新迁移走新脚本子进程"
 else
     bad "迁移子进程"
@@ -3792,10 +3789,8 @@ if cert_group_needs_repair camo "www.example.com" \
 else
     bad "证书缺失应需repair"
 fi
-if sed -n '/^cmd_repair/,/^}/p' "${SCRIPT_DIR}/install.sh" \
-        | grep -q 'cert_groups' \
-    && sed -n '/^cmd_repair/,/^}/p' "${SCRIPT_DIR}/install.sh" \
-        | grep -q 'begin_change'; then
+if grep -q 'cert_groups' <<< "$(sed -n '/^cmd_repair/,/^}/p' "${SCRIPT_DIR}/install.sh")" \
+    && grep -q 'begin_change' <<< "$(sed -n '/^cmd_repair/,/^}/p' "${SCRIPT_DIR}/install.sh")"; then
     ok "repair逐证书组校验且事务内写入"
 else
     bad "repair结构"
@@ -3886,8 +3881,7 @@ fi
 CFG_FEATURES="reality,anytls,hy2,cdn,camo"
 CFG_CDN_PATH="/p2-secret-path"
 write_nginx_config "${TMP}/p2-nginx.conf"
-if grep -A2 'location = /p2-secret-path' "${TMP}/p2-nginx.conf" \
-        | grep -q 'access_log off;'; then
+if grep -q 'access_log off;' <<< "$(grep -A2 'location = /p2-secret-path' "${TMP}/p2-nginx.conf")"; then
     ok "CDN秘密路径access_log off"
 else
     bad "CDN access_log off"
@@ -3924,8 +3918,7 @@ printf '\n' | ask_yes_no "q" y >/dev/null 2>&1
 [ $? -eq 0 ] && ok "ask_yes_no回车取默认y" || bad "ask回车默认"
 printf 'YES\n' | ask_yes_no "q" n >/dev/null 2>&1
 [ $? -eq 0 ] && ok "ask_yes_no YES接受" || bad "ask YES"
-if sed -n '/^confirm()/,/^}/p' "${SCRIPT_DIR}/install.sh" \
-        | grep -q '请输入 y 或 n'; then
+if grep -q '请输入 y 或 n' <<< "$(sed -n '/^confirm()/,/^}/p' "${SCRIPT_DIR}/install.sh")"; then
     ok "confirm非法输入重问"
 else
     bad "confirm重问"
@@ -4136,9 +4129,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.8.20"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.8.20' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.8.20" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.8.21"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.8.21' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.8.21" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -4596,7 +4589,7 @@ P1_UPD_FLAG="${SCRIPT_UPDATED}"
 eval "${P1_SAVED_UPDATE_SCRIPT}"
 SCRIPT_UPDATED=0
 if [ "${P1_UPD_FLAG}" = "1" ] \
-    && ! grep -A3 '^auto_check_updates()' "${SCRIPT_DIR}/install.sh" | grep -q 'menu_run'; then
+    && ! grep -q 'menu_run' <<< "$(grep -A3 '^auto_check_updates()' "${SCRIPT_DIR}/install.sh")"; then
     ok "审查4 SCRIPT_UPDATED同shell传播无丢失"
 else
     bad "审查4 SCRIPT_UPDATED: flag=${P1_UPD_FLAG}"
@@ -5253,11 +5246,11 @@ grep -q '✓ 时钟同步：NTP 已同步' <<< "${P3_CLOCK_OK}" \
 # 外部4 doctor CDN回源暴露警告
 CFG_FEATURES="cdn"; CFG_PORT=443; CFG_CDN_ORIGIN_PORT=23456
 DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
-doctor_cdn_origin_exposure | grep -q '✓ CDN 回源暴露.*全网开放.*秘密 WS 路径' \
+grep -q '✓ CDN 回源暴露.*全网开放.*秘密 WS 路径' <<< "$(doctor_cdn_origin_exposure)" \
     && ok "v2.6.0 doctor CDN回源全网开放说明不警告" || bad "v2.6.0 doctor CDN回源说明"
 CFG_CDN_ORIGIN_PORT=443
 DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
-doctor_cdn_origin_exposure | grep -q '✓ CDN 回源暴露.*共用.*全网开放.*秘密 WS 路径' \
+grep -q '✓ CDN 回源暴露.*共用.*全网开放.*秘密 WS 路径' <<< "$(doctor_cdn_origin_exposure)" \
     && ok "v2.6.0 doctor CDN回源共用主端口说明" || bad "v2.6.0 doctor CDN回源共用"
 
 # v2.6.0 ZT CLI 参数已移除（未知参数报错，不静默忽略）
@@ -6416,7 +6409,7 @@ else bad "v2.7.0 重加CDN复用提示"; fi
 
 # ---- v2.7.1 双机测试小修 ----
 if grep -q 'legacy_node_domain="${CFG_LEGACY_NODE_DOMAIN}"' "${SCRIPT_DIR}/install.sh" \
-    && grep -A2 '架构警告只在旧架构' "${SCRIPT_DIR}/install.sh" | grep -q 'legacy_node_domain'; then
+    && grep -q 'legacy_node_domain' <<< "$(grep -A2 '架构警告只在旧架构' "${SCRIPT_DIR}/install.sh")"; then
     ok "v2.7.1 更新架构警告只在旧架构迁移时提示"
 else bad "v2.7.1 架构警告条件"; fi
 if grep -q 'WARP 域名分流（开关/改域名/重新注册）' "${SCRIPT_DIR}/install.sh" \
@@ -7610,7 +7603,7 @@ else bad "v2.8.3 菜单删除多选: ${CFG_FEATURES} ${V283_MENU_DEL}"; fi
 # 菜单无更新项、入口自动检查；跳过开关与 README/usage 同步
 if ! grep -q '^menu_update()' "${SCRIPT_DIR}/install.sh" \
     && grep -q '^auto_check_updates()' "${SCRIPT_DIR}/install.sh" \
-    && grep -A8 '^menu_installed()' "${SCRIPT_DIR}/install.sh" | grep -q 'auto_check_updates' \
+    && grep -q 'auto_check_updates' <<< "$(grep -A8 '^menu_installed()' "${SCRIPT_DIR}/install.sh")" \
     && grep -q 'SINGBOX_LITE_NO_UPDATE_CHECK' "${SCRIPT_DIR}/install.sh" \
     && grep -q '每次运行自动检查更新' "${SCRIPT_DIR}/README.md" \
     && grep -q 'disable <功能>\[,<功能>...\]' "${SCRIPT_DIR}/install.sh" \
@@ -8246,7 +8239,7 @@ else bad "v2.8.6 实际端口显示: summary=${V286_SUMMARY} status=${V286_STATU
 # README：精简后保留必备内容，新增抗封锁设计；
 # 正常说明默认随机/自定/存量不迁移/改端口重新导入，
 # 不写默认随机高位的原因解释
-if grep -q '当前版本 v2.8.20' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.21' "${SCRIPT_DIR}/README.md" \
     && grep -q 'AnyTLS 端口 TCP（默认随机 20000–59999）' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量 AnyTLS 端口不迁移' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量 AnyTLS 端口不迁移' "${SCRIPT_DIR}/README.md" \
@@ -8483,7 +8476,7 @@ CFG_CDN_DOMAIN="${V287_SAVED_CDN_DOMAIN}"
 CFG_CDN_ORIGIN_PORT="${V287_SAVED_CDN_ORIGIN}"
 CFG_FEATURES="reality,anytls,hy2,cdn,camo"; write_env_file
 # README 同步两项新功能且保持精简/抗封锁节不动
-if grep -q '当前版本 v2.8.20' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.21' "${SCRIPT_DIR}/README.md" \
     && grep -q '裸格式代理' "${SCRIPT_DIR}/README.md" \
     && grep -q 'IP:端口:用户:密码' "${SCRIPT_DIR}/README.md" \
     && grep -q '自动探测 socks5/http' "${SCRIPT_DIR}/README.md" \
@@ -9128,10 +9121,10 @@ if [ "$(grep -c 'listen \[::\]' "${TMP}/nginx-ipv6.conf")" = "3" ] \
 else bad "v2.8.13 有IPv6监听"; fi
 reset_cfg
 if grep -q 'remove_managed_dir "${OPT_DIR}/bin" sing-box cloudflared' "${SCRIPT_DIR}/install.sh" \
-    && awk '/^remove_install_dirs\(\)/,/^}/' "${SCRIPT_DIR}/install.sh" | grep -q 'cloudflared-token'; then
+    && grep -q 'cloudflared-token' <<< "$(awk '/^remove_install_dirs\(\)/,/^}/' "${SCRIPT_DIR}/install.sh")"; then
     ok "v2.8.13 remove_install_dirs白名单含cloudflared与token"
 else bad "v2.8.13 白名单补漏"; fi
-if ! awk '/^test_nodes_run\(\)/,/^}/' "${SCRIPT_DIR}/install.sh" | grep -q 'nname_link' \
+if ! grep -q 'nname_link' <<< "$(awk '/^test_nodes_run\(\)/,/^}/' "${SCRIPT_DIR}/install.sh")" \
     && ! grep -q 'CFG_HY2_OBFS_PASSWORD="$(openssl rand -base64' "${SCRIPT_DIR}/install.sh"; then
     ok "v2.8.13 死代码删除+混淆密码统一gen_password"
 else bad "v2.8.13 死代码/密码统一"; fi
@@ -10219,12 +10212,9 @@ if grep -qx 'CapabilityBoundingSet=' "${AUD4_CF_UNIT}" \
     ok "批4 cloudflared unit沙箱补强且无SystemCallFilter"
 else bad "批4 cloudflared unit沙箱"; cat "${AUD4_CF_UNIT}"; fi
 # 3) repair 重写 units 才生效的路径 + REPAIR_SINCE 不抬
-if sed -n '/^cmd_repair()/,/^}/p' "${SCRIPT_DIR}/install.sh" \
-        | grep -q 'finish_change' \
-    && sed -n '/^finish_change()/,/^}/p' "${SCRIPT_DIR}/install.sh" \
-        | grep -q 'write_units' \
-    && sed -n '/^finish_change()/,/^}/p' "${SCRIPT_DIR}/install.sh" \
-        | grep -q 'daemon-reload' \
+if grep -q 'finish_change' <<< "$(sed -n '/^cmd_repair()/,/^}/p' "${SCRIPT_DIR}/install.sh")" \
+    && grep -q 'write_units' <<< "$(sed -n '/^finish_change()/,/^}/p' "${SCRIPT_DIR}/install.sh")" \
+    && grep -q 'daemon-reload' <<< "$(sed -n '/^finish_change()/,/^}/p' "${SCRIPT_DIR}/install.sh")" \
     && grep -qx 'REPAIR_SINCE="2.8.7"' "${SCRIPT_DIR}/install.sh"; then
     ok "批4 repair经finish_change重写units且REPAIR_SINCE保持2.8.7"
 else bad "批4 repair重写units路径"; fi
@@ -10336,8 +10326,7 @@ if [ "${AUD4_UPD_RC}" -ne 0 ] \
     ok "批4 cloudflared补装失败删本次新建二进制/unit"
 else bad "批4 cloudflared补装回滚: rc=${AUD4_UPD_RC} out=${AUD4_UPD_OUT}"; fi
 # trap 接入静态断言（中断走同一回滚）
-if sed -n '/^on_exit_trap()/,/^}/p' "${SCRIPT_DIR}/install.sh" \
-        | grep -q 'rollback_update_cloudflared'; then
+if grep -q 'rollback_update_cloudflared' <<< "$(sed -n '/^on_exit_trap()/,/^}/p' "${SCRIPT_DIR}/install.sh")"; then
     ok "批4 cloudflared事务中断trap回滚接入"
 else bad "批4 cloudflared trap接入"; fi
 reset_cfg; CFG_FEATURES="reality,tunnel,camo"; write_units; reset_cfg
@@ -10375,22 +10364,19 @@ rm -rf "${AUD4_TMPDIR}"
 AUD4_TMPDIR2="${TMP}/aud4-tmp2"; mkdir -p "${AUD4_TMPDIR2}"
 CFG_TOKEN="test-token-""dummy"
 AUD4_CF_OUT="$(TMPDIR="${AUD4_TMPDIR2}" cf_api_raw GET "/zones" 2>&1)"; AUD4_CF_RC=$?
+AUD4_CF_FN="$(sed -n '/^cf_api_raw()/,/^}/p' "${SCRIPT_DIR}/install.sh")"
+AUD4_WARP_FN="$(sed -n '/^warp_register_api_once()/,/^}/p' "${SCRIPT_DIR}/install.sh")"
 if [ "${AUD4_CF_RC}" -eq 0 ] \
     && [ -z "$(ls -A "${AUD4_TMPDIR2}")" ] \
-    && sed -n '/^cf_api_raw()/,/^}/p' "${SCRIPT_DIR}/install.sh" \
-        | grep -q 'make_secret_tmpdir' \
-    && ! sed -n '/^cf_api_raw()/,/^}/p' "${SCRIPT_DIR}/install.sh" \
-        | grep -q 'mktemp.*singbox-lite-cf' \
-    && sed -n '/^warp_register_api_once()/,/^}/p' "${SCRIPT_DIR}/install.sh" \
-        | grep -q 'make_secret_tmpdir' \
-    && ! sed -n '/^warp_register_api_once()/,/^}/p' "${SCRIPT_DIR}/install.sh" \
-        | grep -q 'mktemp.*singbox-lite-warp'; then
+    && grep -q 'make_secret_tmpdir' <<< "${AUD4_CF_FN}" \
+    && ! grep -q 'mktemp.*singbox-lite-cf' <<< "${AUD4_CF_FN}" \
+    && grep -q 'make_secret_tmpdir' <<< "${AUD4_WARP_FN}" \
+    && ! grep -q 'mktemp.*singbox-lite-warp' <<< "${AUD4_WARP_FN}"; then
     ok "批4 cf/WARP curl配置进0700目录且不残留"
 else bad "批4 cf/WARP secret目录 rc=${AUD4_CF_RC} out=${AUD4_CF_OUT}"; ls -la "${AUD4_TMPDIR2}"; fi
 rm -rf "${AUD4_TMPDIR2}"
 # 10) main 启动清理接线
-if sed -n '/^main()/,/^}/p' "${SCRIPT_DIR}/install.sh" \
-        | grep -q 'cleanup_stale_secret_tmpdirs'; then
+if grep -q 'cleanup_stale_secret_tmpdirs' <<< "$(sed -n '/^main()/,/^}/p' "${SCRIPT_DIR}/install.sh")"; then
     ok "批4 main启动清理残留接线"
 else bad "批4 main启动清理接线"; fi
 reset_cfg
@@ -10443,6 +10429,189 @@ AUD4_M="$(printf '1\n0\n0\n' | menu_logs 2>&1)"
     && ok "批4 其他子菜单取消回上一级不跳级" \
     || bad "批4 其他子菜单取消跳级: ${AUD4_M}"
 reset_cfg
+
+# ---- v2.8.21 GPT四项+Gemini六项 ----
+# 1) WARP 请求头 curl 注入：环境变量/候选含换行拒绝
+V21_WARP_OUT="$(warp_register_api_once 'pubkey' "$(printf 'v0a2158|a-1|okhttp\noutput = /tmp/evil')" 2>&1)"
+V21_WARP_RC=$?
+if [ "${V21_WARP_RC}" -ne 0 ] \
+    && grep -q '含控制字符' <<< "${V21_WARP_OUT}"; then
+    ok "v2.8.21 WARP UA换行注入拒绝"
+else bad "v2.8.21 WARP UA注入: rc=${V21_WARP_RC} out=${V21_WARP_OUT}"; fi
+V21_WARP_OUT="$(warp_register_api_once 'pubkey' "$(printf 'v0a2158|a-1\ninsecure|okhttp')" 2>&1)"
+[ $? -ne 0 ] && grep -q '含控制字符' <<< "${V21_WARP_OUT}" \
+    && ok "v2.8.21 WARP client-version换行注入拒绝" \
+    || bad "v2.8.21 WARP版本注入: ${V21_WARP_OUT}"
+# 2) CF_API_BASE 重定向校验（官方/localhost放行，第三方/userinfo拒绝）
+V21_CF_OK=1
+( CF_API_BASE='https://api.cloudflare.com/client/v4'; validate_env_overrides ) 2>/dev/null || V21_CF_OK=0
+( CF_API_BASE="http://127.0.0.1:${MOCK_PORT}"; validate_env_overrides ) 2>/dev/null || V21_CF_OK=0
+( CF_API_BASE='http://localhost:8080/client/v4'; validate_env_overrides ) 2>/dev/null || V21_CF_OK=0
+( CF_API_BASE='http://attacker.example'; validate_env_overrides ) 2>/dev/null && V21_CF_OK=0
+( CF_API_BASE='https://api.cloudflare.com.evil.example/client/v4'; validate_env_overrides ) 2>/dev/null && V21_CF_OK=0
+( CF_API_BASE='http://127.0.0.1:80@attacker.example'; validate_env_overrides ) 2>/dev/null && V21_CF_OK=0
+( CF_API_BASE='http://api.cloudflare.com/client/v4'; validate_env_overrides ) 2>/dev/null && V21_CF_OK=0
+[ "${V21_CF_OK}" -eq 1 ] \
+    && ok "v2.8.21 CF_API_BASE官方/localhost放行第三方与userinfo拒绝" \
+    || bad "v2.8.21 CF_API_BASE校验"
+# 3) PREFIX 路径校验
+V21_PF_OK=1
+( PREFIX="${TMP}/prefix"; validate_env_overrides ) 2>/dev/null || V21_PF_OK=0
+( PREFIX=''; validate_env_overrides ) 2>/dev/null || V21_PF_OK=0
+( PREFIX='relative/path'; validate_env_overrides ) 2>/dev/null && V21_PF_OK=0
+( PREFIX='/tmp/has space'; validate_env_overrides ) 2>/dev/null && V21_PF_OK=0
+( PREFIX="$(printf '/tmp/x\nExecStart=/bin/evil')"; validate_env_overrides ) 2>/dev/null && V21_PF_OK=0
+( PREFIX='/tmp/trail/'; validate_env_overrides ) 2>/dev/null && V21_PF_OK=0
+[ "${V21_PF_OK}" -eq 1 ] \
+    && ok "v2.8.21 PREFIX绝对路径校验拒空格换行相对路径" \
+    || bad "v2.8.21 PREFIX校验"
+# main 入口接线（执行模式才校验）
+if grep -q 'validate_env_overrides' \
+        <<< "$(sed -n '/^main()/,/^}/p' "${SCRIPT_DIR}/install.sh")"; then
+    ok "v2.8.21 validate_env_overrides接main入口"
+else bad "v2.8.21 validate接线"; fi
+# 4) cloudflared 更新 daemon-reload/enable 失败回滚
+mkdir -p "$(dirname "${CLOUDFLARED_BIN}")" "${UNIT_DIR}" "$(dirname "${LOGROTATE_PATH}")"
+printf 'OLD-BIN\n' > "${CLOUDFLARED_BIN}"; chmod +x "${CLOUDFLARED_BIN}"
+printf 'OLD-CF-UNIT\n' > "${UNIT_DIR}/${UNIT_CLOUDFLARED}"
+V21_SYSLOG="${TMP}/v21-systemctl.log"; : > "${V21_SYSLOG}"
+V21_UPD_OUT="$(
+    require_installed() { :; }
+    cloudflared_current_version() { printf '2026.1.0'; }
+    download_cloudflared() {
+        printf 'NEW-BIN\n' > "$2"; DOWNLOADED_CLOUDFLARED_VERSION="2026.2.0"
+    }
+    systemctl() {
+        printf '%s\n' "$*" >> "${V21_SYSLOG}"
+        case "$1" in
+            is-enabled) printf 'enabled\n' ;;
+            is-active) printf 'active\n' ;;
+            daemon-reload) return 1 ;;
+        esac
+        return 0
+    }
+    restart_service() { return 0; }
+    TMP_DIR=""; TMP_OWNER_PID=""
+    CFG_FEATURES="tunnel,camo" ASSUME_YES=1 \
+        UPD_CLOUDFLARED_LATEST="2026.2.0" cmd_update_cloudflared 2>&1
+)"
+V21_UPD_RC=$?
+if [ "${V21_UPD_RC}" -ne 0 ] \
+    && grep -q 'daemon-reload 失败' <<< "${V21_UPD_OUT}" \
+    && [ "$(cat "${CLOUDFLARED_BIN}")" = "OLD-BIN" ] \
+    && [ "$(cat "${UNIT_DIR}/${UNIT_CLOUDFLARED}")" = "OLD-CF-UNIT" ]; then
+    ok "v2.8.21 cloudflared daemon-reload失败回滚旧二进制+unit"
+else bad "v2.8.21 daemon-reload回滚: rc=${V21_UPD_RC} out=${V21_UPD_OUT}"; fi
+printf 'OLD-BIN\n' > "${CLOUDFLARED_BIN}"; chmod +x "${CLOUDFLARED_BIN}"
+printf 'OLD-CF-UNIT\n' > "${UNIT_DIR}/${UNIT_CLOUDFLARED}"
+V21_UPD_OUT="$(
+    require_installed() { :; }
+    cloudflared_current_version() { printf '2026.1.0'; }
+    download_cloudflared() {
+        printf 'NEW-BIN\n' > "$2"; DOWNLOADED_CLOUDFLARED_VERSION="2026.2.0"
+    }
+    systemctl() {
+        case "$1" in
+            is-enabled) printf 'enabled\n' ;;
+            is-active) printf 'active\n' ;;
+            enable) return 1 ;;
+        esac
+        return 0
+    }
+    restart_service() { return 0; }
+    TMP_DIR=""; TMP_OWNER_PID=""
+    CFG_FEATURES="tunnel,camo" ASSUME_YES=1 \
+        UPD_CLOUDFLARED_LATEST="2026.2.0" cmd_update_cloudflared 2>&1
+)"
+V21_UPD_RC=$?
+if [ "${V21_UPD_RC}" -ne 0 ] \
+    && grep -q 'enable .* 失败' <<< "${V21_UPD_OUT}" \
+    && [ "$(cat "${CLOUDFLARED_BIN}")" = "OLD-BIN" ]; then
+    ok "v2.8.21 cloudflared enable失败回滚"
+else bad "v2.8.21 enable回滚: rc=${V21_UPD_RC} out=${V21_UPD_OUT}"; fi
+reset_cfg
+# 5) yaml_scalar short-id 浮点误判 + 关键字大小写/.inf/.nan
+V21_YAML_OK=1
+[ "$(yaml_scalar '123456789012e456')" = '"123456789012e456"' ] || V21_YAML_OK=0
+[ "$(yaml_scalar '1e999')" = '"1e999"' ] || V21_YAML_OK=0
+[ "$(yaml_scalar 'True')" = '"True"' ] || V21_YAML_OK=0
+[ "$(yaml_scalar 'FALSE')" = '"FALSE"' ] || V21_YAML_OK=0
+[ "$(yaml_scalar '.inf')" = '".inf"' ] || V21_YAML_OK=0
+[ "$(yaml_scalar '.NaN')" = '".NaN"' ] || V21_YAML_OK=0
+[ "$(yaml_scalar 'example.com')" = 'example.com' ] || V21_YAML_OK=0
+grep -q 'short-id: "$(yaml_dq_escape' "${SCRIPT_DIR}/install.sh" || V21_YAML_OK=0
+[ "${V21_YAML_OK}" -eq 1 ] \
+    && ok "v2.8.21 yaml short-id科学计数/关键字大小写加引号" \
+    || bad "v2.8.21 yaml_scalar"
+# 6) 裸格式危险提示不重复：resolve 不走子 shell，确认哈希保留
+#    （静态接线 + 全局变量行为）
+if ! grep -q 'file="$(resolve_outbound_source' "${SCRIPT_DIR}/install.sh" \
+    && grep -q 'RESOLVED_OUTBOUND_FILE=' "${SCRIPT_DIR}/install.sh"; then
+    ok "v2.8.21 resolve_outbound_source改全局变量不走子shell"
+else bad "v2.8.21 resolve全局变量"; fi
+# 7) BOM：state_file_value 与 write_env_file 磁盘预检剥 BOM
+mkdir -p "${ETC_DIR}"
+printf '\357\273\277STATE_VERSION=99\nSCRIPT_VERSION=2.8.21\n' > "${ENV_PATH}"
+if [ "$(state_file_value STATE_VERSION)" = "99" ] \
+    && ! ( check_state_writable ) 2>/dev/null; then
+    ok "v2.8.21 BOM首行STATE_VERSION可读且版本门拦截"
+else bad "v2.8.21 BOM state_file_value: [$(state_file_value STATE_VERSION)]"; fi
+# BOM + b64 损坏字段在首行：write_env_file 预检须检出
+V21_B64_KEY="$(printf '%s\n' "${CFG_FIELD_REGISTRY[@]}" \
+    | awk -F'|' '$4=="b64"{print $1; exit}')"
+printf '\357\273\277%s=!!!bad!!!\nSTATE_VERSION=2\n' "${V21_B64_KEY}" > "${ENV_PATH}"
+reset_cfg
+if ( write_env_file ) >/dev/null 2>&1; then
+    bad "v2.8.21 BOM首行b64损坏未被预检拦截"
+else
+    ok "v2.8.21 BOM首行b64损坏write预检拦截"
+fi
+rm -f "${ENV_PATH}"; reset_cfg; write_env_file
+# 8) 孤儿凭据 set-binding none 可解绑、绑协议拒绝
+reset_cfg; CFG_FEATURES="reality,camo"; CFG_PORT=443
+write_env_file
+mkdir -p "${OUTBOUNDS_DIR}" "${CREDENTIALS_DIR}"
+rm -f "${OUTBOUNDS_DIR}/orphan1.json"
+printf '{"bindings":"reality","reality_uuid":"11111111-2222-3333-4444-555555555555"}\n' \
+    > "${CREDENTIALS_DIR}/orphan1.json"
+V21_ORPH_OUT="$(ASSUME_YES=1 cmd_set_binding orphan1 reality 2>&1)"
+V21_ORPH_RC=$?
+if [ "${V21_ORPH_RC}" -ne 0 ] \
+    && grep -q '孤儿凭据' <<< "${V21_ORPH_OUT}"; then
+    ok "v2.8.21 孤儿凭据绑协议拒绝"
+else bad "v2.8.21 孤儿绑协议: rc=${V21_ORPH_RC} out=${V21_ORPH_OUT}"; fi
+# finish_change 依赖服务 mock：只验解绑逻辑到 gen_credentials 前的
+# 放行——用子 shell 桩掉 finish_change/print_client_info
+V21_ORPH_OUT="$(
+    finish_change() { :; }
+    print_client_info() { :; }
+    warn_if_node_pool_empty() { :; }
+    ASSUME_YES=1 cmd_set_binding orphan1 none 2>&1
+)"
+V21_ORPH_RC=$?
+if [ "${V21_ORPH_RC}" -eq 0 ] \
+    && [ -z "$(outbound_bindings orphan1)" ]; then
+    ok "v2.8.21 孤儿凭据set-binding none解绑成功"
+else bad "v2.8.21 孤儿解绑: rc=${V21_ORPH_RC} out=${V21_ORPH_OUT} bindings=[$(outbound_bindings orphan1)]"; fi
+rm -f "${CREDENTIALS_DIR}/orphan1.json"
+reset_cfg
+# 9) remove_install_dirs 白名单补 publish/tmp 残留
+mkdir -p "${ETC_DIR}"
+: > "${ETC_DIR}/.config-publish.abc123"
+: > "${ETC_DIR}/.nginx-publish.def456"
+: > "${ETC_DIR}/cloudflared-token.tmp"
+remove_install_dirs >/dev/null 2>&1 || true
+if [ ! -e "${ETC_DIR}/.config-publish.abc123" ] \
+    && [ ! -e "${ETC_DIR}/.nginx-publish.def456" ] \
+    && [ ! -e "${ETC_DIR}/cloudflared-token.tmp" ]; then
+    ok "v2.8.21 ETC白名单清publish与token.tmp残留"
+else bad "v2.8.21 ETC白名单残留未清"; ls -a "${ETC_DIR}"; fi
+# 10) REPAIR_SINCE 保持 2.8.7
+grep -qx 'REPAIR_SINCE="2.8.7"' "${SCRIPT_DIR}/install.sh" \
+    && ok "v2.8.21 REPAIR_SINCE保持2.8.7静默加固" \
+    || bad "v2.8.21 REPAIR_SINCE被抬"
+reset_cfg
+
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]

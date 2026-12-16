@@ -41,7 +41,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.8.20"
+SCRIPT_VERSION="2.8.21"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -347,6 +347,33 @@ reset_cfg
 log()  { printf '%s\n\n' "$*"; }
 warn() { printf '警告: %s\n\n' "$*" >&2; }
 die()  { printf '错误: %s\n\n' "$*" >&2; exit 1; }
+
+validate_env_overrides() {
+    # 环境变量覆盖校验（main 入口执行，source 测试不触发）：
+    # 这些变量以 root 身份决定路径与 API 目标，含控制字符/
+    # 换行可注入 systemd unit 或把 CF Token 发往第三方，
+    # 入口统一拒绝，不带病运行。
+    if [ -n "${PREFIX}" ]; then
+        case "${PREFIX}" in
+            /*) ;;
+            *) die "SINGBOX_LITE_PREFIX 必须是绝对路径: ${PREFIX}" ;;
+        esac
+        case "${PREFIX}" in
+            *[!A-Za-z0-9/._-]*)
+                die "SINGBOX_LITE_PREFIX 含不支持的字符（只允许字母/数字/._-/，拒绝空格与控制字符防 unit 注入）: ${PREFIX}" ;;
+        esac
+        case "${PREFIX}" in
+            */) die "SINGBOX_LITE_PREFIX 不能以 / 结尾: ${PREFIX}" ;;
+        esac
+    fi
+    # 严格正则（不用通配：127.0.0.1:80@evil 的 userinfo
+    # 形态通配会误放，实际主机是 evil）。官方地址或本机
+    # mock（127.0.0.1/localhost，可带端口/路径）才放行。
+    if ! printf '%s' "${CF_API_BASE}" | grep -Eq \
+        '^https://api\.cloudflare\.com/client/v4/?$|^https?://(127\.0\.0\.1|localhost)(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$'; then
+        die "SINGBOX_CF_API_BASE 不在允许范围（只允许官方 https://api.cloudflare.com/client/v4 或本机 127.0.0.1/localhost 测试地址，拒绝把 Cloudflare Token 发往第三方）: ${CF_API_BASE}"
+    fi
+}
 
 cleanup_tmp() {
     # 只删自己创建的临时目录：menu_run 子 shell 继承父进程的
@@ -2155,8 +2182,19 @@ yaml_scalar() {
     # 原样输出保持既有格式；含特殊字符、或会被解析成
     # bool/null/数字的值（状态被手改时）改双引号转义，
     # 不让一个字段注入/损坏整个 YAML。
+    local lower
+    lower="$(printf '%s' "$1" | tr 'A-Z' 'a-z')"
+    case "${lower}" in
+        ''|true|false|null|yes|no|on|off|'~'|'.inf'|'-inf'|'+inf'|'.nan')
+            printf '"%s"' "$(yaml_dq_escape "$1")"; return 0 ;;
+    esac
+    # 科学计数形态（如 short-id 恰为 123456789012e456）会被
+    # YAML 解析成浮点甚至 +Inf，必须加引号保字符串。
+    if printf '%s' "$1" | grep -Eq '^[+-]?[0-9]+(\.[0-9]*)?([eE][+-]?[0-9]+)?$'; then
+        printf '"%s"' "$(yaml_dq_escape "$1")"; return 0
+    fi
     case "$1" in
-        ''|*[!A-Za-z0-9._:-]*|true|false|null|yes|no|on|off|'~')
+        *[!A-Za-z0-9._:-]*)
             printf '"%s"' "$(yaml_dq_escape "$1")" ;;
         *[!0-9]*)
             printf '%s' "$1" ;;
@@ -5192,8 +5230,9 @@ remove_install_dirs() {
         nodes.txt nodes.txt.tmp ddns-status renew-status \
         update-check-cache update-check-cache.tmp \
         warp.json warp.json.tmp ssl-quiet-main ssl-quiet-camo \
-        cloudflared-token \
+        cloudflared-token cloudflared-token.tmp \
         '.config.*' '.config-bak.*' \
+        '.config-publish.*' '.nginx-publish.*' \
         || failures="${failures} ${ETC_DIR}"
     remove_managed_dir "${WEB_ROOT}" index.html notice.html \
         systems.html help.html 404.html login.html announcements.html \
@@ -5347,7 +5386,10 @@ state_file_value() {
     # 口径（此前取首行，版本门与实际读入判定不一致可绕过）；
     # 行尾 CR（CRLF 状态文件）剥掉，不进值。
     [ -f "${ENV_PATH}" ] || return 0
-    sed -n "s/^$1=//p" "${ENV_PATH}" | tail -n 1 | tr -d '\r'
+    # 首行 BOM 先剥（与 read_env_file 同口径）：BOM 在首行
+    # STATE_VERSION 前时 ^键= 匹配不到，版本门会被绕过。
+    sed '1s/^\xef\xbb\xbf//' "${ENV_PATH}" \
+        | sed -n "s/^$1=//p" | tail -n 1 | tr -d '\r'
 }
 
 check_state_writable() {
@@ -5393,6 +5435,7 @@ write_env_file() {
         local -A _dlast=()
         while IFS= read -r _dline || [ -n "${_dline}" ]; do
             _dline="${_dline%$'\r'}"
+            _dline="${_dline#$'\357\273\277'}"
             case "${_dline}" in *=*) ;; *) continue ;; esac
             _dkey="${_dline%%=*}"; _dval="${_dline#*=}"
             # 重复键只看最后一行（与 read_env_file 同口径）：
@@ -8043,6 +8086,16 @@ warp_register_api_once() {
     local api_path client_version user_agent
     api_path="${cand%%|*}"; cand="${cand#*|}"
     client_version="${cand%%|*}"; user_agent="${cand#*|}"
+    # client_version/user_agent 可来自环境变量或存量状态，
+    # 下面拼进 curl -K 配置文件：含控制字符（尤其换行）
+    # 可注入任意 curl 配置行（output 等），直接拒绝；
+    # 引号/反斜杠经 curl_proxy_config_escape 转义。
+    if value_has_control_chars "${client_version}" \
+        || value_has_control_chars "${user_agent}" \
+        || value_has_control_chars "${api_path}"; then
+        printf 'WARP 客户端版本/User-Agent 含控制字符，已拒绝注册请求。' >&2
+        return 1
+    fi
     local install_id fcm tos
     install_id="$(warp_random_token 22)"
     fcm="${install_id}:APA91b$(warp_random_token 134)"
@@ -8064,8 +8117,10 @@ warp_register_api_once() {
     chmod 600 "${tmp_cfg}" "${tmp_body}"
     printf '%s' "${body}" > "${tmp_body}"
     {
-        printf 'header = "CF-Client-Version: %s"\n' "${client_version}"
-        printf 'header = "User-Agent: %s"\n' "${user_agent}"
+        printf 'header = "CF-Client-Version: %s"\n' \
+            "$(curl_proxy_config_escape "${client_version}")"
+        printf 'header = "User-Agent: %s"\n' \
+            "$(curl_proxy_config_escape "${user_agent}")"
         printf 'header = "Content-Type: application/json"\n'
         printf 'header = "Accept: application/json"\n'
     } > "${tmp_cfg}"
@@ -10825,7 +10880,7 @@ print_client_info() {
     client-fingerprint: chrome
     reality-opts:
       public-key: $(yaml_scalar "${CFG_REALITY_PUBLIC_KEY}")
-      short-id: $(yaml_scalar "${CFG_REALITY_SHORT_ID}")"
+      short-id: "$(yaml_dq_escape "${CFG_REALITY_SHORT_ID}")""
                         ;;
                     anytls)
                         local pw
@@ -15490,27 +15545,29 @@ menu_show_nodes() {
     done
 }
 
+RESOLVED_OUTBOUND_FILE=""
 resolve_outbound_source() {
     # $1: outbound JSON 文件路径、节点链接或裸格式代理
-    # （IP:端口:用户:密码 等）。输出可读的 JSON 文件路径；
-    # 链接/裸格式解析到临时文件。失败 die（命令行路径，
-    # 不回显输入，内含凭据）。
+    # （IP:端口:用户:密码 等）。结果写全局
+    # RESOLVED_OUTBOUND_FILE（不用命令替换子 shell：
+    # 裸格式私网危险确认记入 DANGER_CONFIRMED_HASHES，
+    # 子 shell 退出即丢失，validate 阶段会重复询问）。
+    # 失败 die（命令行路径，不回显输入，内含凭据）。
+    RESOLVED_OUTBOUND_FILE=""
     case "$1" in
         *://*)
             make_tmp
-            local out="${TMP_DIR}/link-outbound-$$.json"
-            parse_outbound_link "$1" "${out}" \
-                || die "节点链接解析失败，已取消。"
-            printf '%s' "${out}" ;;
+            RESOLVED_OUTBOUND_FILE="${TMP_DIR}/link-outbound-$$.json"
+            parse_outbound_link "$1" "${RESOLVED_OUTBOUND_FILE}" \
+                || die "节点链接解析失败，已取消。" ;;
         *)
             if [ -r "$1" ]; then
-                printf '%s' "$1"
+                RESOLVED_OUTBOUND_FILE="$1"
             else
                 make_tmp
-                local out="${TMP_DIR}/link-outbound-$$.json"
-                parse_outbound_link "$1" "${out}" \
+                RESOLVED_OUTBOUND_FILE="${TMP_DIR}/link-outbound-$$.json"
+                parse_outbound_link "$1" "${RESOLVED_OUTBOUND_FILE}" \
                     || die "出站来源解析失败（不是可读文件、节点链接或裸格式代理），已取消。"
-                printf '%s' "${out}"
             fi
             ;;
     esac
@@ -15534,7 +15591,7 @@ cmd_add_outbound() {
         orphan_cred=1
         warn "发现出站 ${name} 的孤儿凭据文件（出站文件已不存在），添加时将丢弃旧凭据/绑定并全新生成，旧节点链接不会复活。"
     fi
-    file="$(resolve_outbound_source "${file}")"
+    resolve_outbound_source "${file}"; file="${RESOLVED_OUTBOUND_FILE}"
     local otype
     otype="$(validate_outbound_json "${file}")" \
         || die "出站 ${name} 校验失败，已取消添加。"
@@ -15596,7 +15653,7 @@ cmd_edit_outbound() {
         || die "出站名字不合法: ${name}（1-32 位字母/数字/连字符/下划线，不能是 direct）。"
     [ -f "${OUTBOUNDS_DIR}/${name}.json" ] \
         || die "没有名为 ${name} 的中转出站。$0 list-outbounds 查看。"
-    file="$(resolve_outbound_source "${file}")"
+    resolve_outbound_source "${file}"; file="${RESOLVED_OUTBOUND_FILE}"
     local otype
     otype="$(validate_outbound_json "${file}")" \
         || die "出站 ${name} 校验失败，已取消编辑。"
@@ -15719,8 +15776,16 @@ cmd_set_binding() {
         || die "direct 不参与绑定调整：始终绑全部已启用协议，每个协议的 -direct 节点是常驻基础。绑定只用于中转出站。"
     validate_outbound_name "${name}" \
         || die "出站名字不合法: ${name}（1-32 位字母/数字/连字符/下划线，不能是 direct）。"
+    local orphan=0
     if [ ! -f "${OUTBOUNDS_DIR}/${name}.json" ]; then
-        die "没有名为 ${name} 的出站。$0 list-outbounds 查看。"
+        # 孤儿凭据（绑定了协议但出站文件丢失）：允许
+        # set-binding <name> none 解绑清理（validate 提示
+        # 的修复路径必须走得通），其余绑定仍拒绝。
+        if [ -f "${CREDENTIALS_DIR}/${name}.json" ]; then
+            orphan=1
+        else
+            die "没有名为 ${name} 的出站。$0 list-outbounds 查看。"
+        fi
     fi
     # 区分未传与显式 none：空字符串参数视为未传（main 旧版会传空），
     # 未传时交互询问、非交互报错，绝不默认清成 none。
@@ -15735,6 +15800,9 @@ cmd_set_binding() {
         die "缺少绑定协议：set-binding ${name} reality,anytls（或 all；none 清空绑定）。"
     fi
     bindings="$(normalize_bindings "${bindings}")" || die "绑定协议不合法，已取消。"
+    if [ "${orphan}" -eq 1 ] && [ -n "${bindings}" ]; then
+        die "出站 ${name} 缺少出站文件（孤儿凭据），只能 set-binding ${name} none 解绑清理；要恢复节点请先恢复出站文件或重新 add-outbound。"
+    fi
     local stored_bindings
     stored_bindings="${bindings}"
     confirm "确认把出站 ${name} 的绑定改为 ${bindings:-未绑定（仅存储）}？（解绑组合节点消失但凭据保留，新绑组合生成凭据；none 清空绑定仅存储）" || return 1
@@ -18276,8 +18344,18 @@ cmd_update_cloudflared() {
     mkdir -p "$(dirname "${CLOUDFLARED_BIN}")"
     install -m 0755 "${TMP_DIR}/cloudflared" "${CLOUDFLARED_BIN}"
     write_units
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    systemctl enable ${UNIT_CLOUDFLARED} >/dev/null 2>&1 || true
+    # daemon-reload 失败不能吞：新 unit 已落盘但 systemd
+    # 内存里还是旧 unit，restart 成功也会留磁盘/内存不一致，
+    # 必须回滚报错。enable 失败同理（原 enabled 状态恢复
+    # 不了即更新不完整），走同一回滚路径。
+    if ! systemctl daemon-reload >/dev/null 2>&1; then
+        rollback_update_cloudflared
+        die "cloudflared 更新失败：systemd daemon-reload 失败，已恢复旧版 ${current:-未安装}（旧 unit 与服务状态同步恢复）。"
+    fi
+    if ! systemctl enable ${UNIT_CLOUDFLARED} >/dev/null 2>&1; then
+        rollback_update_cloudflared
+        die "cloudflared 更新失败：systemctl enable ${UNIT_CLOUDFLARED} 失败，已恢复旧版 ${current:-未安装}（旧 unit 与服务状态同步恢复）。"
+    fi
     if restart_service ${UNIT_CLOUDFLARED}; then
         UPDATE_CLOUDFLARED_SWAP_ARMED=0
         UPDATE_CLOUDFLARED_BACKUP=""
@@ -19858,6 +19936,7 @@ cli_validate_opts() {
 }
 
 main() {
+    validate_env_overrides
     # 内部命令：脚本更新后由旧进程调新脚本子进程做状态迁移。
     # 不取运行锁（父进程持有），且须带 SINGBOX_LITE_MIGRATE=1，
     # 不出现在 usage 里。
