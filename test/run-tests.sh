@@ -4136,9 +4136,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.8.15"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.8.15' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.8.15" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.8.16"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.8.16' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.8.16" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -8245,7 +8245,7 @@ else bad "v2.8.6 实际端口显示: summary=${V286_SUMMARY} status=${V286_STATU
 # README：精简后保留必备内容，新增抗封锁设计；
 # 正常说明默认随机/自定/存量不迁移/改端口重新导入，
 # 不写默认随机高位的原因解释
-if grep -q '当前版本 v2.8.15' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.16' "${SCRIPT_DIR}/README.md" \
     && grep -q 'AnyTLS 端口 TCP（默认随机 20000–59999）' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量 AnyTLS 端口不迁移' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量 AnyTLS 端口不迁移' "${SCRIPT_DIR}/README.md" \
@@ -8482,7 +8482,7 @@ CFG_CDN_DOMAIN="${V287_SAVED_CDN_DOMAIN}"
 CFG_CDN_ORIGIN_PORT="${V287_SAVED_CDN_ORIGIN}"
 CFG_FEATURES="reality,anytls,hy2,cdn,camo"; write_env_file
 # README 同步两项新功能且保持精简/抗封锁节不动
-if grep -q '当前版本 v2.8.15' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.16' "${SCRIPT_DIR}/README.md" \
     && grep -q '裸格式代理' "${SCRIPT_DIR}/README.md" \
     && grep -q 'IP:端口:用户:密码' "${SCRIPT_DIR}/README.md" \
     && grep -q '自动探测 socks5/http' "${SCRIPT_DIR}/README.md" \
@@ -8645,6 +8645,9 @@ case "$1" in
         printf 'RESULT:DONE\n' ;;
     progressshort)
         with_progress '短操作' sleep 0.1
+        printf 'RESULT:DONE\n' ;;
+    progressapi)
+        with_progress_tty '读取 Cloudflare 域名' sleep 1
         printf 'RESULT:DONE\n' ;;
     longmenu)
         menu_choose '测试菜单:' '0' '退出' '选择: ' \
@@ -9169,6 +9172,21 @@ V2815_TTYOUT="$(with_progress_tty '内部等待' printf 'x' 2>"${TMP}/v2815-err3
 if [ "${V2815_TTYOUT}" = "x" ] && [ ! -s "${TMP}/v2815-err3" ]; then
     ok "v2.8.15 内部等待非tty静默"
 else bad "v2.8.15 tty静默: ${V2815_TTYOUT}"; fi
+
+# ---- v2.8.16 进度提示漏覆盖（增 Tunnel 读域名空白）----
+# 内部等待 0.3 秒即显示运行中（不等 2 秒），一串短 API
+# 请求不再整段空白；完成行仍只在 >=2 秒时打。
+V2816_API="$(run_v289_pty progressapi '')"
+if grep -q '运行中：读取 Cloudflare 域名' <<< "${V2816_API}" \
+    && grep -q 'RESULT:DONE' <<< "${V2816_API}"; then
+    ok "v2.8.16 内部等待0.3秒显示运行中"
+else bad "v2.8.16 内部等待: ${V2816_API}"; fi
+if [ "$(cf_api_label GET '/zones?per_page=50&page=1')" = "读取 Cloudflare 域名" ] \
+    && [ "$(cf_api_label GET '/user/tokens/verify')" = "验证 Cloudflare Token" ] \
+    && grep -q 'cf_verify_and_list_zones' "${SCRIPT_DIR}/install.sh" \
+    && grep -q 'with_progress_tty "校验 Cloudflare 域名权限"' "${SCRIPT_DIR}/install.sh"; then
+    ok "v2.8.16 API进度文案与阶段聚合"
+else bad "v2.8.16 API文案/聚合"; fi
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]

@@ -41,7 +41,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.8.15"
+SCRIPT_VERSION="2.8.16"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -1525,12 +1525,17 @@ with_progress() {
     local out=/dev/stderr
     [ -w /dev/tty ] && out=/dev/tty
     local delay="${SINGBOX_LITE_PROGRESS_DELAY:-2}"
+    # 显示延迟可细到 0.1 秒（内部 API 等待用 0.3 秒：一串
+    # 单个 <2 秒的请求总时长很长，若每个请求都等 2 秒才
+    # 显示，整段等待全程空白）。完成行阈值与显示延迟分离，
+    # 仍按 delay 秒，避免短请求刷完成行。
+    local delay_tenths="${PROGRESS_DELAY_TENTHS:-$((delay * 10))}"
     (
         trap 'printf "\r\033[K\033[?25h" >"${out}" 2>/dev/null; exit 0' TERM INT
         # 延迟期内小步睡，被 kill 时 trap 能及时响应，
         # 不拖慢短操作。
         local waited=0
-        while [ "${waited}" -lt $((delay * 10)) ]; do
+        while [ "${waited}" -lt "${delay_tenths}" ]; do
             kill -0 $$ 2>/dev/null || exit 0
             sleep 0.1
             waited=$((waited + 1))
@@ -1567,10 +1572,13 @@ with_progress() {
 
 with_progress_tty() {
     # 高频/内部等待（CF API、服务启停、真连测试等）专用：
-    # 只在 tty 显示运行中提示，非 tty 静默不刷日志。
+    # 只在 tty 显示运行中提示，非 tty 静默不刷日志。显示
+    # 延迟 0.3 秒（不等 2 秒）：这类等待常是一串短请求，
+    # 逐个等 2 秒等于全程无提示（v2.8.16 修复增 Tunnel
+    # 时读域名空白）。完成行仍只在 >=2 秒时打。
     local label="$1"; shift
     if progress_available; then
-        with_progress "${label}" "$@"
+        PROGRESS_DELAY_TENTHS=3 with_progress "${label}" "$@"
         return $?
     fi
     "$@"
@@ -5207,6 +5215,21 @@ EOF
 }
 
 
+cf_api_label() {
+    # $1 方法 $2 路径。进度提示文案：说明正在做什么，
+    # 而不是笼统的「Cloudflare API 请求」。
+    case "$2" in
+        /user/tokens/verify) printf '验证 Cloudflare Token' ;;
+        /zones\?*|/zones) printf '读取 Cloudflare 域名' ;;
+        */dns_records*) printf '同步 Cloudflare DNS 记录' ;;
+        */rulesets*) printf '校验 Cloudflare 规则权限' ;;
+        */settings/*) printf '校验 Cloudflare 域名设置' ;;
+        *tunnels*) printf 'Cloudflare Tunnel API' ;;
+        /accounts*) printf '读取 Cloudflare 账户' ;;
+        *) printf 'Cloudflare API 请求' ;;
+    esac
+}
+
 cf_api_raw() {
     # $1 方法, $2 路径, $3 body（可空）。成功输出响应并返回 0；
     # 失败输出响应（可能为空）并返回 1，CF_HTTP_CODE 记录状态码。
@@ -5230,7 +5253,7 @@ cf_api_raw() {
         local curl_args=(-sS --connect-timeout 10 --max-time 30
             -K "${tmp_cfg}" -X "${method}" -o "${tmp_out}" -w '%{http_code}')
         [ -n "${body}" ] && curl_args+=(--data "@${tmp_body}")
-        http_code="$(with_progress_tty "Cloudflare API 请求" \
+        http_code="$(with_progress_tty "$(cf_api_label "${method}" "${path}")" \
             curl "${curl_args[@]}" "${CF_API_BASE}${path}" 2>/dev/null \
             || printf '000')"
         response="$(cat "${tmp_out}" 2>/dev/null || true)"
@@ -5291,6 +5314,20 @@ cf_list_zones() {
     done
     CF_ZONES_JSON="${all}"
     printf '%s' "${all}"
+}
+
+_cf_verify_and_list_zones_inner() {
+    cf_verify_token || return 1
+    cf_list_zones >/dev/null || return 2
+    return 0
+}
+
+cf_verify_and_list_zones() {
+    # 验证 Token + 列域名聚合为一个进度阶段（返回 1=验证
+    # 失败 2=列域名失败），避免一串短请求逐个等提示延迟、
+    # 整段空白。增 Tunnel 时用户实测漏提示即此处。
+    with_progress_tty "读取 Cloudflare 域名" \
+        _cf_verify_and_list_zones_inner
 }
 
 cf_zone_id_for() {
@@ -5367,6 +5404,10 @@ cf_probe_ruleset_edit() {
 }
 
 cf_probe_zone() {
+    with_progress_tty "校验 Cloudflare 域名权限" _cf_probe_zone_inner "$@"
+}
+
+_cf_probe_zone_inner() {
     # $1 zone_id, $2 是否需要 Origin Rules（1/0）。
     # 分层探针：读 DNS -> 写测试 TXT 再删 -> 规则集列表（分页）->
     # Origin/Cache Edit 无副作用写验证（已有 ruleset 时原样 PUT
@@ -5689,6 +5730,10 @@ cf_check_one_dns_conflict() {
 }
 
 cf_check_dns_conflicts() {
+    with_progress_tty "检查 Cloudflare DNS 冲突" _cf_check_dns_conflicts_inner "$@"
+}
+
+_cf_check_dns_conflicts_inner() {
     # $1 zone_id, 其余为域名（伪装/CDN）。逐个冲突检测，
     # 任一取消返回 1。安装（含备份证书自动设置域名）、增协议、
     # 修改改域名共用同一逻辑。
@@ -6256,6 +6301,10 @@ prompt_tunnel_prefix() {
 }
 
 cf_account_id_for_zone() {
+    with_progress_tty "读取 Cloudflare 账户" _cf_account_id_for_zone_inner "$@"
+}
+
+_cf_account_id_for_zone_inner() {
     # $1 zone 名 -> account id（zone 所属账户）。优先已列 zones，
     # 其次按名查 zone，最后 /accounts 取第一个。
     local id=""
@@ -6277,6 +6326,10 @@ cf_account_id_for_zone() {
 }
 
 cf_probe_tunnel() {
+    with_progress_tty "校验 Cloudflare Tunnel 权限" _cf_probe_tunnel_inner "$@"
+}
+
+_cf_probe_tunnel_inner() {
     # $1 account_id。只读列隧道探权限；失败写 CF_MISSING_PERMISSIONS。
     if cf_api_raw GET "/accounts/$1/cfd_tunnel?is_deleted=false&per_page=1" >/dev/null; then
         return 0
@@ -11297,10 +11350,11 @@ prompt_token_and_zones() {
             continue
         fi
         CFG_TOKEN="${token}"
-        local fail_reason=""
-        if ! cf_verify_token; then
+        local fail_reason="" vrc=0
+        cf_verify_and_list_zones || vrc=$?
+        if [ "${vrc}" -eq 1 ]; then
             fail_reason="Cloudflare API Token 无效（或过期/缺 Zone Read 权限），无法继续安装：本脚本必须有域名。"
-        elif ! cf_list_zones >/dev/null; then
+        elif [ "${vrc}" -eq 2 ]; then
             fail_reason="列出域名失败：Token 可能缺 Zone Read 权限，无法继续安装。"
         elif [ "$(printf '%s' "${CF_ZONES_JSON}" | jq 'length')" = "0" ]; then
             fail_reason="该 Token 下没有可用域名，无法继续安装：本脚本必须有域名，请先把域名托管到 Cloudflare 并给 Token Zone Read 权限。"
@@ -12701,9 +12755,11 @@ cmd_install() {
         parse_cli_outbound_specs
         validate_pending_outbounds 1
         if needs_cf_cert; then
-            cf_verify_token \
+            local vrc=0
+            cf_verify_and_list_zones || vrc=$?
+            [ "${vrc}" -ne 1 ] \
                 || die "Cloudflare API Token 无效（或过期/缺 Zone Read 权限），无法继续安装：本脚本必须有域名。"
-            cf_list_zones >/dev/null \
+            [ "${vrc}" -ne 2 ] \
                 || die "列出 Cloudflare 域名失败，无法继续安装：本脚本必须有域名。"
             [ "$(printf '%s' "${CF_ZONES_JSON}" | jq 'length')" != "0" ] \
                 || die "该 Token 下没有可用域名，无法继续安装：本脚本必须有域名，请先把域名托管到 Cloudflare 并给 Token Zone Read 权限。"
@@ -14383,8 +14439,10 @@ ensure_cf_for_feature() {
     fi
     [ -n "${CFG_TOKEN}" ] \
         || die "启用 ${feature} 需要 Cloudflare 域名，请提供 CLOUDFLARE_TOKEN 与 ZONE_NAME，或在交互终端运行。"
-    cf_verify_token || die "Cloudflare Token 验证失败：可能无效/过期，或缺 Zone Read 权限。"
-    cf_list_zones >/dev/null || die "列出 Cloudflare 域名失败：Token 可能缺 Zone Read 权限。"
+    local vrc=0
+    cf_verify_and_list_zones || vrc=$?
+    [ "${vrc}" -ne 1 ] || die "Cloudflare Token 验证失败：可能无效/过期，或缺 Zone Read 权限。"
+    [ "${vrc}" -ne 2 ] || die "列出 Cloudflare 域名失败：Token 可能缺 Zone Read 权限。"
     if [ -z "${CFG_ZONE}" ] && [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ]; then
         # Token 已存但 zone 被清（如删 camo 后）：交互补选主域名
         CFG_ZONE="$(choose_zone "")" \
@@ -15594,8 +15652,10 @@ cmd_set_tunnel_domain() {
         die "新域名 ${new_domain} 与伪装/CDN/Reality 域名冲突，已拒绝。"
     fi
     [ -n "${CFG_TOKEN}" ] || die "改 Tunnel 域名需要 Cloudflare Token（状态里无 Token）。"
-    cf_verify_token || die "Cloudflare Token 验证失败：可能无效/过期，或缺 Zone Read 权限。"
-    cf_list_zones >/dev/null || die "列出 Cloudflare 域名失败：Token 可能缺 Zone Read 权限。"
+    local vrc=0
+    cf_verify_and_list_zones || vrc=$?
+    [ "${vrc}" -ne 1 ] || die "Cloudflare Token 验证失败：可能无效/过期，或缺 Zone Read 权限。"
+    [ "${vrc}" -ne 2 ] || die "列出 Cloudflare 域名失败：Token 可能缺 Zone Read 权限。"
     local new_zone_id
     new_zone_id="$(cf_zone_id_for "${zone}")"
     cf_probe_zone "${new_zone_id}" 0 \
