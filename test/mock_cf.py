@@ -17,8 +17,10 @@ Token 权限模拟:
   token-no-acct-list /accounts 返回空列表，隧道接口正常
                     （只有 Tunnel Edit 缺 Account Settings Read）
   token-acct-list-fail /accounts 失败，隧道接口正常
+  token-zone789-no-dns 只对 example.net 写 DNS 失败，其余全权限
   其他              9109 Invalid access token
-Zones: example.com (zone123), example.org (zone456)
+Zones: example.com (zone123/acct123), example.org (zone456/acct123),
+       example.net (zone789/acct456，跨账户场景)
 """
 import json
 import sys
@@ -33,12 +35,14 @@ ZONES = [
      "account": {"id": "acct123", "name": "Test Account"}},
     {"id": "zone456", "name": "example.org", "status": "active",
      "account": {"id": "acct123", "name": "Test Account"}},
+    {"id": "zone789", "name": "example.net", "status": "active",
+     "account": {"id": "acct456", "name": "Second Account"}},
 ]
 ZONE_IDS = {z["id"] for z in ZONES}
 TOKENS = {"test-token-dummy", "token-no-dns", "token-no-origin",
           "token-no-settings", "token-no-tunnel",
           "token-other-acct", "token-no-acct-list",
-          "token-acct-list-fail"}
+          "token-acct-list-fail", "token-zone789-no-dns"}
 
 
 def load_state():
@@ -116,7 +120,8 @@ class Handler(BaseHTTPRequestHandler):
             elif token == "token-acct-list-fail":
                 self.err(403, 9109, "Unauthorized to access requested resource")
             else:
-                self.ok([{"id": "acct123", "name": "Test Account"}])
+                self.ok([{"id": "acct123", "name": "Test Account"},
+                         {"id": "acct456", "name": "Second Account"}])
             return
 
         parts = [p for p in path.split("/") if p]
@@ -134,15 +139,17 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self.err(200, 10000, "Authentication error")
                 return
-            if parts[1] != "acct123":
+            if parts[1] not in ("acct123", "acct456"):
                 self.err(404, 10000, "Account not found")
                 return
+            account = parts[1]
             rest = parts[3:]
             if not rest:
                 if method == "GET":
                     name = qs.get("name", [""])[0]
                     self.ok([t for t in tunnels
-                             if not t.get("deleted_at")
+                             if t.get("account", "acct123") == account
+                             and not t.get("deleted_at")
                              and (not name or t["name"] == name)])
                     return
                 if method == "POST":
@@ -150,6 +157,7 @@ class Handler(BaseHTTPRequestHandler):
                     tid = f"tunnel{state.get('next_id', 1)}"
                     state["next_id"] = state.get("next_id", 1) + 1
                     tun = {"id": tid, "name": data.get("name", ""),
+                           "account": account,
                            "config_src": data.get("config_src", ""),
                            "status": "healthy", "deleted_at": None,
                            "token": f"mock-tunnel-token-{tid}",
@@ -161,6 +169,7 @@ class Handler(BaseHTTPRequestHandler):
             if rest:
                 tid = rest[0]
                 tun = next((t for t in tunnels if t["id"] == tid
+                            and t.get("account", "acct123") == account
                             and not t.get("deleted_at")), None)
                 if tun is None:
                     self.err(404, 10000, "Tunnel not found")
@@ -210,7 +219,10 @@ class Handler(BaseHTTPRequestHandler):
                          and (not rtype or r["type"] == rtype)
                          and (not name or r["name"] == name)])
                 return
-            if token == "token-no-dns" and method in ("POST", "PUT", "DELETE"):
+            if (token == "token-no-dns"
+                    or (token == "token-zone789-no-dns"
+                        and zone_id == "zone789")) \
+                    and method in ("POST", "PUT", "DELETE"):
                 self.err(403, 10000, "Authentication error: DNS write denied")
                 return
             if method == "POST" and len(rest) == 1:

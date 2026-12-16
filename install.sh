@@ -41,7 +41,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.8.18"
+SCRIPT_VERSION="2.8.19"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -14900,6 +14900,16 @@ cmd_enable() {
                 CFG_TUNNEL_ZONE="$(choose_zone "Tunnel " "${CFG_TUNNEL_ZONE:-${CFG_CAMO_ZONE:-${CFG_ZONE}}}")" \
                     || return 1
                 CFG_TUNNEL_ZONE_ID="$(cf_zone_id_for "${CFG_TUNNEL_ZONE}")"
+                # ensure_cf_for_feature 只探了 CFG_ZONE/CFG_CAMO_ZONE
+                # 与默认 Tunnel zone；交互改选第 3 个主域名时该
+                # zone 的 DNS 权限没探过，缺 DNS Edit 会拖到建
+                # CNAME 才报错（v2.8.19）。已探过的两个不重复探
+                # （探针有同值写回，重复探白增 API 写）。
+                if [ "${CFG_TUNNEL_ZONE}" != "${CFG_ZONE}" ] \
+                    && [ "${CFG_TUNNEL_ZONE}" != "${CFG_CAMO_ZONE}" ]; then
+                    cf_probe_zone "${CFG_TUNNEL_ZONE_ID}" 0 \
+                        || die "Tunnel 主域名 ${CFG_TUNNEL_ZONE} 权限不足，缺: ${CF_MISSING_PERMISSIONS}。"
+                fi
                 # ensure_cf_for_feature 的探针在选主域名之前，
                 # 选的 zone 变了 account id 必须现取重探，否则
                 # 旧 account 建隧道报 10000（v2.8.17）。
@@ -15700,15 +15710,21 @@ cmd_reset_credentials() {
 cmd_set_tunnel_domain() {
     # $1 前缀 $2 主域名（可空）。改 Tunnel 域名：新 DNS+ingress
     # 生效、服务正常后才删旧 CNAME；失败回滚旧域名/ingress/DNS。
-    # 隧道本身与名称不变，不涉及证书。
+    # 同账户隧道本身与名称不变；跨 Cloudflare 账户换主域名时
+    # 旧隧道在旧账户、新账户须新建（或复用同名）隧道，新隧道
+    # 生效后删旧账户旧隧道，删失败只警告手动删、不回滚已生效
+    # 的新隧道（v2.8.19）。不涉及证书。
     feature_enabled tunnel || die "tunnel 功能未启用。先 $0 enable tunnel。"
     local prefix zone old_domain old_zone old_prefix new_domain
+    local old_tunnel_id old_account_id cross_account=0
     prefix="$(normalize_domain "${1:-}")"
     [ -n "${prefix}" ] || die "缺少新前缀。"
     validate_prefix "${prefix}" || die "前缀不合法: ${prefix}"
     old_domain="${CFG_TUNNEL_DOMAIN}"
     old_zone="${CFG_TUNNEL_ZONE:-${CFG_CAMO_ZONE:-${CFG_ZONE}}}"
     old_prefix="${CFG_TUNNEL_PREFIX}"
+    old_tunnel_id="${CFG_TUNNEL_ID}"
+    old_account_id="${CFG_CF_ACCOUNT_ID}"
     zone="$(normalize_domain "${2:-}")"
     [ -n "${zone}" ] || zone="${old_zone}"
     validate_hostname "${zone}" || die "主域名不合法: ${zone}"
@@ -15736,26 +15752,50 @@ cmd_set_tunnel_domain() {
         || ! cf_probe_tunnel "${CFG_CF_ACCOUNT_ID}"; then
         die "Tunnel 权限不足，缺: ${CF_MISSING_PERMISSIONS:-Account Cloudflare Tunnel Edit}。"
     fi
+    # 旧隧道所属账户：存量 account id 优先（换 Token 时已刷新/
+    # 清除，见 v2.8.17），为空时按旧主域名现取。两者都拿不到
+    # 则无法判断/删除旧隧道，收尾时明确提示手动确认。
+    if [ -z "${old_account_id}" ] && [ -n "${old_tunnel_id}" ]; then
+        old_account_id="$(cf_account_id_for_zone "${old_zone}" || true)"
+    fi
+    if [ -n "${old_tunnel_id}" ] && [ -n "${old_account_id}" ] \
+        && [ "${old_account_id}" != "${CFG_CF_ACCOUNT_ID}" ]; then
+        cross_account=1
+    fi
     # 暂定新值做 DNS 冲突检查（改名选项会同步 CFG_TUNNEL_*）
     CFG_TUNNEL_PREFIX="${prefix}"; CFG_TUNNEL_DOMAIN="${new_domain}"
     CFG_TUNNEL_ZONE="${zone}"; CFG_TUNNEL_ZONE_ID="${new_zone_id}"
     if ! cf_check_dns_conflicts "${new_zone_id}" "${new_domain}"; then
         CFG_TUNNEL_PREFIX="${old_prefix}"; CFG_TUNNEL_DOMAIN="${old_domain}"
         CFG_TUNNEL_ZONE="${old_zone}"; CFG_TUNNEL_ZONE_ID=""
+        CFG_CF_ACCOUNT_ID="${old_account_id}"
         return 1
     fi
     prefix="${CFG_TUNNEL_PREFIX}"; new_domain="${CFG_TUNNEL_DOMAIN}"
-    if ! confirm "确认把 Tunnel 域名从 ${old_domain:-无} 改为 ${new_domain}？（隧道 ${CFG_TUNNEL_NAME} 不变；新 DNS+ingress 生效、服务正常后删旧 CNAME、无反悔；客户端须重新导入）"; then
+    local tunnel_note="隧道 ${CFG_TUNNEL_NAME} 不变"
+    if [ "${cross_account}" -eq 1 ]; then
+        tunnel_note="新主域名属另一 Cloudflare 账户，将在新账户新建隧道 ${CFG_TUNNEL_NAME}，生效后删除旧账户的旧隧道"
+    fi
+    if ! confirm "确认把 Tunnel 域名从 ${old_domain:-无} 改为 ${new_domain}？（${tunnel_note}；新 DNS+ingress 生效、服务正常后删旧 CNAME、无反悔；客户端须重新导入）"; then
         CFG_TUNNEL_PREFIX="${old_prefix}"; CFG_TUNNEL_DOMAIN="${old_domain}"
         CFG_TUNNEL_ZONE="${old_zone}"; CFG_TUNNEL_ZONE_ID=""
+        CFG_CF_ACCOUNT_ID="${old_account_id}"
         return 1
     fi
     begin_change
     install_traps
-    cf_journal_record "tunnel-ingress:${CFG_TUNNEL_ID}" \
-        "$(jq -cn --arg a "${CFG_CF_ACCOUNT_ID}" --arg id "${CFG_TUNNEL_ID}" \
-            --arg h "${old_domain}" --arg p "${CFG_TUNNEL_PATH}" \
-            '{kind:"tunnel-ingress",account_id:$a,tunnel_id:$id,hostname:$h,path:$p}')"
+    if [ "${cross_account}" -eq 1 ]; then
+        # 跨账户：旧隧道全程不动（回滚后仍可用），不记其
+        # ingress 补偿（旧账户+旧 ID 的 ingress 没被改过）；
+        # 清旧 ID 让 cf_ensure_tunnel 在新账户复用同名或新建，
+        # 新建的隧道由其 journal 记录、回滚时删除。
+        CFG_TUNNEL_ID=""
+    else
+        cf_journal_record "tunnel-ingress:${CFG_TUNNEL_ID}" \
+            "$(jq -cn --arg a "${CFG_CF_ACCOUNT_ID}" --arg id "${CFG_TUNNEL_ID}" \
+                --arg h "${old_domain}" --arg p "${CFG_TUNNEL_PATH}" \
+                '{kind:"tunnel-ingress",account_id:$a,tunnel_id:$id,hostname:$h,path:$p}')"
+    fi
     ensure_cloudflared_binary
     cf_ensure_tunnel
     finish_change keep_backup
@@ -15769,6 +15809,19 @@ cmd_set_tunnel_domain() {
         fi
         cf_delete_record_type "${old_zone_id}" CNAME "${old_domain}" \
             || die "删除旧 Tunnel 域名 ${old_domain} 的 CNAME 失败，改域名已回滚。"
+    fi
+    # 到这里新隧道 DNS/ingress 已生效、服务已重启正常、旧
+    # CNAME 已删：跨账户时删旧账户旧隧道。删失败不回滚已
+    # 生效的新隧道，只警告手动删（账户/隧道名/ID 明示）。
+    if [ "${cross_account}" -eq 1 ]; then
+        if cf_tunnel_delete_api "${old_account_id}" "${old_tunnel_id}"; then
+            log "Cloudflare: 已删除旧账户 ${old_account_id} 的旧 Tunnel ${CFG_TUNNEL_NAME}（${old_tunnel_id}）。"
+        else
+            warn "旧账户 ${old_account_id} 的旧 Tunnel ${CFG_TUNNEL_NAME}（${old_tunnel_id}）删除失败，新隧道已生效不受影响；请到 Cloudflare Zero Trust（账户 ${old_account_id}）手动删除该隧道。"
+        fi
+    elif [ -n "${old_tunnel_id}" ] && [ -z "${old_account_id}" ] \
+        && [ "${CFG_TUNNEL_ID}" != "${old_tunnel_id}" ]; then
+        warn "无法确认旧 Tunnel ${CFG_TUNNEL_NAME}（${old_tunnel_id}）所属账户，未自动删除；如它不在当前账户 ${CFG_CF_ACCOUNT_ID}，请到 Cloudflare Zero Trust 手动删除。"
     fi
     CF_JOURNAL_FILE=""
     CHANGE_BACKUP=""

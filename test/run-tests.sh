@@ -563,7 +563,7 @@ grep -q 'maxsize 20M' "${LOGROTATE_PATH}" \
 CFG_TOKEN="test-token-dummy"
 check "cf_verify_token" cf_verify_token
 ZONES="$(cf_list_zones)"
-[ "$(printf '%s' "${ZONES}" | jq 'length')" = "2" ] \
+[ "$(printf '%s' "${ZONES}" | jq 'length')" = "3" ] \
     && ok "cf_list_zones 列出域名" || bad "cf_list_zones 列出域名"
 [ "$(cf_zone_id_for example.org)" = "zone456" ] \
     && ok "cf_zone_id_for 第二 zone" || bad "cf_zone_id_for 第二 zone"
@@ -4136,9 +4136,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.8.18"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.8.18' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.8.18" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.8.19"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.8.19' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.8.19" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -8246,7 +8246,7 @@ else bad "v2.8.6 实际端口显示: summary=${V286_SUMMARY} status=${V286_STATU
 # README：精简后保留必备内容，新增抗封锁设计；
 # 正常说明默认随机/自定/存量不迁移/改端口重新导入，
 # 不写默认随机高位的原因解释
-if grep -q '当前版本 v2.8.18' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.19' "${SCRIPT_DIR}/README.md" \
     && grep -q 'AnyTLS 端口 TCP（默认随机 20000–59999）' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量 AnyTLS 端口不迁移' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量 AnyTLS 端口不迁移' "${SCRIPT_DIR}/README.md" \
@@ -8483,7 +8483,7 @@ CFG_CDN_DOMAIN="${V287_SAVED_CDN_DOMAIN}"
 CFG_CDN_ORIGIN_PORT="${V287_SAVED_CDN_ORIGIN}"
 CFG_FEATURES="reality,anytls,hy2,cdn,camo"; write_env_file
 # README 同步两项新功能且保持精简/抗封锁节不动
-if grep -q '当前版本 v2.8.18' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.19' "${SCRIPT_DIR}/README.md" \
     && grep -q '裸格式代理' "${SCRIPT_DIR}/README.md" \
     && grep -q 'IP:端口:用户:密码' "${SCRIPT_DIR}/README.md" \
     && grep -q '自动探测 socks5/http' "${SCRIPT_DIR}/README.md" \
@@ -9341,6 +9341,134 @@ if ! grep -q 'direct 始终绑全部协议' "${SCRIPT_DIR}/install.sh" \
     && ! grep -q '绑全部协议' "${SCRIPT_DIR}/README.md"; then
     ok "v2.8.18 direct强绑定说明已删且不再打字选出站"
 else bad "v2.8.18 direct文案/打字选出站残留"; fi
+reset_cfg
+
+# ---- v2.8.19 Tunnel 第三主域名重探 + 跨账户换域名删旧隧道 ----
+# 问题1：已有 CFG_ZONE=example.com、CFG_CAMO_ZONE=example.org，
+# enable tunnel 交互改选第 3 个主域名 example.net（Token 对其
+# 缺 DNS Edit）：确认前拦截，不得拖到建 CNAME。
+: > "${TMP}/v2819-empty.env"
+cat > "${TMP}/v2819-enable-pty.sh" <<EOF
+#!/usr/bin/env bash
+source "${SCRIPT_DIR}/install.sh"
+require_installed() {
+    reset_cfg
+    CFG_FEATURES="ss2022,camo"; CFG_ZONE="example.com"
+    CFG_CAMO_ZONE="example.org"; CFG_SEPARATE_CAMO_ZONE=1
+    CFG_CAMO_PREFIX="www"; CFG_CAMO_DOMAIN="www.example.org"
+    CFG_TOKEN="token-zone789-no-dns"; CFG_SS_PORT=34567
+}
+ASSUME_YES=0 SINGBOX_ENV_FILE="${TMP}/v2819-empty.env" cmd_enable tunnel
+EOF
+chmod +x "${TMP}/v2819-enable-pty.sh"
+V2819_ENABLE_OUT="$(printf '3\n\n\n' | script -qec "bash ${TMP}/v2819-enable-pty.sh" /dev/null 2>&1)"
+if grep -q 'Tunnel 主域名 example.net 权限不足' <<< "${V2819_ENABLE_OUT}" \
+    && grep -q 'Zone DNS Edit' <<< "${V2819_ENABLE_OUT}" \
+    && ! grep -q '确认启用功能 tunnel' <<< "${V2819_ENABLE_OUT}"; then
+    ok "v2.8.19 enable tunnel改选第三主域名重探DNS权限确认前拦截"
+else bad "v2.8.19 第三主域名重探: ${V2819_ENABLE_OUT}"; fi
+# 问题2：跨账户换域名。旧隧道在 acct123/example.com，
+# set-domain tunnel 到 example.net（acct456）：新隧道建在
+# acct456 并生效后，旧账户旧隧道与旧 CNAME 都删。
+reset_cfg
+CFG_FEATURES="tunnel,camo"; CFG_ZONE="example.com"; CFG_CAMO_ZONE="example.com"
+CFG_CAMO_PREFIX="www"; CFG_CAMO_DOMAIN="www.example.com"
+CFG_TOKEN="test-token-dummy"; CFG_TUNNEL_NAME="XACCT-TEST"
+CFG_TUNNEL_PREFIX="tunx"; CFG_TUNNEL_DOMAIN="tunx.example.com"
+CFG_TUNNEL_ZONE="example.com"; CFG_TUNNEL_PATH="/tunnelsecret"
+CFG_TUNNEL_ID=""; CFG_CF_ACCOUNT_ID=""; CFG_TUNNEL_ZONE_ID=""
+CF_ZONES_JSON="[]"; cf_list_zones >/dev/null
+gen_credentials direct all
+mkdir -p "${ETC_DIR}" "$(dirname "${CLOUDFLARED_BIN}")"
+printf '#!/bin/sh\necho "cloudflared version 2026.1.0 (built test)"\n' > "${CLOUDFLARED_BIN}"
+chmod +x "${CLOUDFLARED_BIN}"
+CF_JOURNAL_FILE="${TMP}/v2819-journal.jsonl"; : > "${CF_JOURNAL_FILE}"
+cf_ensure_tunnel >"${TMP}/v2819-ensure-old.log" 2>&1
+V2819_OLD_ID="${CFG_TUNNEL_ID}"
+write_env_file
+V2819_XACCT_OUT="$(
+    systemctl() { return 0; }
+    offer_test_nodes() { :; }
+    ASSUME_YES=1 cmd_set_tunnel_domain tunxnew example.net 2>&1
+)"
+V2819_XACCT_OK=0
+python3 - "${TMP}/cf-state.json" "${V2819_OLD_ID}" <<'PYEOF' && V2819_XACCT_OK=1
+import json, sys
+st = json.load(open(sys.argv[1])); old_id = sys.argv[2]
+old = [t for t in st["tunnels"] if t["id"] == old_id]
+assert old and old[0].get("deleted_at"), old
+new = [t for t in st["tunnels"] if t.get("account") == "acct456"
+       and not t.get("deleted_at") and t["name"] == "XACCT-TEST"]
+assert len(new) == 1, new
+assert new[0]["config"]["ingress"][0]["hostname"] == "tunxnew.example.net", new
+rec = [r for r in st["records"] if r["type"] == "CNAME"
+       and r["name"] == "tunxnew.example.net"]
+assert len(rec) == 1 and rec[0]["zone_id"] == "zone789" \
+    and rec[0]["content"] == f"{new[0]['id']}.cfargotunnel.com", rec
+assert not [r for r in st["records"] if r["name"] == "tunx.example.com"]
+PYEOF
+if [ "${V2819_XACCT_OK}" = "1" ] \
+    && grep -q '已删除旧账户 acct123 的旧 Tunnel XACCT-TEST' <<< "${V2819_XACCT_OUT}" \
+    && grep -q '^CF_ACCOUNT_ID=acct456$' "${ETC_DIR}/env"; then
+    ok "v2.8.19 跨账户换Tunnel域名新隧道生效后删旧隧道"
+else bad "v2.8.19 跨账户换域名: ${V2819_XACCT_OUT}"; fi
+# 跨账户回滚：新隧道建好后 finish 失败，旧隧道/旧 CNAME
+# 必须保留可用，新隧道/新 CNAME 被补偿删除。
+read_env_file
+CFG_TUNNEL_PREFIX="tunxnew"; CFG_TUNNEL_DOMAIN="tunxnew.example.net"
+CFG_TUNNEL_ZONE="example.net"
+V2819_OLD2_ID="${CFG_TUNNEL_ID}"
+V2819_RB_OUT="$(
+    systemctl() { return 0; }
+    offer_test_nodes() { :; }
+    finish_change() { die "模拟 finish 失败"; }
+    TMP_DIR=""; TMP_OWNER_PID=""
+    ASSUME_YES=1 cmd_set_tunnel_domain tunxback example.com 2>&1
+)"
+V2819_RB_OK=0
+python3 - "${TMP}/cf-state.json" "${V2819_OLD2_ID}" <<'PYEOF' && V2819_RB_OK=1
+import json, sys
+st = json.load(open(sys.argv[1])); old_id = sys.argv[2]
+old = [t for t in st["tunnels"] if t["id"] == old_id]
+assert old and not old[0].get("deleted_at"), old
+assert old[0]["config"]["ingress"][0]["hostname"] == "tunxnew.example.net", old
+assert [r for r in st["records"] if r["name"] == "tunxnew.example.net"
+        and r["type"] == "CNAME"], st["records"]
+assert not [r for r in st["records"] if r["name"] == "tunxback.example.com"]
+new = [t for t in st["tunnels"] if t.get("account") == "acct123"
+       and not t.get("deleted_at") and t["name"] == "XACCT-TEST"]
+assert not new, new
+PYEOF
+if [ "${V2819_RB_OK}" = "1" ]; then
+    ok "v2.8.19 跨账户换域名回滚保留旧隧道删新隧道"
+else bad "v2.8.19 跨账户回滚: ${V2819_RB_OUT}"; fi
+# 删旧隧道失败：新隧道已生效不回滚，明确警告手动删。
+read_env_file
+CFG_TUNNEL_PREFIX="tunxnew"; CFG_TUNNEL_DOMAIN="tunxnew.example.net"
+CFG_TUNNEL_ZONE="example.net"; CFG_CF_ACCOUNT_ID="acct456"
+V2819_DELFAIL_OUT="$(
+    systemctl() { return 0; }
+    offer_test_nodes() { :; }
+    cf_tunnel_delete_api() { return 1; }
+    ASSUME_YES=1 cmd_set_tunnel_domain tunxfinal example.com 2>&1
+)"
+V2819_DELFAIL_OK=0
+python3 - "${TMP}/cf-state.json" "${V2819_OLD2_ID}" <<'PYEOF' && V2819_DELFAIL_OK=1
+import json, sys
+st = json.load(open(sys.argv[1])); old_id = sys.argv[2]
+old = [t for t in st["tunnels"] if t["id"] == old_id]
+assert old and not old[0].get("deleted_at"), old
+new = [t for t in st["tunnels"] if t.get("account") == "acct123"
+       and not t.get("deleted_at") and t["name"] == "XACCT-TEST"]
+assert len(new) == 1 \
+    and new[0]["config"]["ingress"][0]["hostname"] == "tunxfinal.example.com", new
+PYEOF
+if [ "${V2819_DELFAIL_OK}" = "1" ] \
+    && grep -q '旧 Tunnel XACCT-TEST.*删除失败，新隧道已生效不受影响' <<< "${V2819_DELFAIL_OUT}" \
+    && grep -q '手动删除该隧道' <<< "${V2819_DELFAIL_OUT}" \
+    && grep -q 'tunnel 域名已更新为 tunxfinal.example.com' <<< "${V2819_DELFAIL_OUT}"; then
+    ok "v2.8.19 删旧隧道失败警告手动删且不回滚新隧道"
+else bad "v2.8.19 删旧失败: ${V2819_DELFAIL_OUT}"; fi
 reset_cfg
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
