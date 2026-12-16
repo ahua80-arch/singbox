@@ -41,7 +41,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.8.17"
+SCRIPT_VERSION="2.8.18"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -6350,11 +6350,40 @@ cf_probe_tunnel() {
 
 _cf_probe_tunnel_inner() {
     # $1 account_id。只读列隧道探权限；失败写 CF_MISSING_PERMISSIONS。
-    if cf_api_raw GET "/accounts/$1/cfd_tunnel?is_deleted=false&per_page=1" >/dev/null; then
-        return 0
+    if ! cf_api_raw GET "/accounts/$1/cfd_tunnel?is_deleted=false&per_page=1" >/dev/null; then
+        CF_MISSING_PERMISSIONS="Account Cloudflare Tunnel Edit（账户 → Cloudflare Tunnel → 编辑，建/删隧道需要）"
+        return 1
     fi
-    CF_MISSING_PERMISSIONS="Account Cloudflare Tunnel Edit（账户 → Cloudflare Tunnel → 编辑，建/删隧道需要）"
-    return 1
+    # Cloudflare 对无账户级权限的 Token 列隧道返回 success
+    # 空列表，上面探针会误判通过、到创建才报 10000
+    # （v2.8.18 实机）。再查 Token 可见账户列表：查询成功、
+    # 列表非空却不含目标账户 = 账户级权限确未生效，提前
+    # 拦截。列表为空或查询失败不拦截：只有 Tunnel Edit、
+    # 缺 Account Settings Read 的 Token /accounts 也可能
+    # 为空/失败，不能误杀能正常建隧道的 Token，那种情况
+    # 靠创建失败文案提示。
+    local page=1 resp count total_pages seen=0
+    while [ "${page}" -le 20 ]; do
+        resp="$(cf_api_raw GET "/accounts?per_page=50&page=${page}" 2>/dev/null)" \
+            || return 0
+        count="$(printf '%s' "${resp}" | jq '.result | length' 2>/dev/null || printf '0')"
+        case "${count}" in ''|*[!0-9]*) return 0 ;; esac
+        seen=$((seen + count))
+        if printf '%s' "${resp}" \
+            | jq -e --arg a "$1" '.result[]? | select(.id == $a)' >/dev/null 2>&1; then
+            return 0
+        fi
+        total_pages="$(printf '%s' "${resp}" \
+            | jq -r '.result_info.total_pages // 1' 2>/dev/null || printf '1')"
+        case "${total_pages}" in ''|*[!0-9]*) total_pages=1 ;; esac
+        [ "${page}" -ge "${total_pages}" ] && break
+        page=$((page + 1))
+    done
+    if [ "${seen}" -gt 0 ]; then
+        CF_MISSING_PERMISSIONS="Account Cloudflare Tunnel Edit 且 Account Resources 包含主域名所属账户（Token 可见账户列表不含该账户，账户级权限未生效，检查 Token 的 Account Resources 与 Tunnel Edit）"
+        return 1
+    fi
+    return 0
 }
 
 cf_tunnel_delete_api() {
@@ -6481,7 +6510,12 @@ _cf_ensure_tunnel_inner() {
 }
 
 cf_ensure_tunnel() {
-    with_progress "创建/同步 Cloudflare Tunnel" _cf_ensure_tunnel_inner
+    # 用 with_progress_tty（0.3 秒显示）不用 with_progress
+    # （2 秒）：内部 cf_api_raw 的进度是嵌套调用、被外层
+    # 抑制，建立隧道整段常在 2 秒内完成或前 2 秒空白，
+    # 用户实测看不到运行中提示（v2.8.18）。完成行仍只在
+    # >=2 秒时打。
+    with_progress_tty "创建/同步 Cloudflare Tunnel" _cf_ensure_tunnel_inner
 }
 
 cloudflared_current_version() {
@@ -14399,15 +14433,10 @@ cmd_list_outbounds() {
     require_root
     is_installed || die "尚未安装。先运行: $0 install"
     read_env_file
-    printf 'direct（本机直连，不可删，始终绑全部已启用协议；绑定 %s）\n\n' "$(bindings_display direct)"
-    local name f
+    printf 'direct（绑定 %s）\n\n' "$(bindings_display direct)"
+    local name
     for name in $(outbound_names); do
-        f="${OUTBOUNDS_DIR}/${name}.json"
-        printf '%s（%s -> %s；绑定 %s）\n\n' \
-            "${name}" \
-            "$(jq -r '.type // "?"' "${f}" 2>/dev/null || printf '?')" \
-            "$(outbound_endpoint_display "${f}")" \
-            "$(bindings_display "${name}")"
+        printf '%s\n\n' "$(outbound_label "${name}")"
     done
 }
 
@@ -17767,6 +17796,76 @@ menu_add_remove_protocol() {
     menu_run cmd_disable "${feats_csv}"
 }
 
+outbound_label() {
+    # $1 中转出站名 -> 「名（类型 -> 端点；绑定 X）」摘要，
+    # 出站列表与选择菜单共用。
+    local f="${OUTBOUNDS_DIR}/$1.json"
+    printf '%s（%s -> %s；绑定 %s）' "$1" \
+        "$(jq -r '.type // "?"' "${f}" 2>/dev/null || printf '?')" \
+        "$(outbound_endpoint_display "${f}")" \
+        "$(bindings_display "$1")"
+}
+
+prompt_outbound_select() {
+    # $1 标题。箭头单选中转出站（编辑/改绑定/改名），
+    # 结果 OUTBOUND_SELECT_NAME；q/0/EOF 返回 1。数字直达
+    # 与非 tty 编号回退由 menu_choose 统一处理。
+    local title="$1" names=() labels=() n i=1
+    for n in $(outbound_names); do
+        names+=("${n}")
+        labels+=("${i}) $(outbound_label "${n}")")
+        i=$((i + 1))
+    done
+    [ "${#names[@]}" -gt 0 ] || return 1
+    labels+=('0) 返回')
+    menu_choose "${title}" '1' '返回' '选择: ' "${labels[@]}" || return 1
+    case "${MENU_CHOICE}" in
+        ''|0) return 1 ;;
+        *[!0-9]*) invalid_input '请重选。'; return 1 ;;
+    esac
+    [ "${MENU_CHOICE}" -ge 1 ] && [ "${MENU_CHOICE}" -le "${#names[@]}" ] \
+        || { invalid_input '请重选。'; return 1; }
+    OUTBOUND_SELECT_NAME="${names[$((10#${MENU_CHOICE} - 1))]}"
+    return 0
+}
+
+prompt_outbound_multi() {
+    # $1 标题。打勾多选中转出站（删除，与删协议一致），
+    # 结果 OUTBOUND_SELECT_NAMES（空格分隔）；空选/q/0/EOF
+    # 返回 1。非 tty 编号多选回退（空格/逗号分隔，a 全选）。
+    local title="$1" names=() labels=() n i=1 selection="" num
+    for n in $(outbound_names); do
+        names+=("${n}")
+        labels+=("$(outbound_label "${n}")")
+        i=$((i + 1))
+    done
+    [ "${#names[@]}" -gt 0 ] || return 1
+    OUTBOUND_SELECT_NAMES=""
+    if checkbox_available; then
+        checkbox_select "${title}" '返回' "" "${labels[@]}" || return 1
+        selection="${CHECKBOX_RESULT}"
+    else
+        printf '%s\n\n' "${title}" >&2
+        for i in "${!names[@]}"; do
+            printf '  %d) %s\n\n' "$((i + 1))" "${labels[${i}]}" >&2
+        done
+        local answer=""
+        while :; do
+            printf '输入要删除的编号（空格/逗号分隔多选，a=全部，0/回车=返回）: ' >&2
+            prompt_read answer || return 1
+            if selection="$(parse_update_selection "${answer}" "${#names[@]}")"; then
+                break
+            fi
+            invalid_input "$(printf '请重输（编号 1-%d，或 a 全部）。' "${#names[@]}")"
+        done
+    fi
+    [ -n "${selection}" ] || return 1
+    for num in ${selection}; do
+        OUTBOUND_SELECT_NAMES="${OUTBOUND_SELECT_NAMES:+${OUTBOUND_SELECT_NAMES} }${names[$((10#${num} - 1))]}"
+    done
+    [ -n "${OUTBOUND_SELECT_NAMES}" ]
+}
+
 menu_modify() {
     while :; do
         if [ -f "${ENV_PATH}" ]; then
@@ -17796,14 +17895,7 @@ menu_modify() {
                 for ob_name in $(outbound_names); do
                     ob_names+=("${ob_name}")
                 done
-                if [ "${#ob_names[@]}" -gt 0 ]; then
-                    printf '中转出站:\n\n'
-                    local ob_i
-                    for ob_i in "${!ob_names[@]}"; do
-                        printf -- '- [%s]\n\n' "${ob_names[${ob_i}]}"
-                    done
-                fi
-                printf '添加/编辑可输入节点链接（ss/socks/http/vless/vmess/trojan/hy2/tuic/anytls）、裸格式代理（IP:端口:用户:密码 等，自动探测 socks5/http）或 outbound JSON 文件路径 / 直接粘贴 JSON。添加前会真连测试出口。direct 始终绑全部协议；中转出站添加时可回车不绑定（仅存储），改绑定回车/none 清空。\n\n'
+                printf '添加/编辑可输入节点链接（ss/socks/http/vless/vmess/trojan/hy2/tuic/anytls）、裸格式代理（IP:端口:用户:密码 等，自动探测 socks5/http）或 outbound JSON 文件路径 / 直接粘贴 JSON。添加前会真连测试出口。中转出站添加时可回车不绑定（仅存储），改绑定回车/none 清空。\n\n'
                 menu_choose '' '0' '返回' '选择: ' \
                     '1) 添加出站' '2) 编辑出站' '3) 删除出站' \
                     '4) 改绑定（仅中转出站）' '5) 改名（仅中转出站）' \
@@ -17824,17 +17916,25 @@ menu_modify() {
                             printf '还没有中转出站，先选 1 添加。\n\n'
                             continue
                         fi
-                        printf '输入出站名（0 返回）: '
-                        prompt_read name || continue
-                        case "${name}" in ''|0) continue ;; esac
-                        local ob_found=0
-                        for ob_name in "${ob_names[@]}"; do
-                            [ "${ob_name}" = "${name}" ] && ob_found=1
-                        done
-                        if [ "${ob_found}" -ne 1 ]; then
-                            printf '没有这个出站: %s\n\n' "${name}"
+                        # 选出站一律箭头选择（删除打勾多选），
+                        # 不再打字选出站（v2.8.18）。
+                        if [ "${answer}" = "3" ]; then
+                            if prompt_outbound_multi \
+                                '选择要删除的出站（勾选后逐个删除；空选回车返回）:'; then
+                                for name in ${OUTBOUND_SELECT_NAMES}; do
+                                    menu_run cmd_remove_outbound "${name}"
+                                done
+                            fi
                             continue
                         fi
+                        local ob_title=""
+                        case "${answer}" in
+                            2) ob_title='选择要编辑的出站:' ;;
+                            4) ob_title='选择要改绑定的出站:' ;;
+                            5) ob_title='选择要改名的出站:' ;;
+                        esac
+                        prompt_outbound_select "${ob_title}" || continue
+                        name="${OUTBOUND_SELECT_NAME}"
                         case "${answer}" in
                             2)
                                 if prompt_one_outbound "${name}"; then
@@ -17842,7 +17942,6 @@ menu_modify() {
                                 else
                                     printf '已跳过编辑出站。\n\n'
                                 fi ;;
-                            3) menu_run cmd_remove_outbound "${name}" ;;
                             4) menu_run cmd_set_binding "${name}" ;;
                             5)
                                 # 新名不合法/重名提示重输，0/回车取消
@@ -18096,7 +18195,7 @@ menu_partial() {
 usage() {
     cat <<EOF
 singbox-lite ${SCRIPT_VERSION}: 全二进制轻量版（sing-box + nginx，Tunnel 选了另装 cloudflared），必须有域名（Cloudflare 托管），统一建伪装站+nginx 再选节点协议；CDN/Tunnel 选了才建，不选不动。
-direct 始终绑全部协议；中转出站可绑定任意条入站协议，也可不绑定仅存储。节点地址用本机 IPv4/IPv6（CDN/Tunnel 用优选域名）。
+中转出站可绑定任意条入站协议，也可不绑定仅存储。节点地址用本机 IPv4/IPv6（CDN/Tunnel 用优选域名）。
 仓库: ${REPO_URL}（安装后快捷命令: singbox）
 
 用法:

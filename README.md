@@ -1,8 +1,8 @@
 # singbox-lite
 
-轻量二进制部署脚本：sing-box + nginx（选 Tunnel 另装 cloudflared），配合 Cloudflare API 做 DNS、DDNS 与 ACME DNS-01 证书。`direct` 始终绑全部协议；中转出站绑定入站才生成节点，不绑只存储。
+轻量二进制部署脚本：sing-box + nginx（选 Tunnel 另装 cloudflared），配合 Cloudflare API 做 DNS、DDNS 与 ACME DNS-01 证书。中转出站绑定入站才生成节点，不绑只存储。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.8.17（稳定版）
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.8.18（稳定版）
 - Debian / Ubuntu + systemd、amd64 / arm64、root；**必须有 Cloudflare 托管域名**，无域名无法使用，中转机同样全功能安装。
 - 不用 Docker、不带面板，快捷命令 `singbox` 管理。已有二进制 nginx 可共用（需 stream），有 Docker nginx 的机器不建议用。
 - 要么安装、要么卸载：没有备份/恢复、订阅、流量统计、多用户、二维码、BBR。
@@ -56,7 +56,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
 
 ## 出站与 WARP
 
-- `direct` 不可删、绑全部协议。中转可多条、可绑任意入站或零绑定只存储，解绑保留凭据。添加可输节点链接、裸格式代理（`IP:端口:用户:密码` 等，自动探测 socks5/http）或 outbound JSON；添加前真连测试并显示出口 IP/地区，不通时询问仍添加/取消。危险字段须确认，内网/保留地址拦截。已存中转可在出站管理改名。
+- 中转可多条、可绑任意入站或零绑定只存储，解绑保留凭据。添加可输节点链接、裸格式代理（`IP:端口:用户:密码` 等，自动探测 socks5/http）或 outbound JSON；添加前真连测试并显示出口 IP/地区，不通时询问仍添加/取消。危险字段须确认，内网/保留地址拦截。已存中转可在出站管理改名。
 - 节点地址用本机 IP、SNI/Host 为域名，CDN/Tunnel 用优选域名；IP 变化后直连链接须重新导入。
 - WARP 域名分流可选、默认关：`direct` 访问指定域名走免费临时账号，中转命中仍走中转。注册失败不阻断，凭据 0600 不回显。
 

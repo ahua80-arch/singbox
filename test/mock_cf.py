@@ -11,6 +11,12 @@ Token 权限模拟:
   token-no-origin   rulesets 接口失败
   token-no-settings settings/ssl 接口失败
   token-no-tunnel   cfd_tunnel 接口失败
+  token-other-acct  /accounts 只见 acct999，列 acct123 隧道
+                    返回 success 空列表（无账户级权限实机形态），
+                    创建报 10000
+  token-no-acct-list /accounts 返回空列表，隧道接口正常
+                    （只有 Tunnel Edit 缺 Account Settings Read）
+  token-acct-list-fail /accounts 失败，隧道接口正常
   其他              9109 Invalid access token
 Zones: example.com (zone123), example.org (zone456)
 """
@@ -30,7 +36,9 @@ ZONES = [
 ]
 ZONE_IDS = {z["id"] for z in ZONES}
 TOKENS = {"test-token-dummy", "token-no-dns", "token-no-origin",
-          "token-no-settings", "token-no-tunnel"}
+          "token-no-settings", "token-no-tunnel",
+          "token-other-acct", "token-no-acct-list",
+          "token-acct-list-fail"}
 
 
 def load_state():
@@ -101,7 +109,14 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if method == "GET" and path == "/accounts":
-            self.ok([{"id": "acct123", "name": "Test Account"}])
+            if token == "token-other-acct":
+                self.ok([{"id": "acct999", "name": "Other Account"}])
+            elif token == "token-no-acct-list":
+                self.ok([])
+            elif token == "token-acct-list-fail":
+                self.err(403, 9109, "Unauthorized to access requested resource")
+            else:
+                self.ok([{"id": "acct123", "name": "Test Account"}])
             return
 
         parts = [p for p in path.split("/") if p]
@@ -110,6 +125,14 @@ class Handler(BaseHTTPRequestHandler):
                 and parts[2] == "cfd_tunnel":
             if token == "token-no-tunnel":
                 self.err(403, 10000, "Authentication error: tunnel denied")
+                return
+            if token == "token-other-acct":
+                # 无该账户账户级权限：列隧道 success 空列表，
+                # 创建 10000（rabisu sg 实机形态）
+                if method == "GET" and len(parts) == 3:
+                    self.ok([])
+                else:
+                    self.err(200, 10000, "Authentication error")
                 return
             if parts[1] != "acct123":
                 self.err(404, 10000, "Account not found")

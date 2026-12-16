@@ -2038,7 +2038,7 @@ prune_stale_bindings
 if [ "$(bindings_display direct)" = "reality,anytls,hy2,cdn" ] \
     && [ "$(cred_field relay-stale bindings)" = "reality,anytls,hy2,cdn" ] \
     && [ "$(cred_field relay-stale2 bindings)" = "anytls" ] \
-    && grep -qF -- '- [%s]' "${SCRIPT_DIR}/install.sh" \
+    && grep -q 'prompt_outbound_select' "${SCRIPT_DIR}/install.sh" \
     && ! grep -q '中转出站编号' "${SCRIPT_DIR}/install.sh"; then
     ok "v2.6.3 残留绑定清理且出站列表非菜单编号"
 else bad "v2.6.3 残留绑定: direct=$(bindings_display direct) stale=$(cred_field relay-stale bindings) stale2=$(cred_field relay-stale2 bindings)"; fi
@@ -4136,9 +4136,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.8.17"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.8.17' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.8.17" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.8.18"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.8.18' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.8.18" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -7558,7 +7558,8 @@ if [ -f "${OUTBOUNDS_DIR}/relay-new.json" ] \
     ok "v2.8.3 改名失败回滚旧名无残留"
 else bad "v2.8.3 改名回滚: outbounds=$(ls "${OUTBOUNDS_DIR}" 2>/dev/null | tr '\n' ' ') credentials=$(ls "${CREDENTIALS_DIR}" 2>/dev/null | tr '\n' ' ') pw_same=$([ "$(cred_field relay-new anytls_password)" = "${V283_PW}" ] && printf yes || printf no) log=$(tail -n 5 "${TMP}/v283-roll.log" | tr '\n' '|') armed=${INSTALL_ARMED}/${INSTALL_OK} tmpdir=${TMP_DIR} backup=${CHANGE_BACKUP} snap=$(ls "${TMP_DIR}/change-backup/etc/outbounds" 2>/dev/null | tr '\n' ' ') etcld=$(ls -ld "${ETC_DIR}" "${OUTBOUNDS_DIR}" 2>/dev/null | tr '\n' '|')"; fi
 # 菜单改名：重名提示重输，改对后确认执行
-V283_MENU_OUT="$(printf '2\n5\nrelay-store-new\nrelay-taken\nrelay-store-renamed\n0\n' \
+# 选出站已改编号/箭头选择（v2.8.18）：relay-store-new 为第 2 个
+V283_MENU_OUT="$(printf '2\n5\n2\nrelay-taken\nrelay-store-renamed\n0\n' \
     | menu_modify 2>&1)"
 if grep -q '5) 改名（仅中转出站）' <<< "${V283_MENU_OUT}" \
     && grep -q '出站名 relay-taken 已存在，请改名' <<< "${V283_MENU_OUT}" \
@@ -8245,7 +8246,7 @@ else bad "v2.8.6 实际端口显示: summary=${V286_SUMMARY} status=${V286_STATU
 # README：精简后保留必备内容，新增抗封锁设计；
 # 正常说明默认随机/自定/存量不迁移/改端口重新导入，
 # 不写默认随机高位的原因解释
-if grep -q '当前版本 v2.8.17' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.18' "${SCRIPT_DIR}/README.md" \
     && grep -q 'AnyTLS 端口 TCP（默认随机 20000–59999）' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量 AnyTLS 端口不迁移' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量 AnyTLS 端口不迁移' "${SCRIPT_DIR}/README.md" \
@@ -8482,7 +8483,7 @@ CFG_CDN_DOMAIN="${V287_SAVED_CDN_DOMAIN}"
 CFG_CDN_ORIGIN_PORT="${V287_SAVED_CDN_ORIGIN}"
 CFG_FEATURES="reality,anytls,hy2,cdn,camo"; write_env_file
 # README 同步两项新功能且保持精简/抗封锁节不动
-if grep -q '当前版本 v2.8.17' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.18' "${SCRIPT_DIR}/README.md" \
     && grep -q '裸格式代理' "${SCRIPT_DIR}/README.md" \
     && grep -q 'IP:端口:用户:密码' "${SCRIPT_DIR}/README.md" \
     && grep -q '自动探测 socks5/http' "${SCRIPT_DIR}/README.md" \
@@ -8664,6 +8665,40 @@ case "$1" in
         printf 'MARKER\n'
         sleep 1
         printf 'RESULT:DONE\n' ;;
+    progressnested)
+        # 模拟 cf_ensure_tunnel：外层进度包内部一串 API 请求
+        # （内层 with_progress_tty 嵌套被抑制）。整段约 1 秒，
+        # 外层若用 2 秒延迟全程无提示（v2.8.18 实测）。
+        _cf_ensure_tunnel_inner() {
+            local _x
+            _x="$(with_progress_tty 'Cloudflare Tunnel API' sleep 1; printf 'hi')"
+            log 'Cloudflare: 已创建 Tunnel TEST。'
+        }
+        cf_ensure_tunnel
+        printf 'MARKER\n'
+        sleep 1
+        printf 'RESULT:DONE\n' ;;
+    outboundselect|outboundmulti)
+        OUTBOUNDS_DIR="${TMP}/v2818-outbounds"
+        mkdir -p "${OUTBOUNDS_DIR}"
+        printf '{"type":"socks","server":"1.2.3.4","server_port":1080,"bindings":"reality"}' \
+            > "${OUTBOUNDS_DIR}/relay-a.json"
+        printf '{"type":"shadowsocks","server":"5.6.7.8","server_port":8388,"bindings":""}' \
+            > "${OUTBOUNDS_DIR}/relay-b.json"
+        CFG_FEATURES="reality,camo"
+        if [ "$1" = "outboundselect" ]; then
+            if prompt_outbound_select '选择要编辑的出站:'; then
+                printf 'RESULT:%s\n' "${OUTBOUND_SELECT_NAME}"
+            else
+                printf 'RESULT:CANCEL\n'
+            fi
+        else
+            if prompt_outbound_multi '选择要删除的出站（勾选后逐个删除；空选回车返回）:'; then
+                printf 'RESULT:%s\n' "${OUTBOUND_SELECT_NAMES}"
+            else
+                printf 'RESULT:CANCEL\n'
+            fi
+        fi ;;
     longmenu)
         menu_choose '测试菜单:' '0' '退出' '选择: ' \
             "1) $(printf '长%.0s' {1..30})" '2) 乙' '0) 退出'
@@ -9243,6 +9278,69 @@ if grep -q 'feature_enabled tunnel || CFG_CF_ACCOUNT_ID=""' <<< "${V2817_SETTOKE
     && grep -q '选的 zone 变了 account id 必须现取重探' <<< "${V2817_ENABLE}"; then
     ok "v2.8.17 换Token清account且选zone后重探"
 else bad "v2.8.17 换Token/选zone account刷新"; fi
+reset_cfg
+
+# ---- v2.8.18 建 Tunnel 进度提示 + 探针账户可见性 ----
+# 嵌套场景：cf_ensure_tunnel 外层运行中 0.3 秒可见（整段
+# 约 1 秒），结束后 MARKER 后无残留。
+V2818_NESTED="$(run_v289_pty progressnested '')"
+V2818_NESTED_TAIL="${V2818_NESTED##*MARKER}"
+if grep -q '运行中：创建/同步 Cloudflare Tunnel' <<< "${V2818_NESTED}" \
+    && grep -q 'RESULT:DONE' <<< "${V2818_NESTED}" \
+    && ! grep -q '运行中' <<< "${V2818_NESTED_TAIL}"; then
+    ok "v2.8.18 建Tunnel嵌套进度可见且无残留"
+else bad "v2.8.18 嵌套进度: ${V2818_NESTED}"; fi
+# 探针三种账户列表情况：非空不含目标账户拦截；空列表与
+# 查询失败不拦截（防误杀只有 Tunnel Edit 的 Token）。
+reset_cfg
+CFG_TOKEN="token-other-acct"; CF_MISSING_PERMISSIONS=""
+if ! cf_probe_tunnel acct123 \
+    && grep -q '可见账户列表不含该账户' <<< "${CF_MISSING_PERMISSIONS}"; then
+    ok "v2.8.18 探针账户列表非空不含目标拦截"
+else bad "v2.8.18 探针拦截: ${CF_MISSING_PERMISSIONS}"; fi
+CFG_TOKEN="token-no-acct-list"
+if cf_probe_tunnel acct123; then
+    ok "v2.8.18 探针账户列表为空不拦截"
+else bad "v2.8.18 探针空列表误杀"; fi
+CFG_TOKEN="token-acct-list-fail"
+if cf_probe_tunnel acct123; then
+    ok "v2.8.18 探针账户列表查询失败不拦截"
+else bad "v2.8.18 探针查询失败误杀"; fi
+CFG_TOKEN="test-token-dummy"
+if cf_probe_tunnel acct123; then
+    ok "v2.8.18 探针正常Token通过"
+else bad "v2.8.18 探针正常Token误杀"; fi
+reset_cfg
+# 出站管理选出站箭头选择：↓ 回车选第二个，标签含类型摘要；
+# 删除打勾多选两个；q 取消。
+V2818_OBSEL="$(run_v289_pty outboundselect '\033[B\r')"
+V2818_OBMULTI="$(run_v289_pty outboundmulti ' \033[B \r')"
+V2818_OBQ="$(run_v289_pty outboundselect 'q')"
+if grep -q 'RESULT:relay-b' <<< "${V2818_OBSEL}" \
+    && grep -q 'relay-a（socks' <<< "${V2818_OBSEL}" \
+    && grep -q 'RESULT:relay-a relay-b' <<< "${V2818_OBMULTI}" \
+    && grep -q 'RESULT:CANCEL' <<< "${V2818_OBQ}"; then
+    ok "v2.8.18 出站箭头单选与删除打勾多选"
+else bad "v2.8.18 出站选择: sel=${V2818_OBSEL} multi=${V2818_OBMULTI} q=${V2818_OBQ}"; fi
+# 非 tty 编号回退：单选输 2、多选输 1,2
+OUTBOUNDS_DIR="${TMP}/v2818-outbounds"
+printf '2\n' > "${TMP}/v2818-ob-in"
+if prompt_outbound_select '选择要改绑定的出站:' <"${TMP}/v2818-ob-in" 2>/dev/null \
+    && [ "${OUTBOUND_SELECT_NAME}" = "relay-b" ]; then
+    ok "v2.8.18 出站单选非tty编号回退"
+else bad "v2.8.18 出站单选回退: ${OUTBOUND_SELECT_NAME:-}"; fi
+printf '1,2\n' > "${TMP}/v2818-ob-in2"
+if prompt_outbound_multi '选择要删除的出站:' <"${TMP}/v2818-ob-in2" 2>/dev/null \
+    && [ "${OUTBOUND_SELECT_NAMES}" = "relay-a relay-b" ]; then
+    ok "v2.8.18 出站删除多选非tty编号回退"
+else bad "v2.8.18 出站多选回退: ${OUTBOUND_SELECT_NAMES:-}"; fi
+# direct 强绑定说明文案已删（界面与 README）
+if ! grep -q 'direct 始终绑全部协议' "${SCRIPT_DIR}/install.sh" \
+    && ! grep -q '不可删，始终绑' "${SCRIPT_DIR}/install.sh" \
+    && ! grep -q '输入出站名' "${SCRIPT_DIR}/install.sh" \
+    && ! grep -q '绑全部协议' "${SCRIPT_DIR}/README.md"; then
+    ok "v2.8.18 direct强绑定说明已删且不再打字选出站"
+else bad "v2.8.18 direct文案/打字选出站残留"; fi
 reset_cfg
 
 printf '\n结果: %d 通过, %d 失败\n' "${PASS}" "${FAIL}"
