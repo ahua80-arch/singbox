@@ -130,8 +130,8 @@ SINGBOX_ENV_FILE="${TMP}/.env" load_input
     && ok "load_input 伪装域名+AnyTLS自定8443" || bad "load_input 伪装域名+AnyTLS自定8443"
 [ "${CFG_CDN_ORIGIN_PORT}" = "23456" ] \
     && ok "load_input CDN 任意回源端口" || bad "load_input CDN 任意回源端口"
-[ "${CFG_CDN_PREFERRED_DOMAIN}" = "cf.877774.xyz" ] \
-    && ok "CDN 优选域名默认 cf.877774.xyz" || bad "CDN 优选域名默认"
+[ "${CFG_CDN_PREFERRED_DOMAIN}" = "cf.090227.xyz" ] \
+    && ok "CDN 优选域名默认 cf.090227.xyz" || bad "CDN 优选域名默认"
 [ "${CFG_HY2_OBFS}" = "1" ] && [ "${CFG_HY2_OBFS_TYPE}" = "gecko" ] \
     && ok "Hy2 混淆默认开且新装默认 gecko" || bad "Hy2 混淆默认 gecko: type=${CFG_HY2_OBFS_TYPE}"
 # 分主域名
@@ -286,7 +286,7 @@ if grep -q 'Reality-relay-hk' <<< "${INFO}"; then
 else
     ok "未绑定组合不出现"
 fi
-grep -q '@cf.877774.xyz:443.*sni=cdn.example.com.*#hk1-CDN' <<< "${INFO}" \
+grep -q '@cf.090227.xyz:443.*sni=cdn.example.com.*#hk1-CDN' <<< "${INFO}" \
     && ok "CDN 节点优选域名:443" || bad "CDN 节点优选域名:443"
 if grep -q 'CDN-relay-hk' <<< "${INFO}"; then
     bad "未绑定 CDN 不应出现 CDN-relay-hk"
@@ -295,7 +295,7 @@ else
 fi
 YAML_INFO="$(print_client_info yaml)"
 grep -q 'server: 203.0.113.10' <<< "${YAML_INFO}" \
-    && grep -q 'server: cf.877774.xyz' <<< "${YAML_INFO}" \
+    && grep -q 'server: cf.090227.xyz' <<< "${YAML_INFO}" \
     && ok "Clash YAML 地址 IP/CDN 优选域名" || bad "Clash YAML 地址"
 # 显示分层：links 默认不含 YAML，yaml 不含链接行，outbound 未启用 SS2022 时提示
 if grep -q 'proxies:' <<< "${INFO}"; then
@@ -4129,9 +4129,9 @@ if printf '%s' "${P3_JSON}" | jq -e . >/dev/null 2>&1 \
     ok "P3 json_escape补C0控制字符"
 else bad "P3 json_escape: ${P3_JSON}"; fi
 # 版本
-grep -q 'SCRIPT_VERSION="2.8.23"' "${SCRIPT_DIR}/install.sh" \
-    && grep -q '当前版本 v2.8.23' "${SCRIPT_DIR}/README.md" \
-    && ok "版本bump 2.8.23" || bad "P3 版本bump"
+grep -q 'SCRIPT_VERSION="2.8.24"' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '当前版本 v2.8.24' "${SCRIPT_DIR}/README.md" \
+    && ok "版本bump 2.8.24" || bad "P3 版本bump"
 
 
 # ---- P1 第二轮回归 ----
@@ -4629,11 +4629,11 @@ P1_SAVED_GETENT="$(declare -f getent 2>/dev/null || true)"
 getent() { return 2; }
 P1_DOCTOR_OUT="$(doctor_cdn_preferred 2>&1)"
 if [ -n "${P1_SAVED_GETENT}" ]; then eval "${P1_SAVED_GETENT}"; else unset -f getent; fi
-if grep -q 'CDN 优选域名' <<< "${P1_DOCTOR_OUT}" \
+if grep -q '优选地址' <<< "${P1_DOCTOR_OUT}" \
     && grep -q '解析失败' <<< "${P1_DOCTOR_OUT}"; then
-    ok "审查8 doctor优选域名解析失败警告"
+    ok "审查8 doctor优选地址解析失败警告"
 else
-    bad "审查8 doctor优选域名: ${P1_DOCTOR_OUT}"
+    bad "审查8 doctor优选地址: ${P1_DOCTOR_OUT}"
 fi
 # 9) 无 ss 时不用 /dev/tcp 回退，明示无法准确查占用
 # 子进程新 source（本进程 port_in_use 已被前文 stub 覆盖）
@@ -7215,7 +7215,7 @@ else bad "v2.8.0 预校验: $(cat "${TMP}/v280-pre.log")"; fi
 CFG_FEATURES="tunnel,camo" CFG_CAMO_DOMAIN="www.example.com" CFG_ZONE="example.com"
 CFG_CAMO_ZONE="example.com" CFG_TUNNEL_DOMAIN="tun.example.com" CFG_TUNNEL_ZONE="example.com"
 CFG_TUNNEL_NAME="US-XTOM" CFG_TUNNEL_PATH="/tunnelsecret" CFG_PUBLIC_IPV4="203.0.113.10"
-CFG_NODE_NAME_PREFIX="US-XTOM" CFG_CDN_PREFERRED_DOMAIN="cf.877774.xyz"
+CFG_NODE_NAME_PREFIX="US-XTOM" CFG_CDN_PREFERRED_DOMAIN="cf.090227.xyz"
 gen_credentials direct all
 mkdir -p "${OUTBOUNDS_DIR}"
 cat > "${OUTBOUNDS_DIR}/relay-tun.json" <<'EOF'
@@ -7234,7 +7234,7 @@ assert [u["name"] for u in t["users"]] == ["direct", "relay-tun"], t
 assert t["transport"] == {"type": "ws", "path": "/tunnelsecret"}, t
 PYEOF
 V280_INFO="$(print_client_info all)"
-if grep -q 'vless://.*@cf.877774.xyz:443?.*sni=tun.example.com.*host=tun.example.com.*path=%2Ftunnelsecret#US-XTOM-Tunnel' <<< "${V280_INFO}" \
+if grep -q 'vless://.*@cf.090227.xyz:443?.*sni=tun.example.com.*host=tun.example.com.*path=%2Ftunnelsecret#US-XTOM-Tunnel' <<< "${V280_INFO}" \
     && grep -q 'US-XTOM-Tunnel-relay-tun' <<< "${V280_INFO}" \
     && grep -q 'servername: tun.example.com' <<< "${V280_INFO}"; then
     ok "v2.8.0 Tunnel节点链接/YAML/节点名"
@@ -7271,8 +7271,8 @@ assert hc < ht
 assert all(hc < i < ht for i in idx if 'sni=cdn.example.com' in lines[i])
 assert all(i > ht for i in idx if 'sni=tun.example.com' in lines[i])
 PYEOF
-V280_CLIENT_JSON="$(node_client_outbound_json tunnel direct cf.877774.xyz)"
-printf '%s' "${V280_CLIENT_JSON}" | jq -e '.server == "cf.877774.xyz" and .tls.server_name == "tun.example.com" and .transport.path == "/tunnelsecret"' >/dev/null \
+V280_CLIENT_JSON="$(node_client_outbound_json tunnel direct cf.090227.xyz)"
+printf '%s' "${V280_CLIENT_JSON}" | jq -e '.server == "cf.090227.xyz" and .tls.server_name == "tun.example.com" and .transport.path == "/tunnelsecret"' >/dev/null \
     && ok "v2.8.0 test-nodes Tunnel客户端配置" || bad "v2.8.0 Tunnel客户端JSON"
 V280_OLD_UUID="$(cred_field relay-tun tunnel_uuid)"
 reset_credential_fields relay-tun tunnel
@@ -8240,7 +8240,7 @@ else bad "v2.8.6 实际端口显示: summary=${V286_SUMMARY} status=${V286_STATU
 # README：精简后保留必备内容，新增抗封锁设计；
 # 正常说明默认随机/自定/存量不迁移/改端口重新导入，
 # 不写默认随机高位的原因解释
-if grep -q '当前版本 v2.8.23' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.24' "${SCRIPT_DIR}/README.md" \
     && grep -q 'AnyTLS 端口 TCP（默认随机 20000–59999）' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量 AnyTLS 端口不迁移' "${SCRIPT_DIR}/README.md" \
     && grep -q '存量 AnyTLS 端口不迁移' "${SCRIPT_DIR}/README.md" \
@@ -8477,7 +8477,7 @@ CFG_CDN_DOMAIN="${V287_SAVED_CDN_DOMAIN}"
 CFG_CDN_ORIGIN_PORT="${V287_SAVED_CDN_ORIGIN}"
 CFG_FEATURES="reality,anytls,hy2,cdn,camo"; write_env_file
 # README 同步两项新功能且保持精简/抗封锁节不动
-if grep -q '当前版本 v2.8.23' "${SCRIPT_DIR}/README.md" \
+if grep -q '当前版本 v2.8.24' "${SCRIPT_DIR}/README.md" \
     && grep -q '裸格式代理' "${SCRIPT_DIR}/README.md" \
     && grep -q 'IP:端口:用户:密码' "${SCRIPT_DIR}/README.md" \
     && grep -q '自动探测 socks5/http' "${SCRIPT_DIR}/README.md" \
@@ -8977,7 +8977,7 @@ for _e in "${CFG_FIELD_REGISTRY[@]}"; do
     [ "${_mode}" = "rw" ] || continue
     V2812_IDX=$((V2812_IDX + 1))
     case "${_norm}" in
-        domain) _val="x${V2812_IDX}.example.com" ;;
+        domain|preferred) _val="x${V2812_IDX}.example.com" ;;
         port) _val="$((21000 + V2812_IDX))" ;;
         number) _val="7" ;;
         ddns) _val="3" ;;
@@ -9000,7 +9000,7 @@ done
 write_env_file
 # 落盘键顺序与注册表化前逐字一致（67 键锚点）
 V2812_KEYS="$(cut -d= -f1 "${ENV_PATH}" | tr '\n' ' ')"
-V2812_KEYS_EXPECT="STATE_VERSION SCRIPT_VERSION CLOUDFLARE_TOKEN ZONE_NAME CAMO_ZONE_NAME SEPARATE_CAMO_ZONE CAMO_PREFIX CDN_PREFIX CAMO_DOMAIN CDN_DOMAIN TUNNEL_PREFIX TUNNEL_DOMAIN TUNNEL_ZONE_NAME TUNNEL_PATH TUNNEL_ID CF_ACCOUNT_ID TUNNEL_NAME FEATURES SINGBOX_PORT ANYTLS_PORT CDN_ORIGIN_PORT CDN_PREFERRED_DOMAIN CDN_PATH CDN_RETAINED REALITY_DOMAIN REALITY_UUID REALITY_PRIVATE_KEY_B64 REALITY_PUBLIC_KEY REALITY_SHORT_ID HY2_OBFS HY2_OBFS_TYPE HY2_GECKO_MIN HY2_GECKO_MAX HY2_OBFS_PASSWORD_B64 ANYTLS_PADDING SS_PORT SS_SERVER_PSK_B64 SS_ALLOW_IP PUBLIC_IPV4 PUBLIC_IPV6 PUBLIC_IPV4_SOURCE PUBLIC_IPV6_SOURCE DDNS_MISS_IPV4 DDNS_MISS_IPV6 NODE_NAME_PREFIX ACME_EMAIL VERSION USER_CREATED NGINX_INSTALLED_BY_US SSL_ORIGINAL SSL_CHANGED CAMO_SSL_ORIGINAL CAMO_SSL_CHANGED CAMO_COMPANY CAMO_THEME CAMO_NEWS_DAYS CAMO_UPTIME CAMO_EMPLOYEES CAMO_OFFICES CAMO_EXT CAMO_PAGE_SEED FIREWALL_RULES WARP_ENABLED WARP_MODE WARP_DOMAINS WARP_READY WARP_CLIENT "
+V2812_KEYS_EXPECT="STATE_VERSION SCRIPT_VERSION CLOUDFLARE_TOKEN ZONE_NAME CAMO_ZONE_NAME SEPARATE_CAMO_ZONE CAMO_PREFIX CDN_PREFIX CAMO_DOMAIN CDN_DOMAIN TUNNEL_PREFIX TUNNEL_DOMAIN TUNNEL_ZONE_NAME TUNNEL_PATH TUNNEL_ID CF_ACCOUNT_ID TUNNEL_NAME FEATURES SINGBOX_PORT ANYTLS_PORT CDN_ORIGIN_PORT CDN_PREFERRED_DOMAIN CDN_PREFERRED_PORT CDN_PATH CDN_RETAINED REALITY_DOMAIN REALITY_UUID REALITY_PRIVATE_KEY_B64 REALITY_PUBLIC_KEY REALITY_SHORT_ID HY2_OBFS HY2_OBFS_TYPE HY2_GECKO_MIN HY2_GECKO_MAX HY2_OBFS_PASSWORD_B64 ANYTLS_PADDING SS_PORT SS_SERVER_PSK_B64 SS_ALLOW_IP PUBLIC_IPV4 PUBLIC_IPV6 PUBLIC_IPV4_SOURCE PUBLIC_IPV6_SOURCE DDNS_MISS_IPV4 DDNS_MISS_IPV6 NODE_NAME_PREFIX ACME_EMAIL VERSION USER_CREATED NGINX_INSTALLED_BY_US SSL_ORIGINAL SSL_CHANGED CAMO_SSL_ORIGINAL CAMO_SSL_CHANGED CAMO_COMPANY CAMO_THEME CAMO_NEWS_DAYS CAMO_UPTIME CAMO_EMPLOYEES CAMO_OFFICES CAMO_EXT CAMO_PAGE_SEED FIREWALL_RULES WARP_ENABLED WARP_MODE WARP_DOMAINS WARP_READY WARP_CLIENT "
 reset_cfg
 read_env_file
 V2812_RT_OK=1
@@ -9011,7 +9011,7 @@ for _v in "${!V2812_EXPECT[@]}"; do
             "${_v}" "${!_v}" "${V2812_EXPECT[${_v}]}" >&2
     fi
 done
-if [ "${V2812_RT_OK}" -eq 1 ] && [ "${V2812_COUNT}" -eq 65 ] \
+if [ "${V2812_RT_OK}" -eq 1 ] && [ "${V2812_COUNT}" -eq 66 ] \
     && [ "${V2812_KEYS}" = "${V2812_KEYS_EXPECT}" ] \
     && [ "${CFG_STATE_VERSION}" = "${STATE_VERSION}" ] \
     && [ "${CFG_STATE_SCRIPT_VERSION}" = "${SCRIPT_VERSION}" ]; then
@@ -10963,6 +10963,73 @@ if grep -q '删除防火墙规则失败' <<< "${V23_OUT}" \
     && grep -q 'rules=\[ufw:443/tcp\]' <<< "${V23_OUT}"; then
     ok "v2.8.23 remove_firewall_rules失败保留记录"
 else bad "v2.8.23 remove_firewall_rules吞错: out=${V23_OUT}"; fi
+reset_cfg
+
+
+
+# ---- v2.8.24 优选地址域名/IP/端口 + 检验优选 IP ----
+reset_cfg
+parse_preferred_address "" && [ "${PREF_ADDR}" = "cf.090227.xyz" ] && [ "${PREF_PORT}" = "443" ] && [ "${PREF_IS_IP}" = "0" ] \
+    && ok "v2.8.24 空白默认 cf.090227.xyz:443" || bad "v2.8.24 空白默认"
+parse_preferred_address "104.18.43.178:8443" && [ "${PREF_ADDR}" = "104.18.43.178" ] && [ "${PREF_PORT}" = "8443" ] && [ "${PREF_IS_IP}" = "1" ] \
+    && ok "v2.8.24 IPv4:端口解析" || bad "v2.8.24 IPv4:端口"
+parse_preferred_address "[2606:4700::6812:2bb2]:2053" && [ "${PREF_ADDR}" = "2606:4700::6812:2bb2" ] && [ "${PREF_PORT}" = "2053" ] \
+    && ok "v2.8.24 [IPv6]:端口解析" || bad "v2.8.24 IPv6端口"
+parse_preferred_address "2606:4700::6812:2bb2" && [ "${PREF_PORT}" = "443" ] \
+    && ok "v2.8.24 裸IPv6默认443" || bad "v2.8.24 裸IPv6"
+parse_preferred_address "CF.Example.COM:8443" && [ "${PREF_ADDR}" = "cf.example.com" ] && [ "${PREF_IS_IP}" = "0" ] \
+    && ok "v2.8.24 域名:端口解析" || bad "v2.8.24 域名端口"
+for V24_BAD in "1.2.3.4:99999" "1.2.3.4:0" "bad host" "a/b.com" "1.2.3.999" "[::1" "example.com:abc" $'1.2.3.4\noutput=/tmp/x'; do
+    if parse_preferred_address "${V24_BAD}" 2>/dev/null; then
+        bad "v2.8.24 恶意优选输入应拒绝: ${V24_BAD}"
+    else
+        ok "v2.8.24 恶意优选输入拒绝"
+    fi
+done
+# 产物：IP+端口链接/YAML/JSON 解析断言
+reset_cfg
+CFG_FEATURES="cdn,tunnel,camo"; CFG_CDN_DOMAIN="cdn.example.com"; CFG_TUNNEL_DOMAIN="tun.example.com"
+CFG_CDN_PATH="/cdnsecret"; CFG_TUNNEL_PATH="/tunsecret"; CFG_CDN_ORIGIN_PORT=36611
+CFG_CDN_PREFERRED_DOMAIN="104.18.43.178"; CFG_CDN_PREFERRED_PORT=8443
+mkdir -p "${ETC_DIR}/credentials"
+printf '{"cdn_uuid":"11111111-1111-4111-8111-111111111111","tunnel_uuid":"22222222-2222-4222-8222-222222222222"}\n' > "${ETC_DIR}/credentials/direct.json"
+V24_INFO="$(print_client_info all 2>/dev/null)"
+grep -q '@104.18.43.178:8443?.*sni=cdn.example.com' <<< "${V24_INFO}" \
+    && grep -q '@104.18.43.178:8443?.*sni=tun.example.com' <<< "${V24_INFO}" \
+    && ok "v2.8.24 IP优选链接产物" || bad "v2.8.24 IP链接: ${V24_INFO}"
+grep -q 'server: 104.18.43.178' <<< "${V24_INFO}" && grep -q 'port: 8443' <<< "${V24_INFO}" \
+    && ok "v2.8.24 IP优选YAML产物" || bad "v2.8.24 IP YAML"
+V24_JSON="$(node_client_outbound_json cdn direct 104.18.43.178)"
+printf '%s' "${V24_JSON}" | jq -e '.server=="104.18.43.178" and .server_port==8443' >/dev/null \
+    && ok "v2.8.24 IP优选JSON产物" || bad "v2.8.24 IP JSON: ${V24_JSON}"
+CFG_CDN_PREFERRED_DOMAIN="2606:4700::6812:2bb2"; CFG_CDN_PREFERRED_PORT=443
+V24_INFO="$(print_client_info links 2>/dev/null)"
+grep -q '@\[2606:4700::6812:2bb2\]:443?' <<< "${V24_INFO}" \
+    && ok "v2.8.24 IPv6优选链接方括号" || bad "v2.8.24 IPv6链接"
+# 检验三路径（mock curl）
+V24_OUT="$(curl() { printf '200'; }; preferred_ip_verdict 104.18.1.1 443 cdn.example.com 2>&1)"; V24_RC=$?
+[ "${V24_RC}" -eq 0 ] && grep -q '可用' <<< "${V24_OUT}" \
+    && ok "v2.8.24 检验200可用" || bad "v2.8.24 检验200"
+V24_OUT="$(curl() { printf '403'; }; preferred_ip_verdict 162.159.1.1 443 cdn.example.com 2>&1)"; V24_RC=$?
+[ "${V24_RC}" -ne 0 ] && grep -q '1034' <<< "${V24_OUT}" \
+    && ok "v2.8.24 检验403提示1034" || bad "v2.8.24 检验403"
+V24_OUT="$(curl() { return 28; }; preferred_ip_verdict 104.18.1.1 443 cdn.example.com 2>&1)"; V24_RC=$?
+[ "${V24_RC}" -ne 0 ] && grep -q '超时' <<< "${V24_OUT}" \
+    && ok "v2.8.24 检验超时" || bad "v2.8.24 检验超时"
+# 旧状态兼容：无端口字段默认443，旧域名不迁移
+mkdir -p "${ETC_DIR}"
+printf 'STATE_VERSION=2\nFEATURES=cdn,camo\nCDN_PREFERRED_DOMAIN=cf.877774.xyz\n' > "${ENV_PATH}"
+reset_cfg; read_env_file soft
+[ "${CFG_CDN_PREFERRED_DOMAIN}" = "cf.877774.xyz" ] && [ "${CFG_CDN_PREFERRED_PORT}" = "443" ] \
+    && ok "v2.8.24 旧状态兼容不迁移" || bad "v2.8.24 旧状态: ${CFG_CDN_PREFERRED_DOMAIN}:${CFG_CDN_PREFERRED_PORT}"
+write_env_file
+grep -q '^CDN_PREFERRED_PORT=443$' "${ENV_PATH}" \
+    && ok "v2.8.24 新端口字段落盘" || bad "v2.8.24 端口落盘"
+# 主菜单检验入口存在
+grep -q '9) 检验优选 IP' "${SCRIPT_DIR}/install.sh" \
+    && grep -q '检验优选 IP' "${SCRIPT_DIR}/README.md" \
+    && grep -q '1034' "${SCRIPT_DIR}/README.md" \
+    && ok "v2.8.24 主菜单检验入口+README" || bad "v2.8.24 菜单/README"
 reset_cfg
 
 

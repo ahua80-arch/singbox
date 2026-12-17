@@ -2,7 +2,7 @@
 
 轻量二进制部署脚本：sing-box + nginx（选 Tunnel 另装 cloudflared），配合 Cloudflare API 做 DNS、DDNS 与 ACME DNS-01 证书。中转出站绑定入站才生成节点，不绑只存储。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.8.23（稳定版）
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v2.8.24（稳定版）
 - Debian / Ubuntu + systemd、amd64 / arm64、root；**必须有 Cloudflare 托管域名**，无域名无法使用，中转机同样全功能安装。
 - 不用 Docker、不带面板，快捷命令 `singbox` 管理。已有二进制 nginx 可共用（需 stream），有 Docker nginx 的机器不建议用。
 - 要么安装、要么卸载：没有备份/恢复、订阅、流量统计、多用户、二维码、BBR。
@@ -51,13 +51,14 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
 - **伪装站**：黄云 + 真证书的公司内部门户页，域名、证书、站内身份一致；文案/配色/登录接口/结构每台随机生成并沿用。登录框不收集凭据。
 - **AnyTLS 为备用**：随机高位端口，SNI/证书用伪装域名，padding 每台随机。官方入站无 fallback，认证失败直接断开，nginx SNI 前置也挡不住带正确 SNI 的主动探测，抗探测以 Reality 为主力。
 - **Hysteria2**：UDP 443，默认 gecko 混淆（分片大小每台随机），可换 salamander 或关闭，masquerade 指向伪装站。gecko 需客户端 sing-box 1.14+ / mihomo 1.19.34+ / hysteria 2.9.2+，v2rayNG 旧版（如 2.3.15）可能握手失败，可换客户端或改 salamander。
-- **CDN / Tunnel 备用**：客户端连优选域名 `cf.877774.xyz:443`，靠秘密 WS 路径 + UUID，根路径等其余路径返回伪装站；Tunnel 由 cloudflared 主动外连，不暴露回源端口，IP 被封仍有路。代价是多一跳延迟。
+- **CDN / Tunnel 备用**：客户端连优选地址（默认域名 `cf.090227.xyz:443`，可改域名/IP 与端口，修改菜单或空白回车恢复默认），靠秘密 WS 路径 + UUID，根路径等其余路径返回伪装站；Tunnel 由 cloudflared 主动外连，不暴露回源端口，IP 被封仍有路。代价是多一跳延迟。
+- **优选 IP 检验**：优选 IP 分段授权，部分 IP 段对普通橙云域名返回 403（error 1034）、Tunnel 却能通。填优选 IP 时脚本自动拿 CDN 域名验一遍，不通会提示改用默认域名或执意使用；主菜单「检验优选 IP」可单独验（`IP` 或 `IP:端口`）。检验只判通不通，延迟好坏仍以本地测速为准。
 - **证书与 DDNS**：ACME DNS-01 自动签发续期、30 天内不过期复用；DDNS 跟随公网 IP 更新记录。
 
 ## 出站与 WARP
 
 - 中转可多条、可绑任意入站或零绑定只存储，解绑保留凭据。添加可输节点链接、裸格式代理（`IP:端口:用户:密码` 等，自动探测 socks5/http）或 outbound JSON；添加前真连测试并显示出口 IP/地区，不通时询问仍添加/取消。危险字段须确认，内网/保留地址拦截。已存中转可在出站管理改名。
-- 节点地址用本机 IP、SNI/Host 为域名，CDN/Tunnel 用优选域名；IP 变化后直连链接须重新导入。
+- 节点地址用本机 IP、SNI/Host 为域名，CDN/Tunnel 用优选地址；IP 变化后直连链接须重新导入。
 - WARP 域名分流可选、默认关：`direct` 访问指定域名走免费临时账号，中转命中仍走中转。注册失败不阻断，凭据 0600 不回显。
 
 ## Cloudflare Token 权限

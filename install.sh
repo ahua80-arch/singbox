@@ -13,7 +13,7 @@
 #            （Salamander 可选，存量保持原类型不迁移），
 #            masquerade 指向伪装站
 #   cdn      VLESS+WS 经 Cloudflare 橙云回源，任意回源端口 + Origin Rule，
-#            客户端统一显示优选域名 cf.877774.xyz:443
+#            客户端统一显示优选域名 cf.090227.xyz:443
 #   tunnel   VLESS+WS 经 Cloudflare Tunnel（可选，选了才装 cloudflared/建隧道）
 #   ss2022   SS2022 多用户入站（也可作中转入站；随机端口 20000-59999）
 #   camo     公司内部门户伪装站（每台随机身份/文案/结构；登录框
@@ -41,7 +41,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.8.23"
+SCRIPT_VERSION="2.8.24"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -108,7 +108,7 @@ ACME_VERSION="3.1.8"
 ACME_SHA256="86aaff8ad8b4fd1c93a3fd376d2f7a90640d904fd84ccb28fdb60bdd72a1a3a7"
 ACME_TARBALL_URL="https://github.com/acmesh-official/acme.sh/archive/refs/tags/${ACME_VERSION}.tar.gz"
 ACME_GITHUB_API_LATEST="https://api.github.com/repos/acmesh-official/acme.sh/releases/latest"
-DEFAULT_CDN_PREFERRED_DOMAIN="cf.877774.xyz"
+DEFAULT_CDN_PREFERRED_DOMAIN="cf.090227.xyz"
 # DDNS 单地址族探测失败不立即当消失删 DNS：连续失败达到此
 # 次数（定时器 5 分钟一轮，约 10-15 分钟）才确认地址族消失。
 DDNS_MISS_THRESHOLD=3
@@ -271,7 +271,8 @@ CFG_FIELD_REGISTRY=(
     "SINGBOX_PORT|CFG_PORT|@DEFAULT_PORT@|plain|0|port|rw"
     "ANYTLS_PORT|CFG_ANYTLS_PORT||plain|0|port|rw"
     "CDN_ORIGIN_PORT|CFG_CDN_ORIGIN_PORT||plain|0|port|rw"
-    "CDN_PREFERRED_DOMAIN|CFG_CDN_PREFERRED_DOMAIN|@DEFAULT_CDN_PREFERRED_DOMAIN@|plain|16|domain|rw"
+    "CDN_PREFERRED_DOMAIN|CFG_CDN_PREFERRED_DOMAIN|@DEFAULT_CDN_PREFERRED_DOMAIN@|plain|16|preferred|rw"
+    "CDN_PREFERRED_PORT|CFG_CDN_PREFERRED_PORT|443|plain|0|port|rw"
     "CDN_PATH|CFG_CDN_PATH||plain|17|-|rw"
     "CDN_RETAINED|CFG_CDN_RETAINED|0|plain|0|number|rw"
     "REALITY_DOMAIN|CFG_REALITY_TARGET||plain|18|domain|rw"
@@ -1000,6 +1001,134 @@ normalize_domain() {
     d="$(strip_outer_quotes "$(strip_all_whitespace "$1")")"
     d="$(printf '%s' "${d}" | tr 'A-Z' 'a-z')"
     printf '%s' "${d%.}"
+}
+
+
+# 优选地址（CDN/Tunnel 共用）：域名或 IP，可带端口
+# （IP:端口 / 域名:端口 / [IPv6]:端口），无端口默认 443，
+# 空白用默认优选域名。SNI/Host 始终是 CDN/Tunnel 域名。
+PREF_ADDR=""; PREF_PORT=443; PREF_IS_IP=0
+parse_preferred_address() {
+    # $1 输入（空白=默认域名:443）。成功写 PREF_ADDR/
+    # PREF_PORT/PREF_IS_IP 返回 0；不合法返回 1。
+    local in addr port=""
+    in="$(strip_outer_quotes "$(strip_all_whitespace "${1:-}")")"
+    PREF_ADDR=""; PREF_PORT=443; PREF_IS_IP=0
+    if [ -z "${in}" ]; then
+        PREF_ADDR="${DEFAULT_CDN_PREFERRED_DOMAIN}"
+        return 0
+    fi
+    case "${in}" in
+        \[*\]*)
+            addr="${in#\[}"; addr="${addr%%\]*}"
+            case "${in}" in
+                \["${addr}"\]) ;;
+                \["${addr}"\]:*) port="${in##*:}" ;;
+                *) return 1 ;;
+            esac
+            validate_ipv6 "${addr}" || return 1
+            PREF_IS_IP=1
+            ;;
+        *)
+            addr="${in}"
+            # 单冒号且冒号后纯数字 = 带端口；多冒号按裸 IPv6
+            case "${in}" in
+                *:*:*) ;;
+                *:*)
+                    addr="${in%:*}"; port="${in##*:}"
+                    ;;
+            esac
+            if validate_ipv4 "${addr}" || validate_ipv6 "${addr}"; then
+                PREF_IS_IP=1
+            else
+                addr="$(normalize_domain "${addr}")"
+                validate_hostname "${addr}" || return 1
+            fi
+            ;;
+    esac
+    if [ -n "${port}" ]; then
+        validate_port "${port}" || return 1
+        PREF_PORT="$(normalize_port "${port}")"
+    fi
+    PREF_ADDR="$(printf '%s' "${addr}" | tr 'A-Z' 'a-z')"
+    return 0
+}
+
+preferred_is_ip() {
+    validate_ipv4 "$1" || validate_ipv6 "$1"
+}
+
+preferred_link_addr() {
+    # 链接地址部分：IPv6 加方括号，其余原样。
+    if validate_ipv6 "${CFG_CDN_PREFERRED_DOMAIN}"; then
+        printf '[%s]' "${CFG_CDN_PREFERRED_DOMAIN}"
+    else
+        printf '%s' "${CFG_CDN_PREFERRED_DOMAIN}"
+    fi
+}
+
+preferred_display() {
+    printf '%s:%s' "$(preferred_link_addr)" \
+        "${CFG_CDN_PREFERRED_PORT:-443}"
+}
+
+check_preferred_ip() {
+    # $1 IP $2 端口 $3 橙云域名。拿域名对该 IP 发 HTTPS
+    # 请求验边缘授权：输出 HTTP 码（000=超时/连不上）。
+    # 优选 IP 分段授权，部分段对普通橙云域名 403/1034。
+    local code
+    code="$(with_progress_tty "检验优选 IP" \
+        curl -sS --noproxy '*' --connect-timeout 4 --max-time 8 \
+        --resolve "$3:$2:$1" \
+        -o /dev/null -w '%{http_code}' "https://$3:$2/" 2>/dev/null \
+        || printf '000')"
+    printf '%s' "${code:-000}"
+}
+
+preferred_ip_verdict() {
+    # $1 IP $2 端口 $3 域名。打印检验结论；能用返回 0。
+    local code
+    code="$(check_preferred_ip "$1" "$2" "$3")"
+    case "${code}" in
+        2*|3*)
+            log "优选 IP $1:$2 对 ${3} 可用（HTTP ${code}）。"
+            return 0 ;;
+        403)
+            warn "优选 IP $1:$2 对 ${3} 返回 403（多为 error 1034，该 IP 段未对普通橙云域名授权）。"
+            return 1 ;;
+        000)
+            warn "优选 IP $1:$2 对 ${3} 连接超时/失败。"
+            return 1 ;;
+        *)
+            warn "优选 IP $1:$2 对 ${3} 返回 HTTP ${code}，可能不通。"
+            return 1 ;;
+    esac
+}
+
+cmd_check_preferred_ip() {
+    # 主菜单/CLI 检验优选 IP：输入 IP[:端口]，拿 CDN 域名
+    # 验（无 CDN 用伪装域名，两者同为橙云结果一致）。
+    require_installed
+    local in="${1:-}"
+    if [ -z "${in}" ]; then
+        printf '优选 IP（IP 或 IP:端口，无端口默认 443，0 返回）: '
+        prompt_read in || return 0
+        in="$(strip_outer_quotes "$(strip_all_whitespace "${in}")")"
+        case "${in}" in ''|0) return 0 ;; esac
+    fi
+    parse_preferred_address "${in}" \
+        || die "优选 IP 不合法: ${in}（应为 IP 或 IP:端口）"
+    [ "${PREF_IS_IP}" -eq 1 ] \
+        || die "这里检验的是优选 IP，域名不用验: ${in}"
+    local domain=""
+    if feature_enabled cdn && [ -n "${CFG_CDN_DOMAIN}" ]; then
+        domain="${CFG_CDN_DOMAIN}"
+    elif [ -n "${CFG_CAMO_DOMAIN}" ]; then
+        domain="${CFG_CAMO_DOMAIN}"
+    else
+        die "没有橙云域名可验（未建 CDN/伪装站），先安装或启用 CDN。"
+    fi
+    preferred_ip_verdict "${PREF_ADDR}" "${PREF_PORT}" "${domain}"
 }
 
 join_domain() {
@@ -5167,9 +5296,10 @@ load_input() {
     fi
     local pref
     pref="$(input_value CDN_PREFERRED_DOMAIN)"
-    [ -n "${pref}" ] && CFG_CDN_PREFERRED_DOMAIN="$(normalize_domain "${pref}")"
-    validate_hostname "${CFG_CDN_PREFERRED_DOMAIN}" \
-        || die "CDN_PREFERRED_DOMAIN 不合法: ${CFG_CDN_PREFERRED_DOMAIN}"
+    parse_preferred_address "${pref}" \
+        || die "CDN_PREFERRED_DOMAIN 不合法: ${pref}（域名/IP，可带 :端口）"
+    CFG_CDN_PREFERRED_DOMAIN="${PREF_ADDR}"
+    CFG_CDN_PREFERRED_PORT="${PREF_PORT}"
     # WARP 可选（默认关）：--warp / WARP_MODE = free|off。
     # v2.6.0 傻瓜版：Zero Trust 与手动 wg-quick 均已取消，
     # 只保留免费临时账号（失效 warp rebuild 重新注册）。
@@ -5848,6 +5978,15 @@ read_env_file() {
                     gecko|salamander) ;;
                     *) printf -v "${_nvar}" '%s' "" ;;
                 esac
+                ;;
+            preferred)
+                # 优选地址：域名小写去尾点，IP 小写原样
+                printf -v "${_nvar}" '%s' \
+                    "$(printf '%s' "${!_nvar}" | tr 'A-Z' 'a-z')"
+                if ! validate_ipv4 "${!_nvar}" \
+                    && ! validate_ipv6 "${!_nvar}"; then
+                    printf -v "${_nvar}" '%s' "${!_nvar%.}"
+                fi
                 ;;
             warpmode)
                 printf -v "${_nvar}" '%s' \
@@ -11131,12 +11270,12 @@ ${link_url}"
             nname_yaml="\"$(yaml_dq_escape "${nname}")\""
             links_cdn="${links_cdn}
 
-vless://$(url_encode "${cdn_uuid}")@$(url_encode "${CFG_CDN_PREFERRED_DOMAIN}"):443?encryption=none&security=tls&sni=$(url_encode "${CFG_CDN_DOMAIN}")&fp=chrome&type=ws&host=$(url_encode "${CFG_CDN_DOMAIN}")&path=${enc_path}#${nname_link}"
+vless://$(url_encode "${cdn_uuid}")@$(preferred_link_addr):${CFG_CDN_PREFERRED_PORT:-443}?encryption=none&security=tls&sni=$(url_encode "${CFG_CDN_DOMAIN}")&fp=chrome&type=ws&host=$(url_encode "${CFG_CDN_DOMAIN}")&path=${enc_path}#${nname_link}"
             yaml="${yaml}
   - name: ${nname_yaml}
     type: vless
     server: $(yaml_scalar "${CFG_CDN_PREFERRED_DOMAIN}")
-    port: 443
+    port: ${CFG_CDN_PREFERRED_PORT:-443}
     uuid: $(yaml_scalar "${cdn_uuid}")
     network: ws
     tls: true
@@ -11165,12 +11304,12 @@ vless://$(url_encode "${cdn_uuid}")@$(url_encode "${CFG_CDN_PREFERRED_DOMAIN}"):
             nname_yaml="\"$(yaml_dq_escape "${nname}")\""
             links_tunnel="${links_tunnel}
 
-vless://$(url_encode "${tunnel_uuid}")@$(url_encode "${CFG_CDN_PREFERRED_DOMAIN}"):443?encryption=none&security=tls&sni=$(url_encode "${CFG_TUNNEL_DOMAIN}")&fp=chrome&type=ws&host=$(url_encode "${CFG_TUNNEL_DOMAIN}")&path=${enc_tpath}#${nname_link}"
+vless://$(url_encode "${tunnel_uuid}")@$(preferred_link_addr):${CFG_CDN_PREFERRED_PORT:-443}?encryption=none&security=tls&sni=$(url_encode "${CFG_TUNNEL_DOMAIN}")&fp=chrome&type=ws&host=$(url_encode "${CFG_TUNNEL_DOMAIN}")&path=${enc_tpath}#${nname_link}"
             yaml="${yaml}
   - name: ${nname_yaml}
     type: vless
     server: $(yaml_scalar "${CFG_CDN_PREFERRED_DOMAIN}")
-    port: 443
+    port: ${CFG_CDN_PREFERRED_PORT:-443}
     uuid: $(yaml_scalar "${tunnel_uuid}")
     network: ws
     tls: true
@@ -11218,12 +11357,12 @@ EOF
         feature_enabled camo && printf '\n伪装站: https://%s/\n' "${CFG_CAMO_DOMAIN}"
         feature_enabled reality && printf '\nReality SNI: %s（域名能不能用请导入节点实测）\n' "${CFG_REALITY_TARGET}"
         if feature_enabled cdn; then
-            printf '\nCDN 节点: %s:443（优选域名，SNI/Host 为 %s；回源端口 %s）\n' \
-                "${CFG_CDN_PREFERRED_DOMAIN}" "${CFG_CDN_DOMAIN}" "${CFG_CDN_ORIGIN_PORT}"
+            printf '\nCDN 节点: %s（优选地址，SNI/Host 为 %s；回源端口 %s）\n' \
+                "$(preferred_display)" "${CFG_CDN_DOMAIN}" "${CFG_CDN_ORIGIN_PORT}"
         fi
         if feature_enabled tunnel; then
-            printf '\nTunnel 节点: %s:443（优选域名，SNI/Host 为 %s；经 Cloudflare Tunnel 回本机）\n' \
-                "${CFG_CDN_PREFERRED_DOMAIN}" "${CFG_TUNNEL_DOMAIN}"
+            printf '\nTunnel 节点: %s（优选地址，SNI/Host 为 %s；经 Cloudflare Tunnel 回本机）\n' \
+                "$(preferred_display)" "${CFG_TUNNEL_DOMAIN}"
         fi
     fi
     if [ "${mode}" = "links" ] || [ "${mode}" = "all" ]; then
@@ -11400,13 +11539,13 @@ status_summary_lines() {
         printf '伪装域名: %s\n' "${CFG_CAMO_DOMAIN}"
     fi
     if feature_enabled cdn && [ -n "${CFG_CDN_DOMAIN}" ]; then
-        printf 'CDN 域名: %s（回源端口 %s，优选 %s:443）\n' \
-            "${CFG_CDN_DOMAIN}" "${CFG_CDN_ORIGIN_PORT}" "${CFG_CDN_PREFERRED_DOMAIN}"
+        printf 'CDN 域名: %s（回源端口 %s，优选 %s）\n' \
+            "${CFG_CDN_DOMAIN}" "${CFG_CDN_ORIGIN_PORT}" "$(preferred_display)"
     fi
     if feature_enabled tunnel && [ -n "${CFG_TUNNEL_DOMAIN}" ]; then
-        printf 'Tunnel: %s（名称 %s，优选 %s:443，cloudflared %s）\n' \
+        printf 'Tunnel: %s（名称 %s，优选 %s，cloudflared %s）\n' \
             "${CFG_TUNNEL_DOMAIN}" "${CFG_TUNNEL_NAME:-未定}" \
-            "${CFG_CDN_PREFERRED_DOMAIN}" \
+            "$(preferred_display)" \
             "$(cloudflared_current_version || printf '未安装')"
     fi
     local svc
@@ -14051,8 +14190,8 @@ print_install_summary() {
     feature_enabled reality && log "  Reality: ${CFG_PORT}/TCP，SNI=${CFG_REALITY_TARGET}（用户输入）"
     feature_enabled anytls && log "  AnyTLS: TCP ${CFG_ANYTLS_PORT} 独立端口，TLS SNI=${CFG_CAMO_DOMAIN}（伪装域名证书；云安全组需放行 TCP ${CFG_ANYTLS_PORT}）"
     feature_enabled hy2 && log "  Hysteria2: UDP ${CFG_PORT}（正规证书，混淆 $(hy2_obfs_display)）"
-    feature_enabled cdn && log "  CDN: ${CFG_CDN_DOMAIN} 橙云回源端口 ${CFG_CDN_ORIGIN_PORT}，客户端 ${CFG_CDN_PREFERRED_DOMAIN}:443"
-    feature_enabled tunnel && log "  Tunnel: ${CFG_TUNNEL_DOMAIN}（隧道名 ${CFG_TUNNEL_NAME:-国家+公司名}，将装 cloudflared 并建隧道，客户端 ${CFG_CDN_PREFERRED_DOMAIN}:443）"
+    feature_enabled cdn && log "  CDN: ${CFG_CDN_DOMAIN} 橙云回源端口 ${CFG_CDN_ORIGIN_PORT}，客户端 $(preferred_display)"
+    feature_enabled tunnel && log "  Tunnel: ${CFG_TUNNEL_DOMAIN}（隧道名 ${CFG_TUNNEL_NAME:-国家+公司名}，将装 cloudflared 并建隧道，客户端 $(preferred_display)）"
     feature_enabled ss2022 && log "  SS2022: TCP+UDP ${CFG_SS_PORT:-随机}（也可作中转入站）"
     feature_enabled camo && log "  伪装站: https://${CFG_CAMO_DOMAIN}/（${CFG_CAMO_COMPANY:-公司}内部门户页，前缀 ${CFG_CAMO_PREFIX}）"
     needs_cf_cert && log "  主域名: ${CFG_ZONE}；伪装主域名: ${CFG_CAMO_ZONE}$(separate_camo_cert && printf '（证书分开签）')"
@@ -14288,9 +14427,8 @@ install_prevalidate_noninteractive() {
     fi
     local pref_in
     pref_in="$(input_value CDN_PREFERRED_DOMAIN)"
-    if [ -n "${pref_in}" ] \
-        && ! validate_hostname "$(normalize_domain "${pref_in}")"; then
-        problems+=("CDN_PREFERRED_DOMAIN 不合法: ${pref_in}")
+    if [ -n "${pref_in}" ] && ! parse_preferred_address "${pref_in}"; then
+        problems+=("CDN_PREFERRED_DOMAIN 不合法: ${pref_in}（域名/IP，可带 :端口）")
     fi
     local acme_email_in
     acme_email_in="$(input_value ACME_EMAIL)"
@@ -15073,29 +15211,44 @@ EOF
 }
 
 doctor_cdn_preferred() {
-    # CDN 优选域名可用性（只读探测）：解析不到或 HTTPS 连不上
-    # 只警告不报错——优选域名是第三方公共域名，失效时 CDN 节点
-    # 客户端连不上，可用 set-cdn-preferred-domain 换一个。
+    # 优选地址可用性（只读探测）：域名查解析+HTTPS；IP 且
+    # 启用 CDN 时拿 CDN 域名验边缘授权（1034）。只警告。
     if ! feature_enabled cdn && ! feature_enabled tunnel; then
-        doctor_report pass "CDN 优选域名" "未启用 CDN/Tunnel，不需要"
+        doctor_report pass "优选地址" "未启用 CDN/Tunnel，不需要"
         return 0
     fi
-    local domain="${CFG_CDN_PREFERRED_DOMAIN:-${DEFAULT_CDN_PREFERRED_DOMAIN}}"
-    if ! getent ahosts "${domain}" >/dev/null 2>&1; then
-        doctor_report warn "CDN 优选域名" \
-            "${domain} 解析失败，CDN/Tunnel 节点可能连不上；可用 singbox set-cdn-preferred-domain 换优选域名"
+    local addr="${CFG_CDN_PREFERRED_DOMAIN:-${DEFAULT_CDN_PREFERRED_DOMAIN}}"
+    local port="${CFG_CDN_PREFERRED_PORT:-443}"
+    if preferred_is_ip "${addr}"; then
+        if feature_enabled cdn && [ -n "${CFG_CDN_DOMAIN}" ]; then
+            local code
+            code="$(check_preferred_ip "${addr}" "${port}" "${CFG_CDN_DOMAIN}")"
+            case "${code}" in
+                2*|3*) doctor_report pass "优选地址" "${addr}:${port} 对 ${CFG_CDN_DOMAIN} 可用（HTTP ${code}）" ;;
+                403) doctor_report warn "优选地址" "${addr}:${port} 对 ${CFG_CDN_DOMAIN} 返回 403（疑似 1034 未授权），CDN 节点可能不通；主菜单可检验优选 IP" ;;
+                *) doctor_report warn "优选地址" "${addr}:${port} 对 ${CFG_CDN_DOMAIN} 探测异常（HTTP ${code}）" ;;
+            esac
+        else
+            doctor_report pass "优选地址" "${addr}:${port}（仅 Tunnel，不受 1034 影响）"
+        fi
+        return 0
+    fi
+    if ! getent ahosts "${addr}" >/dev/null 2>&1; then
+        doctor_report warn "优选地址" \
+            "${addr} 解析失败，CDN/Tunnel 节点可能连不上；可用 singbox set-cdn-preferred-domain 换优选地址"
+  ./install.sh check-preferred-ip <IP[:端口]>   检验优选 IP 对 CDN 域名是否可用（1034）
         return 0
     fi
     local code
-    code="$(with_progress_tty "探测 CDN 优选域名" \
+    code="$(with_progress_tty "探测优选地址" \
         curl -sS --noproxy '*' --connect-timeout 3 --max-time 8 \
-        -o /dev/null -w '%{http_code}' "https://${domain}/" 2>/dev/null \
+        -o /dev/null -w '%{http_code}' "https://${addr}:${port}/" 2>/dev/null \
         || printf '000')"
     if [ -n "${code}" ] && [ "${code}" != "000" ]; then
-        doctor_report pass "CDN 优选域名" "${domain} 解析与 HTTPS 连通（HTTP ${code}）"
+        doctor_report pass "优选地址" "${addr}:${port} 解析与 HTTPS 连通（HTTP ${code}）"
     else
-        doctor_report warn "CDN 优选域名" \
-            "${domain} HTTPS 连不上（本机网络或优选域名失效），CDN/Tunnel 节点可能受影响；可用 singbox set-cdn-preferred-domain 换优选域名"
+        doctor_report warn "优选地址" \
+            "${addr}:${port} HTTPS 连不上（本机网络或优选地址失效），CDN/Tunnel 节点可能受影响；可用 singbox set-cdn-preferred-domain 换优选地址"
     fi
     return 0
 }
@@ -15417,7 +15570,7 @@ EOF
             cat <<EOF
 {
   "type": "vless", "tag": "proxy",
-  "server": "$(json_escape "${CFG_CDN_PREFERRED_DOMAIN}")", "server_port": 443,
+  "server": "$(json_escape "${CFG_CDN_PREFERRED_DOMAIN}")", "server_port": ${CFG_CDN_PREFERRED_PORT:-443},
   "uuid": "$(json_escape "$(cred_field "${name}" cdn_uuid)")",
   "tls": {
     "enabled": true,
@@ -15436,7 +15589,7 @@ EOF
             cat <<EOF
 {
   "type": "vless", "tag": "proxy",
-  "server": "$(json_escape "${CFG_CDN_PREFERRED_DOMAIN}")", "server_port": 443,
+  "server": "$(json_escape "${CFG_CDN_PREFERRED_DOMAIN}")", "server_port": ${CFG_CDN_PREFERRED_PORT:-443},
   "uuid": "$(json_escape "$(cred_field "${name}" tunnel_uuid)")",
   "tls": {
     "enabled": true,
@@ -16721,8 +16874,8 @@ cmd_enable() {
         reality) detail="Reality ${CFG_PORT}/TCP，SNI=${CFG_REALITY_TARGET}" ;;
         anytls) detail="AnyTLS ${CFG_ANYTLS_PORT}/TCP，TLS SNI=${CFG_CAMO_DOMAIN}，云安全组需放行 TCP ${CFG_ANYTLS_PORT}" ;;
         hy2) detail="Hysteria2 ${CFG_PORT}/UDP，TLS SNI=${CFG_CAMO_DOMAIN}，混淆 $(hy2_obfs_display)$( [ "$(hy2_obfs_display)" = "gecko" ] && printf '（客户端需 sing-box 1.14+/mihomo 1.19.34+/hysteria 2.9.2+）' )" ;;
-        cdn) detail="CDN ${CFG_CDN_DOMAIN} 橙云回源 ${CFG_CDN_ORIGIN_PORT}/TCP，客户端 ${CFG_CDN_PREFERRED_DOMAIN}:443，zone SSL 确保 Full Strict" ;;
-        tunnel) detail="Tunnel ${CFG_TUNNEL_DOMAIN}（隧道名 ${CFG_TUNNEL_NAME}，装 cloudflared 并建隧道，客户端 ${CFG_CDN_PREFERRED_DOMAIN}:443）" ;;
+        cdn) detail="CDN ${CFG_CDN_DOMAIN} 橙云回源 ${CFG_CDN_ORIGIN_PORT}/TCP，客户端 $(preferred_display)，zone SSL 确保 Full Strict" ;;
+        tunnel) detail="Tunnel ${CFG_TUNNEL_DOMAIN}（隧道名 ${CFG_TUNNEL_NAME}，装 cloudflared 并建隧道，客户端 $(preferred_display)）" ;;
         ss2022) detail="SS2022 ${CFG_SS_PORT}/TCP+UDP" ;;
         camo) detail="伪装站 https://${CFG_CAMO_DOMAIN}/（主端口 ${CFG_PORT}）" ;;
     esac
@@ -17144,16 +17297,39 @@ cmd_set_cdn_preferred_domain() {
     if ! feature_enabled cdn && ! feature_enabled tunnel; then
         die "cdn/tunnel 功能均未启用。先 $0 enable cdn 或 $0 enable tunnel。"
     fi
-    local domain
-    domain="$(normalize_domain "${1:-}")"
-    [ -n "${domain}" ] || die "用法: $0 set-cdn-preferred-domain <域名>（默认 ${DEFAULT_CDN_PREFERRED_DOMAIN}）"
-    validate_hostname "${domain}" || die "优选域名不合法: ${domain}"
-    confirm "确认把优选域名改为 ${domain}:443？（客户端须重新导入 CDN/Tunnel 节点）" || return 1
+    # 空白=默认优选域名；域名/IP 均可，可带 :端口。
+    parse_preferred_address "${1:-}" \
+        || die "优选地址不合法: ${1:-}（域名/IP，可带 :端口，空白用默认 ${DEFAULT_CDN_PREFERRED_DOMAIN}）"
+    local addr="${PREF_ADDR}" port="${PREF_PORT}" is_ip="${PREF_IS_IP}"
+    # 填 IP 且启用 CDN：先验边缘授权（Tunnel 不受 1034
+    # 影响不用验；只有 Tunnel 时直接用）。
+    if [ "${is_ip}" -eq 1 ] && feature_enabled cdn \
+        && [ -n "${CFG_CDN_DOMAIN}" ]; then
+        if ! preferred_ip_verdict "${addr}" "${port}" "${CFG_CDN_DOMAIN}"; then
+            if [ "${ASSUME_YES}" -eq 1 ] || [ ! -t 0 ]; then
+                warn "非交互模式：仍按输入使用该 IP。"
+            else
+                menu_choose '该 IP 可能不通，怎么处理？' '1' '返回' '选择: ' \
+                    "1) 用默认优选域名 ${DEFAULT_CDN_PREFERRED_DOMAIN}:443" \
+                    "2) 执意用这个 IP ${addr}:${port}" \
+                    '0) 返回' || return 1
+                case "${MENU_CHOICE}" in
+                    1) addr="${DEFAULT_CDN_PREFERRED_DOMAIN}"; port=443 ;;
+                    2) ;;
+                    *) return 1 ;;
+                esac
+            fi
+        fi
+    fi
+    local shown="${addr}:${port}"
+    validate_ipv6 "${addr}" && shown="[${addr}]:${port}"
+    confirm "确认把优选地址改为 ${shown}？（客户端须重新导入 CDN/Tunnel 节点）" || return 1
     begin_change
     install_traps
-    CFG_CDN_PREFERRED_DOMAIN="${domain}"
+    CFG_CDN_PREFERRED_DOMAIN="${addr}"
+    CFG_CDN_PREFERRED_PORT="${port}"
     finish_change
-    log "优选域名已改为 ${domain}:443（CDN/Tunnel 共用）。"
+    log "优选地址已改为 ${shown}（CDN/Tunnel 共用）。"
     print_client_info
 }
 
@@ -19440,9 +19616,9 @@ menu_protocol_label() {
                 printf 'anytls（独立端口 随机高位/TCP）'
             fi ;;
         hy2) printf 'hy2（主端口 %s/UDP）' "${CFG_PORT}" ;;
-        cdn) printf 'cdn（回源端口 %s/TCP，客户端 %s:443）' \
-            "${CFG_CDN_ORIGIN_PORT:-随机}" "${CFG_CDN_PREFERRED_DOMAIN}" ;;
-        tunnel) printf 'tunnel（Cloudflare Tunnel，客户端 %s:443）' "${CFG_CDN_PREFERRED_DOMAIN}" ;;
+        cdn) printf 'cdn（回源端口 %s/TCP，客户端 %s）' \
+            "${CFG_CDN_ORIGIN_PORT:-随机}" "$(preferred_display)" ;;
+        tunnel) printf 'tunnel（Cloudflare Tunnel，客户端 %s）' "$(preferred_display)" ;;
         ss2022) printf 'ss2022（端口 %s/TCP+UDP）' "${CFG_SS_PORT:-随机}" ;;
     esac
 }
@@ -19741,7 +19917,7 @@ menu_modify() {
             '1) 增删协议' \
             '2) 出站管理（添加多条/编辑/删除/改绑定/改名）' \
             '3) 改主端口 / AnyTLS 端口' \
-            '4) 改 CDN 回源端口 / 优选域名（CDN/Tunnel 共用）' \
+            '4) 改 CDN 回源端口 / 优选地址（CDN/Tunnel 共用）' \
             '5) 改 Reality 域名' \
             '6) 改伪装/CDN/Tunnel 名称或主域名' \
             '7) 更换 Cloudflare API Token' \
@@ -19790,7 +19966,7 @@ menu_modify() {
                     fi
                     menu_choose '' '0' '返回' '选择: ' \
                         "1) 改回源端口（当前 ${CFG_CDN_ORIGIN_PORT:-未启用}）" \
-                        "2) 改优选域名（当前 ${CFG_CDN_PREFERRED_DOMAIN}）" \
+                        "2) 改优选地址（当前 $(preferred_display)，域名/IP 可带端口）" \
                         '0) 返回' || break
                     answer="${MENU_CHOICE}"
                     case "${answer}" in 0|'') break ;; esac
@@ -19800,10 +19976,12 @@ menu_modify() {
                         [ -n "${answer}" ] && [ "${answer}" != "0" ] \
                             && menu_run cmd_set_cdn_origin_port "${answer}"
                     elif [ "${answer}" = "2" ]; then
-                        printf '新优选域名（当前 %s，0 返回）: ' "${CFG_CDN_PREFERRED_DOMAIN}"
+                        printf '新优选地址（当前 %s，域名/IP 可带 :端口，回车=默认 %s，0 返回）: ' \
+                            "$(preferred_display)" "${DEFAULT_CDN_PREFERRED_DOMAIN}"
+                        printf '填 IP 会先验 CDN 域名是否通（1034）；Tunnel 不受影响不用验。\n\n'
                         prompt_read answer || continue
                         answer="$(strip_outer_quotes "$(strip_all_whitespace "${answer}")")"
-                        [ -n "${answer}" ] && [ "${answer}" != "0" ] \
+                        [ "${answer}" != "0" ] \
                             && menu_run cmd_set_cdn_preferred_domain "${answer}"
                     fi
                 done
@@ -19981,7 +20159,7 @@ menu_installed() {
             '1) 查看现有节点' '2) 修改' '3) 卸载' \
             '4) 健康自检（doctor）' '5) 节点连通性自测' \
             '6) 查看日志' '7) 查看脚本设置/状态' \
-            '8) 修复（repair）' '0) 退出' || return 0
+            '8) 修复（repair）' '9) 检验优选 IP' '0) 退出' || return 0
         choice="${MENU_CHOICE}"
         case "${choice}" in
             1) menu_show_nodes || true ;;
@@ -19994,6 +20172,7 @@ menu_installed() {
             6) menu_logs || true ;;
             7) status_summary ;;
             8) menu_repair || true ;;
+            9) cmd_check_preferred_ip || true ;;
             0|'') return 0 ;;
             *) invalid_input '请重选。' ;;
         esac
@@ -20095,7 +20274,7 @@ singbox-lite ${SCRIPT_VERSION}: 全二进制轻量版（sing-box + nginx，Tunne
                                         Hy2 混淆类型（新装默认 gecko，存量保持
                                         原类型不迁移；切换后链接变化须重新导入）
   ./install.sh set-cdn-origin-port <端口|random> [--yes]
-  ./install.sh set-cdn-preferred-domain <域名> [--yes]   默认 ${DEFAULT_CDN_PREFERRED_DOMAIN}
+  ./install.sh set-cdn-preferred-domain <域名/IP[:端口]> [--yes]   默认 ${DEFAULT_CDN_PREFERRED_DOMAIN}
   ./install.sh set-reality-domain <完整域名> [--yes]
   ./install.sh set-domain <camo|cdn|tunnel> <前缀> [主域名] [--yes]
   ./install.sh set-token [--yes]        更换 CF Token（验证通过才替换）
@@ -20189,7 +20368,7 @@ cli_validate_opts() {
         add-outbound|edit-outbound|set-binding) allowed=" --bind --yes " ;;
         disable|delete|remove-outbound|rename-outbound|set-port|set-anytls-port|\
         set-cdn-origin-port|set-cdn-preferred-domain|set-reality-domain|\
-        set-hy2-obfs|set-domain|set-token|reset-credentials|set-node-name-prefix)
+        set-hy2-obfs|set-domain|set-token|reset-credentials|set-node-name-prefix|check-preferred-ip)
             allowed=" --yes " ;;
         warp)
             case "${sub}" in
@@ -20287,6 +20466,12 @@ main() {
                 [ $# -gt 0 ] || die "用法: $0 ${cmd} <参数>"
                 cli_check_positional "$0 ${cmd} <参数>" "$1"
                 cmd_arg="$1" ;;
+            check-preferred-ip)
+                cli_set_cmd "$1"
+                cmd="$1"
+                if [ $# -ge 2 ]; then
+                    case "$2" in --*) ;; *) shift; cmd_arg="$1" ;; esac
+                fi ;;
             set-node-name-prefix)
                 # 参数可选：不给 = 清空前缀
                 cli_set_cmd "$1"
@@ -20513,6 +20698,7 @@ main() {
         set-hy2-obfs) cmd_set_hy2_obfs "${cmd_arg}" ;;
         set-cdn-origin-port) cmd_set_cdn_origin_port "${cmd_arg}" ;;
         set-cdn-preferred-domain) cmd_set_cdn_preferred_domain "${cmd_arg}" ;;
+        check-preferred-ip) cmd_check_preferred_ip "${cmd_arg}" ;;
         set-reality-domain) cmd_set_reality_domain "${cmd_arg}" ;;
         set-domain) cmd_set_domain "${cmd_arg}" "${cmd_arg2}" "${cmd_arg3}" ;;
         set-token) cmd_set_token "${CLOUDFLARE_TOKEN:-}" ;;
