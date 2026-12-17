@@ -41,7 +41,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="2.8.24"
+SCRIPT_VERSION="3.0.0"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -490,7 +490,7 @@ cleanup_tmp() {
 
 make_tmp() {
     [ -n "${TMP_DIR}" ] && [ -d "${TMP_DIR}" ] && return 0
-    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/singbox-lite.XXXXXX")"
+    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/singbox-lite.$$.XXXXXX")"
     TMP_OWNER_PID="${BASHPID}"
 }
 
@@ -548,6 +548,51 @@ cleanup_stale_secret_tmpdirs() {
           [ -n "$(find "${path}" -maxdepth 0 -mmin +60 \
                   2>/dev/null)" ] || continue
           rm -f "${path}" 2>/dev/null || true
+      done )
+    return 0
+}
+
+cleanup_stale_tmpdirs() {
+    # 启动清理普通临时目录残留（kill -9/断电 trap 不跑时）：
+    # 新版目录名带属主 pid，属主已死即删、活着超 1 天才删
+    # （pid 复用兜底）；旧版无 pid 的 singbox-lite.XXXXXX
+    # 只删 1 天前的。只动自己属主条目、不跟随符号链接，
+    # 失败静默不阻断。与 secret 目录同口径。
+    local base="${TMPDIR:-/tmp}" path name rest pid
+    [ -d "${base}" ] || return 0
+    ( set +f
+      for path in "${base}"/singbox-lite.*.* \
+                  "${base}"/singbox-lite-dl.*.* \
+                  "${base}"/singbox-lite-cfd.*.* \
+                  "${base}"/singbox-lite-acme.*.*; do
+          [ -e "${path}" ] || [ -L "${path}" ] || continue
+          [ -O "${path}" ] || continue
+          name="${path##*/}"
+          case "${name}" in
+              singbox-lite-secret.*) continue ;;
+          esac
+          rest="${name#singbox-lite.}"
+          rest="${rest#singbox-lite-dl.}"
+          rest="${rest#singbox-lite-cfd.}"
+          rest="${rest#singbox-lite-acme.}"
+          pid="${rest%%.*}"
+          case "${pid}" in ''|*[!0-9]*) continue ;; esac
+          if kill -0 "${pid}" 2>/dev/null; then
+              [ -n "$(find "${path}" -maxdepth 0 -mmin +1440 \
+                      2>/dev/null)" ] || continue
+          fi
+          if [ -L "${path}" ]; then
+              rm -f "${path}" 2>/dev/null || true
+          else
+              rm -rf "${path}" 2>/dev/null || true
+          fi
+      done
+      for path in "${base}"/singbox-lite.??????; do
+          [ -d "${path}" ] && [ ! -L "${path}" ] || continue
+          [ -O "${path}" ] || continue
+          [ -n "$(find "${path}" -maxdepth 0 -mmin +1440 \
+                  2>/dev/null)" ] || continue
+          rm -rf "${path}" 2>/dev/null || true
       done )
     return 0
 }
@@ -9008,7 +9053,7 @@ download_github_binary() {
     esac
     local api_json tag version asset parsed url digest dl_file
     local extract_dir found actual downloaded_version
-    DL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/${tmp_prefix}.XXXXXX")"
+    DL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/${tmp_prefix}.$$.XXXXXX")"
     DL_TMP_OWNER_PID="${BASHPID}"
     api_json="${DL_TMP}/release.json"
     with_progress "${query_msg%...}" curl -fsSL --retry 3 --retry-delay 2 \
@@ -9102,7 +9147,7 @@ download_acme() {
         expected="${expected:-${SINGBOX_LITE_ACME_SHA256:-}}"
         url="https://github.com/acmesh-official/acme.sh/archive/refs/tags/${version}.tar.gz"
     fi
-    DL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/singbox-lite-acme.XXXXXX")"
+    DL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/singbox-lite-acme.$$.XXXXXX")"
     DL_TMP_OWNER_PID="${BASHPID}"
     tarball="${DL_TMP}/acme.tar.gz"
     with_progress "下载 acme.sh ${version}" \
@@ -12564,6 +12609,47 @@ backup_cert_pair() {
     return 0
 }
 
+refresh_cert_backup() {
+    # 把证书备份刷新为当前证书组：改域名/删 CDN 后旧域名
+    # 备份不留（重装不会误采用旧域名）；不在当前组的固定对
+    # 删除，任意 *-cert.pem 多余对一并修剪，只认固定两对。
+    # 备份失败只警告不阻断（现证书本身可用）。
+    [ -d "${CERT_BACKUP_DIR}" ] || return 0
+    local group domains cert key keep_main=0 keep_camo=0
+    while IFS='|' read -r group domains cert key; do
+        [ -n "${group}" ] || continue
+        case "${cert}" in
+            "${CERT_PATH}")
+                keep_main=1
+                [ -f "${cert}" ] && { backup_cert_pair "${cert}" "${key}" \
+                    cert.pem key.pem || warn "刷新证书备份失败，重装时可能需要重新签发。"; } ;;
+            "${CAMO_CERT_PATH}")
+                keep_camo=1
+                [ -f "${cert}" ] && { backup_cert_pair "${cert}" "${key}" \
+                    camo-cert.pem camo-key.pem || warn "刷新伪装证书备份失败，重装时可能需要重新签发。"; } ;;
+        esac
+    done <<EOF_REFRESH
+$(cert_groups)
+EOF_REFRESH
+    [ "${keep_main}" -eq 1 ] \
+        || rm -f "${CERT_BACKUP_DIR}/cert.pem" "${CERT_BACKUP_DIR}/key.pem"
+    [ "${keep_camo}" -eq 1 ] \
+        || rm -f "${CERT_BACKUP_DIR}/camo-cert.pem" \
+                 "${CERT_BACKUP_DIR}/camo-key.pem"
+    local extra base
+    ( set +f
+      for extra in "${CERT_BACKUP_DIR}"/*-cert.pem \
+                   "${CERT_BACKUP_DIR}"/*-key.pem; do
+          [ -f "${extra}" ] || continue
+          base="$(basename "${extra}")"
+          case "${base}" in
+              camo-cert.pem|camo-key.pem) ;;
+              *) rm -f "${extra}" ;;
+          esac
+      done )
+    return 0
+}
+
 cert_epoch() {
     # $1 证书 $2 -enddate|-startdate，输出 epoch 秒；解析失败返回 1。
     local v
@@ -12644,13 +12730,12 @@ acme_registration_matches() {
     return 0
 }
 
-cleanup_stale_acme_registrations() {
-    # 清理不再属于当前证书组的旧 acme 注册（换域名/启停协议后
-    # 旧首域名或旧 alt 残留）：续期若全量跑会把旧 SAN 证书
-    # install-cert 覆盖回现证书路径。谨慎原则：只删脚本管理
-    # 的注册——位于 ACME_HOME、conf 格式为脚本注册（Le_Domain
-    # 与目录名一致）、且 install-cert 目标指向脚本证书/私钥
-    # 路径；目标指向别处的注册（用户其它用途）一律保留。
+stale_acme_dirs() {
+    # 输出不再属于当前证书组的旧 acme 注册目录（每行一个）。
+    # 只认脚本管理形态：位于 ACME_HOME、<域名>_ecc 目录名与
+    # conf 的 Le_Domain 一致（conf 可解析）；install-cert 目标
+    # 指向别处（用户其它用途）保留，目标为空（只 --issue 未
+    # --install-cert 的残留）或指向脚本证书路径才算可清。
     [ -d "${ACME_HOME}" ] || return 0
     local groups group domains cert key current=""
     groups="$(cert_groups)"
@@ -12661,7 +12746,7 @@ cleanup_stale_acme_registrations() {
     done <<EOF_GROUPS
 ${groups}
 EOF_GROUPS
-    local dirs dir base domain conf le_domain le_alt reg_set fail=0
+    local dirs dir base domain conf le_domain le_alt reg_set
     local target_cert target_key belongs line c_first c_set c_cert c_key
     dirs="$(set +f; printf '%s\n' "${ACME_HOME}"/*_ecc)"
     while IFS= read -r dir; do
@@ -12677,13 +12762,12 @@ EOF_GROUPS
         target_cert="$(acme_conf_value "${conf}" Le_RealFullChainPath)"
         target_key="$(acme_conf_value "${conf}" Le_RealKeyPath)"
         case "${target_cert}" in
-            "${CERT_PATH}"|"${CAMO_CERT_PATH}") ;;
-            *)
-                case "${target_key}" in
-                    "${KEY_PATH}"|"${CAMO_KEY_PATH}") ;;
-                    *) continue ;;
-                esac
-                ;;
+            ""|"${CERT_PATH}"|"${CAMO_CERT_PATH}") ;;
+            *) continue ;;
+        esac
+        case "${target_key}" in
+            ""|"${KEY_PATH}"|"${CAMO_KEY_PATH}") ;;
+            *) continue ;;
         esac
         le_alt="$(acme_conf_value "${conf}" Le_Alt)"
         reg_set="$(sorted_domain_set "${le_domain}${le_alt:+,${le_alt}}")"
@@ -12692,7 +12776,9 @@ EOF_GROUPS
             [ -n "${c_first}" ] || continue
             if [ "${c_first}" = "${domain}" ] \
                 && [ "${c_set}" = "${reg_set}" ] \
-                && { [ "${target_cert}" = "${c_cert}" ] \
+                && { [ -z "${target_cert}" ] \
+                     || [ "${target_cert}" = "${c_cert}" ]; } \
+                && { [ -z "${target_key}" ] \
                      || [ "${target_key}" = "${c_key}" ]; }; then
                 belongs=1
                 break
@@ -12700,15 +12786,39 @@ EOF_GROUPS
         done <<EOF_CUR
 ${current}
 EOF_CUR
-        if [ "${belongs}" -eq 0 ]; then
-            # 删不掉的旧注册续期时会覆盖现证书，必须报失败
-            # 让调用方知道，不能静默留着。
-            rm -rf "${dir}" || { warn "清理旧 acme 注册 ${dir} 失败，续期可能覆盖现证书，请手动删除。"; fail=1; }
-        fi
+        [ "${belongs}" -eq 0 ] && printf '%s\n' "${dir}"
     done <<EOF_DIRS
 ${dirs}
 EOF_DIRS
+    return 0
+}
+
+cleanup_stale_acme_registrations() {
+    # 清理旧 acme 注册（含无 install-cert 目标的残留目录）：
+    # 续期若全量跑会把旧 SAN 证书覆盖回现证书路径，残留
+    # 目录也越堆越多。删不掉必须报失败让调用方知道。
+    local dir fail=0
+    while IFS= read -r dir; do
+        [ -n "${dir}" ] || continue
+        rm -rf "${dir}" || { warn "清理旧 acme 注册 ${dir} 失败，续期可能覆盖现证书，请手动删除。"; fail=1; }
+    done <<EOF_STALE
+$(stale_acme_dirs)
+EOF_STALE
     [ "${fail}" -eq 0 ]
+}
+
+doctor_stale_acme() {
+    # doctor 只读检出旧 acme 注册残留（清理在签发/删协议/
+    # 改域名/续期时自动做，这里只提示不删）。
+    local stale count
+    stale="$(stale_acme_dirs)"
+    if [ -z "${stale}" ]; then
+        doctor_report pass "acme 旧注册" "无残留"
+        return 0
+    fi
+    count="$(printf '%s\n' "${stale}" | grep -c .)"
+    doctor_report warn "acme 旧注册" \
+        "${count} 个旧域名注册残留（$(printf '%s' "${stale}" | tr '\n' ' ')），下次签发/续期自动清理"
 }
 
 acme_conf_set() {
@@ -12905,8 +13015,10 @@ EOF
     # 当前组注册完成后清理旧组注册（换域名/启停协议残留），
     # 避免旧注册续期时把旧 SAN 覆盖回现证书路径。改域名时
     # 延后到新证书生效、服务正常、旧数据删除后再清。
-    [ "${DEFER_STALE_ACME_CLEANUP:-0}" = "1" ] \
-        || cleanup_stale_acme_registrations
+    if [ "${DEFER_STALE_ACME_CLEANUP:-0}" != "1" ]; then
+        cleanup_stale_acme_registrations
+        refresh_cert_backup
+    fi
 }
 
 ensure_acme() {
@@ -15456,6 +15568,7 @@ EOF_DC
     else
         doctor_report pass "证书" "无域名功能，不需要"
     fi
+    needs_cf_cert && doctor_stale_acme
     if needs_cf_cert; then
         doctor_status_file "${DDNS_STATUS_PATH}" "DDNS 最近结果" 1 \
             ${UNIT_DDNS_TIMER}
@@ -17138,6 +17251,7 @@ EOF_KEEP
     case "${keep_certs}" in *" ${CERT_PATH} "*) ;; *) rm -f "${CERT_PATH}" "${KEY_PATH}" ;; esac
     case "${keep_certs}" in *" ${CAMO_CERT_PATH} "*) ;; *) rm -f "${CAMO_CERT_PATH}" "${CAMO_KEY_PATH}" ;; esac
     finish_change
+    refresh_cert_backup
     log "功能 ${deleted_display} 已彻底删除。当前功能: ${CFG_FEATURES}（配置/凭据/绑定/节点已清；重新添加用 enable，将生成全新凭据）"
     print_client_info
 }
@@ -17888,6 +18002,7 @@ EOF_CERT_OK
             || die "删除旧域名 ${old_domain} 的 DNS 记录失败，改域名已回滚。"
     fi
     cleanup_stale_acme_registrations
+    refresh_cert_backup
     CF_JOURNAL_FILE=""
     CHANGE_BACKUP=""
     offer_test_nodes
@@ -20608,6 +20723,7 @@ main() {
     # 启动清理上次被 kill -9 等留下的凭据临时残留
     # （help/version 纯输出不做副作用，跳过）。
     cleanup_stale_secret_tmpdirs
+    cleanup_stale_tmpdirs
 
     # 无命令：交互三态菜单（非交互终端则报具体用法）
     if [ -z "${cmd}" ]; then
