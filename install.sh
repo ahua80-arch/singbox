@@ -41,7 +41,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="3.0.3"
+SCRIPT_VERSION="3.0.4"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -72,6 +72,7 @@ DDNS_STATUS_PATH="${ETC_DIR}/ddns-status"
 WARP_CRED_PATH="${ETC_DIR}/warp.json"
 TUNNEL_TOKEN_PATH="${ETC_DIR}/cloudflared-token"
 RENEW_STATUS_PATH="${ETC_DIR}/renew-status"
+RENEW_RELOAD_FAIL_PATH="${ETC_DIR}/renew-reload-failed"
 UPDATE_CACHE_PATH="${ETC_DIR}/update-check-cache"
 # 自动检查更新结果缓存有效期（秒）：6 小时内进菜单直接用缓存，
 # 不重复打未认证 GitHub API（60 次/小时/IP，频繁进菜单会打满
@@ -3840,7 +3841,7 @@ gen_credentials() {
 
 set_outbound_bindings() {
     local normalized
-    normalized="$(normalize_bindings "$2")"
+    normalized="$(normalize_bindings "$2")" || return 1
     gen_credentials "$1" "${normalized}"
 }
 
@@ -6224,7 +6225,8 @@ load_input() {
     CFG_PORT="$(normalize_port "${CFG_PORT}")"
     # AnyTLS 未给端口或给 random 时不在这里定值：等协议与
     # CDN 回源/SS2022 端口都确定后再随机，避免撞脚本已用端口。
-    local anytls_spec="${CLI_ANYTLS_PORT:-$(input_value ANYTLS_PORT)}"
+    local anytls_spec
+    anytls_spec="${CLI_ANYTLS_PORT:-$(input_value ANYTLS_PORT)}"
     case "$(printf '%s' "${anytls_spec}" | tr 'A-Z' 'a-z')" in
         ''|random) CFG_ANYTLS_PORT="" ;;
         *)
@@ -6298,7 +6300,8 @@ load_input() {
     # WARP 可选（默认关）：--warp / WARP_MODE = free|off。
     # v2.6.0 傻瓜版：Zero Trust 与手动 wg-quick 均已取消，
     # 只保留免费临时账号（失效 warp rebuild 重新注册）。
-    local warp_mode_input="${CLI_WARP_MODE:-$(input_value WARP_MODE)}"
+    local warp_mode_input
+    warp_mode_input="${CLI_WARP_MODE:-$(input_value WARP_MODE)}"
     warp_mode_input="$(printf '%s' "${warp_mode_input}" | tr 'A-Z' 'a-z')"
     case "${warp_mode_input}" in
         ''|off|none|0) CFG_WARP_ENABLED=0 ;;
@@ -6307,7 +6310,8 @@ load_input() {
         free)
             CFG_WARP_ENABLED=1
             CFG_WARP_MODE="${warp_mode_input}"
-            local warp_domains_input="${CLI_WARP_DOMAINS:-$(input_value WARP_DOMAINS)}"
+            local warp_domains_input
+            warp_domains_input="${CLI_WARP_DOMAINS:-$(input_value WARP_DOMAINS)}"
             [ -n "${warp_domains_input}" ] \
                 || die "启用 WARP 需要分流域名：--warp-domains '*.example.com,example.org' 或 WARP_DOMAINS。"
             CFG_WARP_DOMAINS="$(normalize_warp_domains "${warp_domains_input}")"
@@ -6315,13 +6319,15 @@ load_input() {
             ;;
         *) die "WARP_MODE 不合法: ${warp_mode_input}（可选 free/off，默认 off）。" ;;
     esac
-    local features_input="${WITH_FEATURES:-$(input_value FEATURES)}"
+    local features_input
+    features_input="${WITH_FEATURES:-$(input_value FEATURES)}"
     [ -n "${features_input}" ] \
         || die "缺少要安装的节点协议：用 --with reality,anytls,hy2,cdn,tunnel,ss2022 或 FEATURES 指定（默认一个都不选，至少选一个；伪装站+nginx 统一建）。"
     CFG_FEATURES="$(normalize_install_features "${features_input}")"
     validate_feature_selection "${CFG_FEATURES}"
     if feature_enabled cdn; then
-        local origin_spec="${CLI_CDN_ORIGIN_PORT:-$(input_value CDN_ORIGIN_PORT)}"
+        local origin_spec
+        origin_spec="${CLI_CDN_ORIGIN_PORT:-$(input_value CDN_ORIGIN_PORT)}"
         CFG_CDN_ORIGIN_PORT="$(resolve_cdn_origin_port "${origin_spec}")" || return 1
     fi
     if feature_enabled anytls && [ -z "${CFG_ANYTLS_PORT}" ]; then
@@ -6481,7 +6487,7 @@ remove_install_dirs() {
     remove_managed_dir "${ETC_DIR}" env env.tmp config.json nginx.conf \
         cert.pem cert.pem.tmp key.pem key.pem.tmp \
         camo-cert.pem camo-cert.pem.tmp camo-key.pem camo-key.pem.tmp \
-        nodes.txt nodes.txt.tmp ddns-status renew-status \
+        nodes.txt nodes.txt.tmp ddns-status renew-status renew-reload-failed \
         update-check-cache update-check-cache.tmp \
         warp.json warp.json.tmp ssl-quiet-main ssl-quiet-camo \
         cloudflared-token cloudflared-token.tmp \
@@ -6514,15 +6520,22 @@ key_needs_service_user() {
 
 apply_key_owner() {
     # $1 私钥路径：600 + 属主（服务用户或 root，见上）。
+    # 失败返回 1：吞掉会留宽权限私钥或服务用户读不到，
+    # repair 还假报完成。
     [ -f "$1" ] || return 0
-    chmod 600 "$1" 2>/dev/null || true
+    local fail=0
+    chmod 600 "$1" || fail=1
     if key_needs_service_user "$1"; then
         if id "${SERVICE_USER}" >/dev/null 2>&1; then
-            chown "${SERVICE_USER}:${SERVICE_USER}" "$1" 2>/dev/null || true
+            chown "${SERVICE_USER}:${SERVICE_USER}" "$1" || fail=1
+        else
+            warn "服务用户 ${SERVICE_USER} 不存在，私钥 $1 属主无法设置。"
+            fail=1
         fi
     else
-        chown "root:root" "$1" 2>/dev/null || true
+        chown "root:root" "$1" || fail=1
     fi
+    [ "${fail}" -eq 0 ]
 }
 
 nginx_worker_user() {
@@ -6542,8 +6555,8 @@ ensure_dir_perms() {
     local fail=0
     ensure_managed_dirs || fail=1
     ensure_etc_perms || fail=1
-    chmod 755 "${OPT_DIR}" "${OPT_DIR}/bin" "${WEB_ROOT}" 2>/dev/null || true
-    chmod 700 "${OUTBOUNDS_DIR}" "${CREDENTIALS_DIR}" 2>/dev/null || true
+    chmod 755 "${OPT_DIR}" "${OPT_DIR}/bin" "${WEB_ROOT}" || fail=1
+    chmod 700 "${OUTBOUNDS_DIR}" "${CREDENTIALS_DIR}" || fail=1
     # CACHE_DIR 是 nginx 的 client_body/proxy 等临时目录：worker
     # 以 www-data 运行，属主必须是 worker 用户（归 singboxlite 时
     # worker 写临时文件权限不足）。子目录预建并归 worker、700；
@@ -6552,29 +6565,40 @@ ensure_dir_perms() {
     cache_user="$(nginx_worker_user)"
     mkdir -p "${CACHE_DIR}/client_body" "${CACHE_DIR}/proxy" \
         "${CACHE_DIR}/fastcgi" "${CACHE_DIR}/uwsgi" "${CACHE_DIR}/scgi" \
-        2>/dev/null || true
-    chmod 755 "${CACHE_DIR}" 2>/dev/null || true
-    chown "${cache_user}:${cache_user}" "${CACHE_DIR}" 2>/dev/null || true
+        || fail=1
+    chmod 755 "${CACHE_DIR}" || fail=1
+    chown "${cache_user}:${cache_user}" "${CACHE_DIR}" || fail=1
     for cache_sub in client_body proxy fastcgi uwsgi scgi; do
-        chmod 700 "${CACHE_DIR}/${cache_sub}" 2>/dev/null || true
+        chmod 700 "${CACHE_DIR}/${cache_sub}" || fail=1
         chown "${cache_user}:${cache_user}" "${CACHE_DIR}/${cache_sub}" \
-            2>/dev/null || true
+            || fail=1
     done
-    [ -d "${ACME_HOME}" ] && chmod 700 "${ACME_HOME}" 2>/dev/null || true
+    if [ -d "${ACME_HOME}" ]; then
+        chmod 700 "${ACME_HOME}" || fail=1
+    fi
     ensure_log_perms || fail=1
     local f
     for f in "${ENV_PATH}" "${NODES_PATH}" "${WARP_CRED_PATH}" \
              "${DDNS_STATUS_PATH}" "${RENEW_STATUS_PATH}" \
              "${UPDATE_CACHE_PATH}"; do
-        [ -f "${f}" ] && chmod 600 "${f}" 2>/dev/null || true
+        if [ -f "${f}" ]; then
+            chmod 600 "${f}" || fail=1
+        fi
     done
-    ( set +f
+    ( set +f; _pf=0
       for f in "${OUTBOUNDS_DIR}"/*.json "${CREDENTIALS_DIR}"/*.json; do
-          [ -e "${f}" ] && chmod 600 "${f}" 2>/dev/null || true
-      done )
-    [ -f "${CONFIG_PATH}" ] && chmod 600 "${CONFIG_PATH}" 2>/dev/null || true
-    [ -f "${OPT_DIR}/install.sh" ] && chmod 700 "${OPT_DIR}/install.sh" 2>/dev/null || true
-    ensure_singbox_key_perms
+          if [ -e "${f}" ]; then
+              chmod 600 "${f}" || _pf=1
+          fi
+      done
+      [ "${_pf}" -eq 0 ] ) || fail=1
+    if [ -f "${CONFIG_PATH}" ]; then
+        chmod 600 "${CONFIG_PATH}" || fail=1
+    fi
+    if [ -f "${OPT_DIR}/install.sh" ]; then
+        chmod 700 "${OPT_DIR}/install.sh" || fail=1
+    fi
+    ensure_singbox_key_perms || fail=1
     [ "${fail}" -eq 0 ]
 }
 
@@ -6599,11 +6623,12 @@ ensure_singbox_key_perms() {
     # 迁移/repair 不重签证书就不会修正属主，服务会 permission denied。
     # 只放宽 sing-box 实际要读的那把；CDN 私钥（分主域名时独立的
     # key.pem）只有 nginx root 读，收回 root 属主，不过宽。
-    apply_key_owner "$(camo_key_path)"
+    local fail=0
+    apply_key_owner "$(camo_key_path)" || fail=1
     if separate_camo_cert; then
-        apply_key_owner "${KEY_PATH}"
+        apply_key_owner "${KEY_PATH}" || fail=1
     fi
-    return 0
+    [ "${fail}" -eq 0 ]
 }
 
 ensure_log_perms() {
@@ -6612,18 +6637,20 @@ ensure_log_perms() {
     # master 以 root 开日志，worker 不需要写；logrotate root 跑）。
     mkdir -p "${LOG_DIR}" || return 1
     chmod 750 "${LOG_DIR}" || return 1
+    local fail=0
     if getent group www-data >/dev/null 2>&1; then
-        chgrp www-data "${LOG_DIR}" 2>/dev/null || true
+        chgrp www-data "${LOG_DIR}" || fail=1
     fi
-    ( set +f
+    ( set +f; _lf=0
       for f in "${LOG_DIR}"/*.log; do
           [ -e "${f}" ] || continue
-          chmod 640 "${f}" 2>/dev/null || true
+          chmod 640 "${f}" || _lf=1
           if getent group www-data >/dev/null 2>&1; then
-              chgrp www-data "${f}" 2>/dev/null || true
+              chgrp www-data "${f}" || _lf=1
           fi
-      done )
-    return 0
+      done
+      [ "${_lf}" -eq 0 ] ) || fail=1
+    [ "${fail}" -eq 0 ]
 }
 
 env_value_safe() {
@@ -8629,7 +8656,9 @@ cf_ruleset_remove_rule() {
     local zone_id="$1" phase="$2" ref="$3"
     local ruleset_id rules new_rules body all_rulesets attempt=1 fresh
     while [ "${attempt}" -le 3 ]; do
-        all_rulesets="$(cf_list_rulesets "${zone_id}")" || return 0
+        # 列 rulesets 失败不能当已删：返回 1，卸载/删 CDN
+        # 据此报未清干净，不宣称 Cloudflare 侧已清理。
+        all_rulesets="$(cf_list_rulesets "${zone_id}")" || return 1
         ruleset_id="$(cf_ruleset_id_for_phase "${all_rulesets}" "${phase}")"
         [ -n "${ruleset_id}" ] || return 0
         rules="$(cf_ruleset_get_rules "${zone_id}" "${ruleset_id}")"
@@ -8694,8 +8723,10 @@ cf_remove_cdn_rules() {
     # 只删本机 ref；旧版固定 ref 可能是同 zone 另一台机器的，
     # 不擅自删（手动清理提示里会列出）。
     local zone_id="$1"
-    cf_ruleset_remove_rule "${zone_id}" "http_request_origin" "$(cf_rule_ref origin)"
-    cf_ruleset_remove_rule "${zone_id}" "http_request_cache_settings" "$(cf_rule_ref cache)"
+    local fail=0
+    cf_ruleset_remove_rule "${zone_id}" "http_request_origin" "$(cf_rule_ref origin)" || fail=1
+    cf_ruleset_remove_rule "${zone_id}" "http_request_cache_settings" "$(cf_rule_ref cache)" || fail=1
+    [ "${fail}" -eq 0 ]
 }
 
 
@@ -9017,8 +9048,13 @@ github_latest_tag() {
         acme) api="${SINGBOX_LITE_ACME_GITHUB_API:-${ACME_GITHUB_API_LATEST}}" ;;
         *) return 1 ;;
     esac
+    local proto_args=""
+    case "${api}" in
+        https://*) proto_args="--proto =https --proto-redir =https" ;;
+    esac
+    # shellcheck disable=SC2086 # proto_args 为固定字面量分词
     tag="$(with_progress_tty "查询 ${1} 最新版" \
-        curl -fsSL --connect-timeout 10 --max-time 60 \
+        curl -fsSL ${proto_args} --connect-timeout 10 --max-time 60 \
         -H 'Accept: application/vnd.github+json' "${api}" 2>/dev/null \
         | jq -r '.tag_name // empty' 2>/dev/null)"
     [ -n "${tag}" ] || return 1
@@ -10029,7 +10065,12 @@ download_github_binary() {
     DL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/${tmp_prefix}.$$.XXXXXX")"
     DL_TMP_OWNER_PID="${BASHPID}"
     api_json="${DL_TMP}/release.json"
-    with_progress "${query_msg%...}" curl -fsSL --retry 3 --retry-delay 2 \
+    local proto_args=""
+    case "${api_url}" in
+        https://*) proto_args="--proto =https --proto-redir =https" ;;
+    esac
+    # shellcheck disable=SC2086 # proto_args 为固定字面量分词
+    with_progress "${query_msg%...}" curl -fsSL ${proto_args} --retry 3 --retry-delay 2 \
         --connect-timeout 10 --max-time 60 \
         -H 'Accept: application/vnd.github+json' \
         -o "${api_json}" "${api_url}" \
@@ -10060,7 +10101,7 @@ download_github_binary() {
     [ "${#digest}" -eq 64 ] || die "GitHub API 返回的 digest 长度异常，已停止。"
     dl_file="${DL_TMP}/${asset}"
     with_progress "下载 ${label} ${tag} (${arch})" \
-        curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 600 \
+        curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 600 \
         -o "${dl_file}" "${url}" || die "${download_fail_msg}: ${url}，检查网络后重试。"
     actual="$(sha256sum "${dl_file}" | awk '{print $1}')"
     [ "${actual}" = "${digest}" ] \
@@ -10068,7 +10109,7 @@ download_github_binary() {
     if [ "${unpack}" = "tar" ]; then
         extract_dir="${DL_TMP}/extract"
         mkdir -p "${extract_dir}"
-        tar -xzf "${dl_file}" -C "${extract_dir}" || die "解压 ${asset} 失败，已停止。"
+        tar --no-same-owner -xzf "${dl_file}" -C "${extract_dir}" || die "解压 ${asset} 失败，已停止。"
         found="$(find "${extract_dir}" -maxdepth 2 -type f -name "${inner_name}" | head -n 1)"
         [ -n "${found}" ] || die "压缩包里找不到 ${inner_name} 二进制，已停止。"
     else
@@ -10124,7 +10165,7 @@ download_acme() {
     DL_TMP_OWNER_PID="${BASHPID}"
     tarball="${DL_TMP}/acme.tar.gz"
     with_progress "下载 acme.sh ${version}" \
-        curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 300 \
+        curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 300 \
         -o "${tarball}" "${url}" || die "下载 acme.sh 失败，检查网络后重试。"
     actual="$(sha256sum "${tarball}" | awk '{print $1}')"
     DOWNLOADED_ACME_SHA256="${actual}"
@@ -10136,7 +10177,7 @@ download_acme() {
         log "acme.sh ${version} sha256: ${actual}（官方未发布校验和，已记录；包内版本与结构校验见下）。"
     fi
     mkdir -p "${dest_dir}"
-    tar -xzf "${tarball}" -C "${dest_dir}" || die "解压 acme.sh 失败，已停止。"
+    tar --no-same-owner -xzf "${tarball}" -C "${dest_dir}" || die "解压 acme.sh 失败，已停止。"
     [ -f "${dest_dir}/acme.sh-${version}/acme.sh" ] \
         || die "acme.sh 压缩包结构异常，已停止。"
     [ -f "${dest_dir}/acme.sh-${version}/dnsapi/dns_cf.sh" ] \
@@ -10238,10 +10279,14 @@ offer_repair_after_update() {
 download_script_update() {
     # $1: 输出路径。来源默认目标仓库 raw 地址，可用 SINGBOX_LITE_UPDATE_URL 覆盖；
     # SINGBOX_LITE_UPDATE_SHA256 给了就强制校验。
-    local dest="$1" url
+    local dest="$1" url proto_args=""
     url="$(script_update_url)"
+    case "${url}" in
+        https://*) proto_args="--proto =https --proto-redir =https" ;;
+    esac
+    # shellcheck disable=SC2086 # proto_args 为固定字面量分词
     with_progress "下载脚本更新" \
-        curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120 \
+        curl -fsSL ${proto_args} --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120 \
         -o "${dest}" "${url}" \
         || die "下载脚本更新失败，检查网络后重试（仓库 ${REPO_URL}）。"
     if [ -n "${SINGBOX_LITE_UPDATE_SHA256:-}" ]; then
@@ -10271,15 +10316,17 @@ install_self_script() {
     # 重新下载同一脚本（版本校验不降级）再安装。
     local self_path
     self_path="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
+    # 裸写失败显式返回：调用方在 || 上下文时 set -e 抑制，
+    # 只看最后一条 ln 会把半截脚本当装好。
     if [ "${self_path}" = "${OPT_DIR}/install.sh" ]; then
-        chmod 0700 "${OPT_DIR}/install.sh"
+        chmod 0700 "${OPT_DIR}/install.sh" || return 1
     elif [ -f "${self_path}" ]; then
-        install -m 0700 "${self_path}" "${OPT_DIR}/install.sh"
+        install -m 0700 "${self_path}" "${OPT_DIR}/install.sh" || return 1
     else
         log "经管道/进程替换运行，重新下载脚本安装到 ${OPT_DIR}/install.sh ..."
         local tmp_self="${TMP_DIR:-/tmp}/install-self.sh"
-        download_script_update "${tmp_self}" >/dev/null
-        install -m 0700 "${tmp_self}" "${OPT_DIR}/install.sh"
+        download_script_update "${tmp_self}" >/dev/null || return 1
+        install -m 0700 "${tmp_self}" "${OPT_DIR}/install.sh" || return 1
     fi
     ln -sfn "${OPT_DIR}/install.sh" "${SHORTCUT_PATH}"
 }
@@ -10826,7 +10873,7 @@ publish_singbox_config() {
         rm -f "${tmp}"; return 1
     fi
     mv "${tmp}" "${CONFIG_PATH}" || { rm -f "${tmp}"; return 1; }
-    chmod 600 "${CONFIG_PATH}" 2>/dev/null || true
+    chmod 600 "${CONFIG_PATH}" || return 1
     chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" \
         2>/dev/null || true
     return 0
@@ -10852,7 +10899,7 @@ publish_nginx_config() {
         rm -f "${tmp}"; return 1
     fi
     mv "${tmp}" "${NGINX_CONF}" || { rm -f "${tmp}"; return 1; }
-    chmod 644 "${NGINX_CONF}" 2>/dev/null || true
+    chmod 644 "${NGINX_CONF}" || return 1
     return 0
 }
 
@@ -11303,9 +11350,10 @@ write_camo_site() {
     local fav_rx="${fav_rxs[$(camo_pick "${seed_num}" 42 5)]}"
     local icon_prefixes=(i ic icon glyph)
     local icon_prefix="${icon_prefixes[$(camo_pick "${seed_num}" 43 4)]}"
-    local section_order="$(camo_pick "${seed_num}" 44 3)"
-    local login_first="$(camo_pick "${seed_num}" 45 2)"
-    local rotate_by="$(camo_pick "${seed_num}" 46 6)"
+    local section_order login_first rotate_by
+    section_order="$(camo_pick "${seed_num}" 44 3)"
+    login_first="$(camo_pick "${seed_num}" 45 2)"
+    rotate_by="$(camo_pick "${seed_num}" 46 6)"
     mkdir -p "${root}/assets"
     printf ':root{--ink:#1c2733;--muted:#5b6b7a;--brand:%s;--brand-dark:%s;--tint:%s;--hero-from:%s;--bg-from:%s;--line:#d9e2ec;--radius:%spx;--gap:%spx;--pad:%spx;--fs:%spx;--fs-sm:12.5px;--fs-h:%spx;--maxw:%spx}\n' \
         "${brand}" "${brand_dark}" "${tint}" "${hero_from}" "${bg_from}" \
@@ -11687,8 +11735,9 @@ write_units() {
     # repair 一次即让新沙箱项生效。沙箱指令在旧 systemd
     # （如 RestrictSUIDSGID 需 247+）上不认识时只记警告
     # 忽略该项、不阻断启动，其余项照常生效。
-    mkdir -p "${UNIT_DIR}"
-    cat > "${UNIT_DIR}/${UNIT_SINGBOX}" <<EOF
+    local fail=0
+    mkdir -p "${UNIT_DIR}" || fail=1
+    cat > "${UNIT_DIR}/${UNIT_SINGBOX}" <<EOF || fail=1
 [Unit]
 Description=singbox-lite sing-box
 After=network-online.target
@@ -11729,7 +11778,7 @@ LogRateLimitBurst=200
 [Install]
 WantedBy=multi-user.target
 EOF
-    cat > "${UNIT_DIR}/${UNIT_NGINX}" <<EOF
+    cat > "${UNIT_DIR}/${UNIT_NGINX}" <<EOF || fail=1
 [Unit]
 Description=singbox-lite nginx (SNI stream + camouflage site)
 After=network-online.target ${UNIT_SINGBOX}
@@ -11764,7 +11813,7 @@ LogRateLimitBurst=200
 [Install]
 WantedBy=multi-user.target
 EOF
-    cat > "${UNIT_DIR}/${UNIT_DDNS}" <<EOF
+    cat > "${UNIT_DIR}/${UNIT_DDNS}" <<EOF || fail=1
 [Unit]
 Description=singbox-lite DDNS update (Cloudflare A/AAAA records)
 After=network-online.target
@@ -11787,7 +11836,7 @@ ProtectControlGroups=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 LockPersonality=true
 EOF
-    cat > "${UNIT_DIR}/${UNIT_DDNS_TIMER}" <<EOF
+    cat > "${UNIT_DIR}/${UNIT_DDNS_TIMER}" <<EOF || fail=1
 [Unit]
 Description=singbox-lite DDNS timer
 
@@ -11799,7 +11848,7 @@ RandomizedDelaySec=30s
 [Install]
 WantedBy=timers.target
 EOF
-    cat > "${UNIT_DIR}/${UNIT_RENEW}" <<EOF
+    cat > "${UNIT_DIR}/${UNIT_RENEW}" <<EOF || fail=1
 [Unit]
 Description=singbox-lite certificate renewal (acme.sh)
 After=network-online.target
@@ -11822,7 +11871,7 @@ ProtectControlGroups=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 LockPersonality=true
 EOF
-    cat > "${UNIT_DIR}/${UNIT_RENEW_TIMER}" <<EOF
+    cat > "${UNIT_DIR}/${UNIT_RENEW_TIMER}" <<EOF || fail=1
 [Unit]
 Description=singbox-lite certificate renewal timer
 
@@ -11835,7 +11884,7 @@ Persistent=true
 WantedBy=timers.target
 EOF
     if feature_enabled tunnel; then
-        cat > "${UNIT_DIR}/${UNIT_CLOUDFLARED}" <<EOF
+        cat > "${UNIT_DIR}/${UNIT_CLOUDFLARED}" <<EOF || fail=1
 [Unit]
 Description=singbox-lite cloudflared (Cloudflare Tunnel)
 After=network-online.target ${UNIT_SINGBOX}
@@ -11874,10 +11923,10 @@ LogRateLimitBurst=200
 WantedBy=multi-user.target
 EOF
     else
-        rm -f "${UNIT_DIR}/${UNIT_CLOUDFLARED}"
+        rm -f "${UNIT_DIR}/${UNIT_CLOUDFLARED}" || fail=1
     fi
-    mkdir -p "$(dirname "${LOGROTATE_PATH}")"
-    cat > "${LOGROTATE_PATH}" <<EOF
+    mkdir -p "$(dirname "${LOGROTATE_PATH}")" || fail=1
+    cat > "${LOGROTATE_PATH}" <<EOF || fail=1
 ${LOG_DIR}/*.log {
     weekly
     rotate 4
@@ -11890,6 +11939,7 @@ ${LOG_DIR}/*.log {
     create 640 root www-data
 }
 EOF
+    [ "${fail}" -eq 0 ]
 }
 
 # ---------- 节点输出 ----------
@@ -12787,6 +12837,19 @@ begin_change() {
     return 0
 }
 
+preserve_rollback_snapshot() {
+    # $1 快照目录。回滚不完整时把快照复制到持久路径：
+    # 原快照在 TMP_DIR，退出清理即删，手动恢复无据可依。
+    # 快照含凭据，目录 700。
+    [ -n "$1" ] && [ -d "$1" ] || return 1
+    local dest="${PREFIX}/root/singbox-lite-rollback-backup-$(date +%Y%m%d%H%M%S)"
+    [ -e "${dest}" ] && dest="${dest}-$$"
+    mkdir -p "$(dirname "${dest}")" || return 1
+    cp -a "$1" "${dest}" || return 1
+    chmod 700 "${dest}" || return 1
+    warn "回滚快照已保留到 ${dest}（含凭据，手动恢复后请删除）。"
+}
+
 rollback_change() {
     [ -n "${CHANGE_BACKUP}" ] && [ -d "${CHANGE_BACKUP}" ] || return 0
     warn "变更失败，正在回滚旧配置..."
@@ -12866,11 +12929,14 @@ rollback_change() {
     fi
     CREATED_USER=0
     CF_JOURNAL_FILE=""
-    CHANGE_BACKUP=""
     if [ "${fail}" -ne 0 ]; then
+        preserve_rollback_snapshot "${CHANGE_BACKUP}" \
+            || warn "回滚快照持久保存也失败，快照仅在临时目录 ${CHANGE_BACKUP}（退出即清理）。"
+        CHANGE_BACKUP=""
         warn "变更回滚不完整（见上方逐项警告），请手动确认旧配置、unit 与服务状态。"
         return 1
     fi
+    CHANGE_BACKUP=""
     return 0
 }
 
@@ -12878,8 +12944,8 @@ finish_change() {
     # 重生成配置、校验、重启、防火墙差量、落盘状态与节点信息；
     # 全部成功后才清事务备份，任一步失败回滚并 die。
     migrate_legacy_node_domain
-    prune_stale_bindings || true
     local ok=1 port_err=""
+    prune_stale_bindings || { warn "清理已删除协议残留绑定失败（凭据文件写入失败）。"; ok=0; }
     port_err="$(port_model_error)" || { warn "${port_err}"; ok=0; }
     mkdir -p "${UNIT_DIR}" "${PREFIX}/run" || ok=0
     ensure_dir_perms || ok=0
@@ -13022,6 +13088,10 @@ rollback_install() {
     fi
     restore_system_nginx || fail=1
     if [ "${fail}" -ne 0 ]; then
+        if [ -n "${INSTALL_BACKUP}" ]; then
+            preserve_rollback_snapshot "${INSTALL_BACKUP}" \
+                || warn "回滚快照持久保存也失败，快照仅在临时目录 ${INSTALL_BACKUP}（退出即清理）。"
+        fi
         warn "安装回滚不完整（见上方逐项警告），请手动确认残留文件、服务与 Cloudflare 侧状态。"
         return 1
     fi
@@ -13060,9 +13130,12 @@ rollback_update_singbox() {
         if [ -n "${old_cfg_bak}" ] && [ -f "${old_cfg_bak}" ]; then
             mv "${old_cfg_bak}" "${CONFIG_PATH}" \
                 || { warn "恢复旧配置失败，请手动处理 ${CONFIG_PATH}。"; fail=1; }
-            chmod 600 "${CONFIG_PATH}" 2>/dev/null || true
-            chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" \
-                2>/dev/null || true
+            if [ "${fail}" -eq 0 ]; then
+                chmod 600 "${CONFIG_PATH}" \
+                    || { warn "恢复旧配置权限失败。"; fail=1; }
+                chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" \
+                    || { warn "恢复旧配置属主失败，服务用户可能读不到配置。"; fail=1; }
+            fi
         fi
         [ -n "${new_cfg}" ] && { rm -f "${new_cfg}" || fail=1; }
         restart_service ${UNIT_SINGBOX} \
@@ -13533,9 +13606,9 @@ prompt_backup_camo_domain() {
 
 restore_backup_cert() {
     # $1 备份证书 $2 备份私钥 $3 目标证书 $4 目标私钥 $5 域名 $6 到期
-    install -m 644 "$1" "$3"
-    install -m 600 "$2" "$4"
-    apply_key_owner "$4"
+    install -m 644 "$1" "$3" || die "恢复备份证书到 $3 失败。"
+    install -m 600 "$2" "$4" || die "恢复备份私钥到 $4 失败。"
+    apply_key_owner "$4" || die "备份私钥 $4 属主/权限设置失败。"
     log "已复用证书备份（SAN: $5，到期: $6），跳过 ACME 签发（随后注册 acme 续期），避免撞 Let's Encrypt 上限。"
 }
 
@@ -13659,12 +13732,19 @@ cert_reload_cmd() {
     # 那把（AnyTLS/Hy2 的伪装私钥）须先改回服务用户属主再重启，
     # 否则 permission denied。后启用 AnyTLS/Hy2 时复用证书也要
     # 用本函数刷新 reloadcmd，否则旧注册里没有 chown。
-    local cmd="systemctl reset-failed ${UNIT_SINGBOX} ${UNIT_NGINX} 2>/dev/null || true; systemctl reload ${UNIT_NGINX} 2>/dev/null || systemctl restart ${UNIT_NGINX} 2>/dev/null || true; systemctl restart ${UNIT_SINGBOX} 2>/dev/null || true"
-    if key_needs_service_user "$1"; then
-        cmd="chown ${SERVICE_USER}:${SERVICE_USER} $1 2>/dev/null || true; chmod 600 $1 2>/dev/null || true; ${cmd}"
-    else
-        cmd="chown root:root $1 2>/dev/null || true; chmod 600 $1 2>/dev/null || true; ${cmd}"
-    fi
+    # 失败必须有信号：逐项累计 rc，失败写标记文件并以非零
+    # 退出（acme 据此报续期失败，cmd_renew_cert 再核对标记
+    # 记入续期状态）。unit 尚不存在（安装期 --install-cert
+    # 先于 write_units）时跳过对应重启，不误报；unit 在而
+    # reload/restart 失败是真失败（内存里仍是旧证书/服务停摆）。
+    local owner="root:root" key_q
+    key_needs_service_user "$1" && owner="${SERVICE_USER}:${SERVICE_USER}"
+    printf -v key_q '%q' "$1"
+    local cmd="rc=0; chown ${owner} ${key_q} || rc=1; chmod 600 ${key_q} || rc=1"
+    cmd="${cmd}; systemctl reset-failed ${UNIT_SINGBOX} ${UNIT_NGINX} 2>/dev/null || true"
+    cmd="${cmd}; if systemctl cat ${UNIT_NGINX} >/dev/null 2>&1; then systemctl reload ${UNIT_NGINX} || systemctl restart ${UNIT_NGINX} || rc=1; fi"
+    cmd="${cmd}; if systemctl cat ${UNIT_SINGBOX} >/dev/null 2>&1; then systemctl restart ${UNIT_SINGBOX} || rc=1; fi"
+    cmd="${cmd}; if [ \$rc -ne 0 ]; then mkdir -p ${ETC_DIR}; printf '%s 续期后重载失败（私钥属主/权限或 nginx/sing-box 重启失败，内存中可能仍是旧证书）\\n' \"\$(date '+%Y-%m-%d %H:%M:%S')\" > ${RENEW_RELOAD_FAIL_PATH} || true; fi; exit \$rc"
     printf '%s' "${cmd}"
 }
 
@@ -13820,26 +13900,30 @@ acme_conf_set() {
     esac
     escaped="$(printf '%s' "${value}" | sed "s/'/'\\\\''/g")"
     tmp="${conf}.tmp"
-    : > "${tmp}"
-    chmod 600 "${tmp}" 2>/dev/null || true
+    : > "${tmp}" || return 1
+    chmod 600 "${tmp}" || { rm -f "${tmp}"; return 1; }
     if [ -f "${conf}" ]; then
         while IFS= read -r line || [ -n "${line}" ]; do
             case "${line}" in
                 "${key}="*)
                     if [ "${written}" -eq 0 ]; then
-                        printf "%s='%s'\n" "${key}" "${escaped}" >> "${tmp}"
+                        printf "%s='%s'\n" "${key}" "${escaped}" >> "${tmp}" \
+                            || { rm -f "${tmp}"; return 1; }
                         written=1
                     fi
                     ;;
-                *) printf '%s\n' "${line}" >> "${tmp}" ;;
+                *) printf '%s\n' "${line}" >> "${tmp}" \
+                       || { rm -f "${tmp}"; return 1; } ;;
             esac
         done < "${conf}"
     fi
-    [ "${written}" -eq 1 ] \
-        || printf "%s='%s'\n" "${key}" "${escaped}" >> "${tmp}"
-    cat "${tmp}" > "${conf}"
-    rm -f "${tmp}"
-    chmod 600 "${conf}" 2>/dev/null || true
+    if [ "${written}" -ne 1 ]; then
+        printf "%s='%s'\n" "${key}" "${escaped}" >> "${tmp}" \
+            || { rm -f "${tmp}"; return 1; }
+    fi
+    cat "${tmp}" > "${conf}" || { rm -f "${tmp}"; return 1; }
+    rm -f "${tmp}" || return 1
+    chmod 600 "${conf}"
 }
 
 ensure_acme_registration() {
@@ -13858,8 +13942,9 @@ ensure_acme_registration() {
     conf="${dir}/${first}.conf"
     acme_full="${dir}/fullchain.cer"
     acme_key="${dir}/${first}.key"
-    mkdir -p "${dir}"
-    chmod 700 "${dir}" 2>/dev/null || true
+    local fail=0
+    mkdir -p "${dir}" || return 1
+    chmod 700 "${dir}" || fail=1
     local target_end=0 acme_end=0 eff_cert="${cert}"
     target_end="$(cert_epoch "${cert}" -enddate 2>/dev/null || printf '0')"
     if [ -f "${acme_full}" ]; then
@@ -13873,37 +13958,39 @@ ensure_acme_registration() {
         # --install-cert 会把它部署到目标路径。
         eff_cert="${acme_full}"
     else
-        install -m 644 "${cert}" "${acme_full}"
+        install -m 644 "${cert}" "${acme_full}" || fail=1
         awk -v leaf="${dir}/${first}.cer" -v ca="${dir}/ca.cer" \
-            '/BEGIN CERTIFICATE/{n++} {print > (n <= 1 ? leaf : ca)}' "${cert}"
-        [ -f "${dir}/ca.cer" ] || install -m 644 "${dir}/${first}.cer" "${dir}/ca.cer"
-        chmod 644 "${dir}/${first}.cer" "${dir}/ca.cer"
-        install -m 600 "${key}" "${acme_key}"
+            '/BEGIN CERTIFICATE/{n++} {print > (n <= 1 ? leaf : ca)}' "${cert}" \
+            || fail=1
+        [ -f "${dir}/ca.cer" ] || install -m 644 "${dir}/${first}.cer" "${dir}/ca.cer" || fail=1
+        chmod 644 "${dir}/${first}.cer" "${dir}/ca.cer" || fail=1
+        install -m 600 "${key}" "${acme_key}" || fail=1
         eff_cert="${cert}"
     fi
-    [ -f "${conf}" ] || : > "${conf}"
-    chmod 600 "${conf}"
-    acme_conf_set "${conf}" Le_Domain "${first}"
-    acme_conf_set "${conf}" Le_Alt "${alt}"
-    acme_conf_set "${conf}" Le_Webroot "dns_cf"
-    acme_conf_set "${conf}" Le_API "https://acme-v02.api.letsencrypt.org/directory"
-    acme_conf_set "${conf}" Le_Keylength "ec-256"
+    [ -f "${conf}" ] || : > "${conf}" || fail=1
+    chmod 600 "${conf}" || fail=1
+    acme_conf_set "${conf}" Le_Domain "${first}" || fail=1
+    acme_conf_set "${conf}" Le_Alt "${alt}" || fail=1
+    acme_conf_set "${conf}" Le_Webroot "dns_cf" || fail=1
+    acme_conf_set "${conf}" Le_API "https://acme-v02.api.letsencrypt.org/directory" || fail=1
+    acme_conf_set "${conf}" Le_Keylength "ec-256" || fail=1
     local create_epoch end_epoch next_renew now
     create_epoch="$(cert_epoch "${eff_cert}" -startdate 2>/dev/null || printf '0')"
     end_epoch="$(cert_epoch "${eff_cert}" -enddate 2>/dev/null || printf '0')"
     now="$(date +%s)"
     if [ "${create_epoch}" -gt 0 ]; then
-        acme_conf_set "${conf}" Le_CertCreateTime "${create_epoch}"
+        acme_conf_set "${conf}" Le_CertCreateTime "${create_epoch}" || fail=1
         acme_conf_set "${conf}" Le_CertCreateTimeStr \
-            "$(date -u -d "@${create_epoch}" '+%Y-%m-%dT%H:%M:%SZ')"
+            "$(date -u -d "@${create_epoch}" '+%Y-%m-%dT%H:%M:%SZ')" || fail=1
     fi
     if [ "${end_epoch}" -gt 0 ]; then
         next_renew=$((end_epoch - 2592000))
         [ "${next_renew}" -gt "${now}" ] || next_renew="${now}"
-        acme_conf_set "${conf}" Le_NextRenewTime "${next_renew}"
+        acme_conf_set "${conf}" Le_NextRenewTime "${next_renew}" || fail=1
         acme_conf_set "${conf}" Le_NextRenewTimeStr \
-            "$(date -u -d "@${next_renew}" '+%Y-%m-%dT%H:%M:%SZ')"
+            "$(date -u -d "@${next_renew}" '+%Y-%m-%dT%H:%M:%SZ')" || fail=1
     fi
+    [ "${fail}" -eq 0 ]
 }
 
 register_acme_cert() {
@@ -13913,14 +14000,18 @@ register_acme_cert() {
     local first="${domains%%,*}"
     [ -x "${ACME_HOME}/acme.sh" ] \
         || die "证书（${domains}）需要 acme.sh 注册续期，但找不到 ${ACME_HOME}/acme.sh。已停止，避免证书静默过期。"
-    ensure_acme_registration "${domains}" "${cert}" "${key}" "${mode}"
+    ensure_acme_registration "${domains}" "${cert}" "${key}" "${mode}" \
+        || die "证书（${domains}）acme 注册数据写入失败，无法保证自动续期。已停止，避免静默过期。"
+    rm -f "${RENEW_RELOAD_FAIL_PATH}"
     with_progress_tty "注册证书续期" run_quiet 0 "${ACME_HOME}/acme.sh" --install-cert --home "${ACME_HOME}" \
         -d "${first}" \
         --fullchain-file "${cert}" --key-file "${key}" \
         --reloadcmd "$(cert_reload_cmd "${key}")" \
         || die "证书（${domains}）注册到 acme.sh 失败，无法保证自动续期。已停止，避免静默过期；检查 acme.sh 后重试。"
-    chmod 644 "${cert}"
-    apply_key_owner "${key}"
+    [ ! -e "${RENEW_RELOAD_FAIL_PATH}" ] \
+        || die "证书（${domains}）已注册，但续期后重载命令执行失败（私钥属主/权限或服务重启失败，见 ${RENEW_RELOAD_FAIL_PATH}）。请手动确认服务状态后重试。"
+    chmod 644 "${cert}" || die "证书文件 ${cert} 权限设置失败。"
+    apply_key_owner "${key}" || die "私钥 ${key} 属主/权限设置失败，服务可能读不到私钥。"
 }
 
 issue_certs() {
@@ -14059,8 +14150,10 @@ ensure_apt_deps() {
             || die "apt 安装依赖失败，检查网络/软件源后重试。"
         if [ "${nginx_preexisting}" -eq 0 ]; then
             CFG_NGINX_BY_US=1
-            systemctl stop nginx.service >/dev/null 2>&1 || true
-            systemctl disable nginx.service >/dev/null 2>&1 || true
+            systemctl stop nginx.service >/dev/null 2>&1 \
+                || die "停用系统 nginx.service 失败（本脚本 apt 装的 nginx 不应自启占端口），已停止，请手动 systemctl stop nginx 后重试。"
+            systemctl disable nginx.service >/dev/null 2>&1 \
+                || die "禁用系统 nginx.service 开机自启失败，已停止，请手动 systemctl disable nginx 后重试。"
         fi
         nginx_stream_module_line >/dev/null \
             || die "nginx stream 模块不可用（libnginx-mod-stream 未正确安装），已停止。"
@@ -14177,13 +14270,17 @@ install_pending_outbounds() {
         # 残留孤儿凭据不复活：全新安装的出站凭据全新生成
         rm -f "${CREDENTIALS_DIR}/${name}.json" \
             "${CREDENTIALS_DIR}/${name}.json.tmp" \
-            "${OUTBOUNDS_DIR}/${name}.json.tmp"
-        jq --arg tag "${name}" '.tag = $tag' "${file}" > "${TMP_DIR}/ob-${name}.json"
-        install -m 0600 "${TMP_DIR}/ob-${name}.json" "${OUTBOUNDS_DIR}/${name}.json"
+            "${OUTBOUNDS_DIR}/${name}.json.tmp" \
+            || die "清理出站 ${name} 孤儿凭据失败，已取消安装。"
+        jq --arg tag "${name}" '.tag = $tag' "${file}" > "${TMP_DIR}/ob-${name}.json" \
+            || die "生成出站 ${name} 文件失败，已取消安装。"
+        install -m 0600 "${TMP_DIR}/ob-${name}.json" "${OUTBOUNDS_DIR}/${name}.json" \
+            || die "写入出站 ${name} 文件失败，已取消安装。"
         local normalized_bindings
         normalized_bindings="$(normalize_bindings "${bindings}")" \
             || die "绑定协议不合法，已取消。"
-        gen_credentials "${name}" "${normalized_bindings}"
+        gen_credentials "${name}" "${normalized_bindings}" \
+            || die "生成出站 ${name} 凭据失败，已取消安装。"
         log "中转出站 ${name}（${otype}）绑定: $(bindings_display "${name}")；$(outbound_udp_note "${otype}")"
     done
 }
@@ -15400,7 +15497,8 @@ install_prevalidate_noninteractive() {
     # 在子 shell 捕获里跑，CFG 暂定值不污染调用方。
     local problems=()
     parse_env_file "${SINGBOX_ENV_FILE:-.env}"
-    local features_input="${WITH_FEATURES:-$(input_value FEATURES)}"
+    local features_input
+    features_input="${WITH_FEATURES:-$(input_value FEATURES)}"
     local features=""
     if [ -z "${features_input}" ]; then
         problems+=("缺少要安装的节点协议：--with reality,anytls,hy2,cdn,tunnel,ss2022 或 FEATURES（默认全不选，至少选一个；伪装站+nginx 统一建）")
@@ -15559,7 +15657,8 @@ install_prevalidate_noninteractive() {
     CFG_PORT="${CLI_PORT:-$(input_value SINGBOX_PORT)}"
     [ -n "${CFG_PORT}" ] || CFG_PORT="$(input_value NODE_PORT)"
     [ -n "${CFG_PORT}" ] || CFG_PORT="${DEFAULT_PORT}"
-    local anytls_spec="${CLI_ANYTLS_PORT:-$(input_value ANYTLS_PORT)}"
+    local anytls_spec
+    anytls_spec="${CLI_ANYTLS_PORT:-$(input_value ANYTLS_PORT)}"
     case "$(printf '%s' "${anytls_spec}" | tr 'A-Z' 'a-z')" in
         ''|random) CFG_ANYTLS_PORT="" ;;
         *) CFG_ANYTLS_PORT="${anytls_spec}" ;;
@@ -15567,7 +15666,8 @@ install_prevalidate_noninteractive() {
     CFG_SS_PORT="$(input_value SS_PORT)"
     CFG_CDN_ORIGIN_PORT=""
     if [ -n "${features}" ] && feature_enabled cdn; then
-        local origin_spec="${CLI_CDN_ORIGIN_PORT:-$(input_value CDN_ORIGIN_PORT)}"
+        local origin_spec
+        origin_spec="${CLI_CDN_ORIGIN_PORT:-$(input_value CDN_ORIGIN_PORT)}"
         case "$(printf '%s' "${origin_spec}" | tr 'A-Z' 'a-z')" in
             ''|random) CFG_CDN_ORIGIN_PORT="23456" ;;  # 随机占位，仅模型校验
             *) CFG_CDN_ORIGIN_PORT="${origin_spec}" ;;
@@ -15598,14 +15698,16 @@ install_prevalidate_noninteractive() {
         esac
     fi
     # WARP
-    local warp_mode="${CLI_WARP_MODE:-$(input_value WARP_MODE)}"
+    local warp_mode
+    warp_mode="${CLI_WARP_MODE:-$(input_value WARP_MODE)}"
     warp_mode="$(printf '%s' "${warp_mode}" | tr 'A-Z' 'a-z')"
     case "${warp_mode}" in
         ''|off|none|0) ;;
         zero-trust|zt|teams|manual)
             problems+=("WARP 该模式已在 v2.6.0 取消，只保留免费临时账号，请改用 free") ;;
         free)
-            local warp_domains_in="${CLI_WARP_DOMAINS:-$(input_value WARP_DOMAINS)}"
+            local warp_domains_in
+            warp_domains_in="${CLI_WARP_DOMAINS:-$(input_value WARP_DOMAINS)}"
             if [ -z "${warp_domains_in}" ]; then
                 problems+=("启用 WARP 缺少 --warp-domains / WARP_DOMAINS")
             elif ! (normalize_warp_domains "${warp_domains_in}") >/dev/null 2>&1; then
@@ -15830,20 +15932,20 @@ cmd_install() {
         CFG_USER_CREATED=1
     fi
     mkdir -p "${UNIT_DIR}" "${PREFIX}/run" "$(dirname "${SHORTCUT_PATH}")"
-    ensure_dir_perms
+    ensure_dir_perms || die "目录/文件权限设置失败，已停止（凭据权限未收紧不继续）。"
     install -m 0755 "${TMP_DIR}/sing-box" "${BIN_PATH}"
     if feature_enabled tunnel; then
         install -m 0755 "${TMP_DIR}/cloudflared" "${CLOUDFLARED_BIN}"
         [ -f "${TUNNEL_TOKEN_PATH}" ] \
             && chown "${SERVICE_USER}:${SERVICE_USER}" "${TUNNEL_TOKEN_PATH}" 2>/dev/null || true
     fi
-    install_self_script
+    install_self_script || die "脚本自拷贝到 ${OPT_DIR}/install.sh 失败，已停止。"
 
     if needs_cf_cert; then
         ensure_acme
         issue_certs
     fi
-    gen_credentials direct all
+    gen_credentials direct all || die "生成 direct 凭据失败，已停止。"
     install_pending_outbounds
     # WARP 注册放在二进制就位后（WG 密钥优先 sing-box 生成；ZT token
     # 此时才问，避开 60 秒过期）。失败只标记未就绪，不阻断安装。
@@ -15852,7 +15954,7 @@ cmd_install() {
             warn "WARP 注册未成功，安装继续：装好后运行 singbox warp rebuild 重试，或 singbox warp disable 关闭。"
         fi
     fi
-    ensure_singbox_key_perms
+    ensure_singbox_key_perms || die "私钥属主/权限设置失败，已停止。"
     # 配置原子发布（mktemp -> check -> mv）：校验通过才
     # 落到最终路径，失败回滚且不留截断/非法配置。
     if needs_nginx && feature_enabled camo; then
@@ -15864,8 +15966,9 @@ cmd_install() {
         publish_nginx_config \
             || die "nginx 配置生成/校验失败（nginx -t），已回滚。"
     fi
-    write_units
-    local fw_auto="${FIREWALL_AUTO_CLI:-$(input_value FIREWALL_AUTO)}"
+    write_units || die "systemd unit 写入失败，已回滚。"
+    local fw_auto
+    fw_auto="${FIREWALL_AUTO_CLI:-$(input_value FIREWALL_AUTO)}"
     apply_firewall_rules "${fw_auto:-0}"
     write_env_file
 
@@ -16567,6 +16670,9 @@ EOF_DC
             ${UNIT_DDNS_TIMER}
         doctor_status_file "${RENEW_STATUS_PATH}" "续期最近结果" 1 \
             ${UNIT_RENEW_TIMER} 1
+        if [ -e "${RENEW_RELOAD_FAIL_PATH}" ]; then
+            doctor_report fail "续期后重载" "$(cat "${RENEW_RELOAD_FAIL_PATH}" 2>/dev/null)"
+        fi
     else
         doctor_status_file "${DDNS_STATUS_PATH}" "DDNS 最近结果" 0
     fi
@@ -17140,18 +17246,22 @@ cmd_add_outbound() {
     confirm "确认添加？" || return 1
     begin_change
     install_traps
-    mkdir -p "${OUTBOUNDS_DIR}"
+    mkdir -p "${OUTBOUNDS_DIR}" || die "创建出站目录失败，已回滚。"
     if [ "${orphan_cred}" -eq 1 ]; then
         rm -f "${CREDENTIALS_DIR}/${name}.json" \
             "${CREDENTIALS_DIR}/${name}.json.tmp" \
-            "${OUTBOUNDS_DIR}/${name}.json.tmp"
+            "${OUTBOUNDS_DIR}/${name}.json.tmp" \
+            || die "清理孤儿凭据失败，已回滚。"
     fi
-    jq --arg tag "${name}" '.tag = $tag' "${file}" > "${TMP_DIR}/new-outbound.json"
-    install -m 0600 "${TMP_DIR}/new-outbound.json" "${OUTBOUNDS_DIR}/${name}.json"
+    jq --arg tag "${name}" '.tag = $tag' "${file}" > "${TMP_DIR}/new-outbound.json" \
+        || die "生成出站文件失败，已回滚。"
+    install -m 0600 "${TMP_DIR}/new-outbound.json" "${OUTBOUNDS_DIR}/${name}.json" \
+        || die "写入出站文件失败，已回滚。"
     if [ "${bindings_given}" -eq 1 ]; then
-        gen_credentials "${name}" "${stored_bindings}"
+        gen_credentials "${name}" "${stored_bindings}" \
+            || die "生成出站凭据失败，已回滚。"
     else
-        gen_credentials "${name}"
+        gen_credentials "${name}" || die "生成出站凭据失败，已回滚。"
     fi
     finish_change
     log "中转出站 ${name} 已添加，绑定: $(bindings_display "${name}")"
@@ -17189,12 +17299,15 @@ cmd_edit_outbound() {
     confirm "确认编辑出站 ${name}？（节点凭据保留，只换出站参数$([ "${bindings_given}" -eq 1 ] && printf '与绑定')）" || return 1
     begin_change
     install_traps
-    jq --arg tag "${name}" '.tag = $tag' "${file}" > "${TMP_DIR}/edit-outbound.json"
-    install -m 0600 "${TMP_DIR}/edit-outbound.json" "${OUTBOUNDS_DIR}/${name}.json"
+    jq --arg tag "${name}" '.tag = $tag' "${file}" > "${TMP_DIR}/edit-outbound.json" \
+        || die "生成出站文件失败，已回滚。"
+    install -m 0600 "${TMP_DIR}/edit-outbound.json" "${OUTBOUNDS_DIR}/${name}.json" \
+        || die "写入出站文件失败，已回滚。"
     if [ "${bindings_given}" -eq 1 ]; then
-        gen_credentials "${name}" "${normalized_bindings}"
+        gen_credentials "${name}" "${normalized_bindings}" \
+            || die "生成出站凭据失败，已回滚。"
     else
-        gen_credentials "${name}"
+        gen_credentials "${name}" || die "生成出站凭据失败，已回滚。"
     fi
     finish_change
     log "出站 ${name}（${otype}）已更新，绑定: $(bindings_display "${name}")"
@@ -17261,23 +17374,29 @@ cmd_rename_outbound() {
     confirm "确认改名？（绑定与节点凭据保留，只换出站名/节点名；已导入客户端的旧链接凭据不变仍可用，重新导入才更新显示名）" || return 1
     begin_change
     install_traps
-    mkdir -p "${OUTBOUNDS_DIR}" "${CREDENTIALS_DIR}"
+    mkdir -p "${OUTBOUNDS_DIR}" "${CREDENTIALS_DIR}" \
+        || die "创建出站/凭据目录失败，已回滚。"
     # 出站文件换名并同步 tag（sing-box outbound/endpoint tag、
     # 入站用户名 auth_user、路由与节点名都由名字生成，配置与
     # nodes.txt 在 finish_change 里按新名重生成）；凭据文件
     # 整体改名，绑定与各协议凭据原样保留。凭据文件缺失的
     # 存量出站按零绑定补建，不凭空生成节点。
-    install -m 0600 "${renamed_json}" "${OUTBOUNDS_DIR}/${new_name}.json"
+    install -m 0600 "${renamed_json}" "${OUTBOUNDS_DIR}/${new_name}.json" \
+        || die "写入新名出站文件失败，已回滚。"
     if [ -f "${CREDENTIALS_DIR}/${old_name}.json" ]; then
         mv "${CREDENTIALS_DIR}/${old_name}.json" \
-            "${CREDENTIALS_DIR}/${new_name}.json"
-        chmod 600 "${CREDENTIALS_DIR}/${new_name}.json"
+            "${CREDENTIALS_DIR}/${new_name}.json" \
+            || die "凭据文件改名失败，已回滚。"
+        chmod 600 "${CREDENTIALS_DIR}/${new_name}.json" \
+            || die "凭据文件权限设置失败，已回滚。"
     else
-        gen_credentials "${new_name}" none
+        gen_credentials "${new_name}" none \
+            || die "生成出站凭据失败，已回滚。"
     fi
     rm -f "${OUTBOUNDS_DIR}/${old_name}.json" \
         "${OUTBOUNDS_DIR}/${old_name}.json.tmp" \
-        "${CREDENTIALS_DIR}/${old_name}.json.tmp"
+        "${CREDENTIALS_DIR}/${old_name}.json.tmp" \
+        || die "删除旧名出站文件失败，已回滚。"
     finish_change
     log "中转出站已改名: ${old_name} -> ${new_name}，绑定: $(bindings_display "${new_name}")"
     warn_if_node_pool_empty
@@ -17324,7 +17443,8 @@ cmd_set_binding() {
     confirm "确认把出站 ${name} 的绑定改为 ${bindings:-未绑定（仅存储）}？（解绑组合节点消失但凭据保留，新绑组合生成凭据；none 清空绑定仅存储）" || return 1
     begin_change
     install_traps
-    gen_credentials "${name}" "${stored_bindings}"
+    gen_credentials "${name}" "${stored_bindings}" \
+        || die "生成出站凭据失败，已回滚。"
     finish_change
     log "出站 ${name} 绑定已改为: $(bindings_display "${name}")"
     warn_if_node_pool_empty
@@ -17358,7 +17478,8 @@ cmd_remove_outbound() {
     # .tmp 一并清：残留 tmp 里是旧出站/凭据内容，
     # 留着会在同名重加/排查时误导甚至复活旧凭据。
     rm -f "${OUTBOUNDS_DIR}/${name}.json" "${OUTBOUNDS_DIR}/${name}.json.tmp" \
-        "${CREDENTIALS_DIR}/${name}.json" "${CREDENTIALS_DIR}/${name}.json.tmp"
+        "${CREDENTIALS_DIR}/${name}.json" "${CREDENTIALS_DIR}/${name}.json.tmp" \
+        || die "删除出站 ${name} 文件失败，已回滚。"
     # finish_change 失败会回滚并 die；在子 shell 里跑以便报具体原因与
     # 服务状态（旧版只报通用变更失败，偶发失败无从判断）
     if ! ( finish_change ); then
@@ -17449,7 +17570,7 @@ prompt_new_feature_bindings() {
     # 绑定）；非交互用 --bind 指定中转出站名列表，
     # --bind none / --bind= 表示新协议不绑定任何中转出站。
     local proto="$1" name
-    gen_credentials direct
+    gen_credentials direct || die "生成 direct 凭据失败。"
     if [ "${CLI_BIND_SET}" -eq 1 ]; then
         case "$(printf '%s' "${CLI_BIND_FEATURES}" | tr 'A-Z' 'a-z' | tr -d '[:space:]')" in
             ''|none) return 0 ;;
@@ -17465,8 +17586,8 @@ prompt_new_feature_bindings() {
             local current
             current="$(outbound_bindings_stored "${name}")"
             case ",${current}," in
-                *",${proto},"*) gen_credentials "${name}" ;;
-                *) gen_credentials "${name}" "${current:+${current},}${proto}" ;;
+                *",${proto},"*) gen_credentials "${name}" || die "生成出站 ${name} 凭据失败。" ;;
+                *) gen_credentials "${name}" "${current:+${current},}${proto}" || die "生成出站 ${name} 凭据失败。" ;;
             esac
         done
         unset IFS
@@ -17483,7 +17604,8 @@ prompt_new_feature_bindings() {
             if [ "${yn}" -eq 0 ]; then
                 local current
                 current="$(outbound_bindings_stored "${name}")"
-                gen_credentials "${name}" "${current:+${current},}${proto}"
+                gen_credentials "${name}" "${current:+${current},}${proto}" \
+                    || die "生成出站 ${name} 凭据失败。"
             fi
         done
         return 0
@@ -17880,7 +18002,8 @@ cmd_enable() {
         # 新加 AnyTLS 不沿用已删除/存量残留端口：显式给端口
         # 用给定值（含 8443），未给默认随机高位；交互回车
         # 即用随机候选，也可自定或输入 random 重抽。
-        local anytls_spec="${CLI_ANYTLS_PORT:-$(input_value ANYTLS_PORT)}"
+        local anytls_spec
+        anytls_spec="${CLI_ANYTLS_PORT:-$(input_value ANYTLS_PORT)}"
         case "$(printf '%s' "${anytls_spec}" | tr 'A-Z' 'a-z')" in
             '')
                 if [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ]; then
@@ -17911,7 +18034,8 @@ cmd_enable() {
         esac
     fi
     if [ "${feature}" = "cdn" ]; then
-        local cdn_origin_spec="${CLI_CDN_ORIGIN_PORT:-$(input_value CDN_ORIGIN_PORT)}"
+        local cdn_origin_spec
+        cdn_origin_spec="${CLI_CDN_ORIGIN_PORT:-$(input_value CDN_ORIGIN_PORT)}"
         if [ -n "${cdn_origin_spec}" ]; then
             CFG_CDN_ORIGIN_PORT="$(resolve_cdn_origin_port "${cdn_origin_spec}")" \
                 || die "CDN 回源端口不合法，已取消启用。"
@@ -19060,16 +19184,19 @@ script_update_url() {
 
 check_script_latest() {
     # 只取头部解析版本（range 请求），取不到再全量下载解析
-    local url tmp version=""
+    local url tmp version="" proto_args=""
     url="$(script_update_url)" || return 1
+    case "${url}" in
+        https://*) proto_args="--proto =https --proto-redir =https" ;;
+    esac
     tmp="$(mktemp "${TMPDIR:-/tmp}/singbox-lite-ver.XXXXXX")" || return 1
     if with_progress_tty "查询脚本最新版" \
-            curl -fsSL -r 0-8191 --connect-timeout 10 --max-time 30 \
+            curl -fsSL ${proto_args} -r 0-8191 --connect-timeout 10 --max-time 30 \
             -o "${tmp}" "${url}" 2>/dev/null; then
         version="$(script_version_of "${tmp}")"
     fi
     if [ -z "${version}" ] && with_progress_tty "查询脚本最新版" \
-            curl -fsSL --connect-timeout 10 --max-time 120 \
+            curl -fsSL ${proto_args} --connect-timeout 10 --max-time 120 \
             -o "${tmp}" "${url}" 2>/dev/null; then
         version="$(script_version_of "${tmp}")"
     fi
@@ -19601,20 +19728,33 @@ cmd_update_singbox() {
         "${TMP_DIR}/sing-box" check -c "${CONFIG_PATH}" \
             || die "新版 sing-box 校验现有配置失败，已保留旧二进制，未做改动。"
     fi
-    cp -a "${BIN_PATH}" "${TMP_DIR}/sing-box.old"
+    cp -a "${BIN_PATH}" "${TMP_DIR}/sing-box.old" \
+        || die "备份旧 sing-box 二进制失败，已保留旧二进制，未做改动。"
     # 旧二进制备份完成才武装中断回滚：此后任何中断/失败由
     # trap 恢复旧二进制+旧配置并重启、清理 .config.* 临时文件
     UPDATE_SINGBOX_OLD_BIN="${TMP_DIR}/sing-box.old"
     UPDATE_SINGBOX_SWAP_ARMED=1
-    install -m 0755 "${TMP_DIR}/sing-box" "${BIN_PATH}"
-    if [ -n "${new_cfg}" ]; then
-        chown "${SERVICE_USER}:${SERVICE_USER}" "${new_cfg}" 2>/dev/null || true
-        mv "${new_cfg}" "${CONFIG_PATH}"
-        chmod 600 "${CONFIG_PATH}" 2>/dev/null || true
-        chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" \
-            2>/dev/null || true
+    # 换二进制/配置裸写失败不能吞：|| 上下文 set -e 抑制时
+    # install 干净失败会留旧二进制、重启成功后删备份解除
+    # 回滚并写新版本号假报完成。逐项检查，失败走回滚。
+    local swap_fail=0
+    install -m 0755 "${TMP_DIR}/sing-box" "${BIN_PATH}" \
+        || { warn "安装新 sing-box 二进制失败。"; swap_fail=1; }
+    if [ "${swap_fail}" -eq 0 ] && [ -n "${new_cfg}" ]; then
+        chown "${SERVICE_USER}:${SERVICE_USER}" "${new_cfg}" \
+            || { warn "新配置属主设置失败。"; swap_fail=1; }
+        if [ "${swap_fail}" -eq 0 ]; then
+            mv "${new_cfg}" "${CONFIG_PATH}" \
+                || { warn "发布新配置失败。"; swap_fail=1; }
+        fi
+        if [ "${swap_fail}" -eq 0 ]; then
+            chmod 600 "${CONFIG_PATH}" \
+                || { warn "新配置权限设置失败。"; swap_fail=1; }
+            chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" \
+                || { warn "新配置属主设置失败。"; swap_fail=1; }
+        fi
     fi
-    if restart_service ${UNIT_SINGBOX}; then
+    if [ "${swap_fail}" -eq 0 ] && restart_service ${UNIT_SINGBOX}; then
         [ -n "${old_cfg_bak}" ] && rm -f "${old_cfg_bak}"
         # 更新已成功运行：解除中断回滚（状态写入失败也不回滚）
         UPDATE_SINGBOX_SWAP_ARMED=0
@@ -19625,7 +19765,11 @@ cmd_update_singbox() {
         write_env_file || die "sing-box 已更新到 ${CFG_VERSION} 并运行，但状态文件写入被拒绝（见上），请用新版脚本确认状态。"
         log "更新完成: sing-box ${CFG_VERSION}，配置已按新版重写，服务运行正常。"
     else
-        warn "新版启动失败（服务状态: $(service_state ${UNIT_SINGBOX})），正在恢复旧二进制与旧配置..."
+        if [ "${swap_fail}" -ne 0 ]; then
+            warn "安装新版 sing-box 失败（见上），正在恢复旧二进制与旧配置..."
+        else
+            warn "新版启动失败（服务状态: $(service_state ${UNIT_SINGBOX})），正在恢复旧二进制与旧配置..."
+        fi
         # 显式回滚逐项检查：任一步失败不解除 trap 武装，
         # die 退出时 trap 再试一次恢复；不无条件宣称已恢复。
         local rb_fail=0
@@ -19634,9 +19778,12 @@ cmd_update_singbox() {
         if [ -n "${old_cfg_bak}" ] && [ -f "${old_cfg_bak}" ]; then
             mv "${old_cfg_bak}" "${CONFIG_PATH}" \
                 || { warn "恢复旧配置失败，旧配置备份保留在 ${old_cfg_bak}。"; rb_fail=1; }
-            chmod 600 "${CONFIG_PATH}" 2>/dev/null || true
-            chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" \
-                2>/dev/null || true
+            if [ "${rb_fail}" -eq 0 ]; then
+                chmod 600 "${CONFIG_PATH}" \
+                    || { warn "恢复旧配置权限失败。"; rb_fail=1; }
+                chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" \
+                    || { warn "恢复旧配置属主失败，服务用户可能读不到配置。"; rb_fail=1; }
+            fi
         fi
         restart_service ${UNIT_SINGBOX} \
             || { warn "旧版 sing-box 服务重启失败，请手动 systemctl restart singbox-lite 并查看 journalctl -u singbox-lite。"; rb_fail=1; }
@@ -19940,9 +20087,17 @@ cmd_update_cloudflared() {
     UPDATE_CLOUDFLARED_WAS_ENABLED="$(unit_state is-enabled ${UNIT_CLOUDFLARED} not-found)"
     UPDATE_CLOUDFLARED_WAS_ACTIVE="$(unit_state is-active ${UNIT_CLOUDFLARED} inactive)"
     UPDATE_CLOUDFLARED_SWAP_ARMED=1
-    mkdir -p "$(dirname "${CLOUDFLARED_BIN}")"
-    install -m 0755 "${TMP_DIR}/cloudflared" "${CLOUDFLARED_BIN}"
-    write_units
+    # 换二进制/write_units 裸写失败不能吞：失败走事务回滚，
+    # 不留旧二进制+新 unit 混搭假报更新完成。
+    if ! mkdir -p "$(dirname "${CLOUDFLARED_BIN}")" \
+        || ! install -m 0755 "${TMP_DIR}/cloudflared" "${CLOUDFLARED_BIN}" \
+        || ! write_units; then
+        if rollback_update_cloudflared; then
+            die "cloudflared 更新失败：安装新二进制或写入 unit 失败，已恢复旧版 ${current:-未安装}（旧 unit 与服务状态同步恢复）。"
+        else
+            die "cloudflared 更新失败：安装新二进制或写入 unit 失败，且回滚不完整（见上方警告），请手动确认旧二进制、unit 与服务状态。"
+        fi
+    fi
     # daemon-reload 失败不能吞：新 unit 已落盘但 systemd
     # 内存里还是旧 unit，restart 成功也会留磁盘/内存不一致，
     # 必须回滚报错。enable 失败同理（原 enabled 状态恢复
@@ -20145,6 +20300,7 @@ cmd_uninstall() {
     fi
     log "残留说明: apt 软件包（nginx 等）与 apt 索引/缓存保留不卸载；systemd journal 系统日志、shell 历史不删；预存目录里的外来文件保留；已签证书的 LE 记录无法由本机卸载消除。不碰系统 DNS 与其他服务。"
     confirm "确认$([ "${full_uninstall}" -eq 1 ] && printf '全量' || printf '普通')卸载？" || return 1
+    local local_failures=""
     CF_CLEANUP_PENDING=""
     if [ "${have_env}" -ne 1 ]; then
         CF_CLEANUP_PENDING="Cloudflare侧记录（状态文件缺失，无法确认域名/规则/SSL）"
@@ -20206,12 +20362,16 @@ cmd_uninstall() {
     fi
     if [ "${have_env}" -eq 1 ] && [ -n "${CFG_FIREWALL_RULES}" ]; then
         if [ "${ASSUME_YES}" -eq 1 ]; then
-            remove_firewall_rules
+            remove_firewall_rules \
+                || local_failures="${local_failures} 防火墙规则"
         elif [ -t 0 ]; then
             local fw_yn=0
             ask_yes_no "删除脚本添加的防火墙规则？" y || fw_yn=$?
             [ "${fw_yn}" -eq 2 ] && { log "已取消卸载（Cloudflare 清理如已执行不回滚）。"; return 1; }
-            [ "${fw_yn}" -eq 0 ] && remove_firewall_rules
+            if [ "${fw_yn}" -eq 0 ]; then
+                remove_firewall_rules \
+                    || local_failures="${local_failures} 防火墙规则"
+            fi
         fi
     fi
     local cert_backup_dir="${CERT_BACKUP_DIR}"
@@ -20221,39 +20381,59 @@ cmd_uninstall() {
         # 域名保留的情形，重装重启用可复用）——合并回同主域名
         # 后残留的旧 camo-cert.pem 不是当前证书，误备份会污染
         # 备份池（重装同域名时可能被当作候选）。
-        [ -f "${CERT_PATH}" ] \
-            && backup_cert_pair "${CERT_PATH}" "${KEY_PATH}" cert.pem key.pem || true
+        if [ -f "${CERT_PATH}" ]; then
+            backup_cert_pair "${CERT_PATH}" "${KEY_PATH}" cert.pem key.pem \
+                || local_failures="${local_failures} 证书备份"
+        fi
         if separate_camo_zone_retained && [ -f "${CAMO_CERT_PATH}" ]; then
             backup_cert_pair "${CAMO_CERT_PATH}" "${CAMO_KEY_PATH}" \
-                camo-cert.pem camo-key.pem || true
+                camo-cert.pem camo-key.pem \
+                || local_failures="${local_failures} 伪装证书备份"
         fi
     fi
-    systemctl disable --now ${UNIT_SINGBOX} ${UNIT_NGINX} \
-        ${UNIT_CLOUDFLARED} \
-        ${UNIT_DDNS_TIMER} ${UNIT_RENEW_TIMER} >/dev/null 2>&1 || true
+    # 停服务逐个检查：unit 文件在或服务活着时 disable 失败
+    # 是真残留（服务还跑着）；unit 本就不存在不误报。
+    local _unit
+    for _unit in ${UNIT_SINGBOX} ${UNIT_NGINX} ${UNIT_CLOUDFLARED} \
+            ${UNIT_DDNS_TIMER} ${UNIT_RENEW_TIMER}; do
+        if [ -f "${UNIT_DIR}/${_unit}" ] \
+            || [ "$(unit_state is-active "${_unit}" inactive)" = "active" ]; then
+            systemctl disable --now "${_unit}" >/dev/null 2>&1 \
+                || local_failures="${local_failures} 服务停用(${_unit})"
+        fi
+    done
     # WARP/Tunnel 凭据普通/全量卸载都删（随 ETC_DIR 一并删，这里显式先删明示）
-    rm -f "${WARP_CRED_PATH}" "${TUNNEL_TOKEN_PATH}"
+    rm -f "${WARP_CRED_PATH}" "${TUNNEL_TOKEN_PATH}" \
+        || local_failures="${local_failures} WARP/Tunnel凭据文件"
     rm -f "${UNIT_DIR}/${UNIT_SINGBOX}" "${UNIT_DIR}/${UNIT_NGINX}" \
         "${UNIT_DIR}/${UNIT_CLOUDFLARED}" \
         "${UNIT_DIR}/${UNIT_DDNS}" "${UNIT_DIR}/${UNIT_DDNS_TIMER}" \
         "${UNIT_DIR}/${UNIT_RENEW}" "${UNIT_DIR}/${UNIT_RENEW_TIMER}" \
-        "${LOGROTATE_PATH}" "${SHORTCUT_PATH}"
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    # 目录删除失败不中断卸载收尾（删服务用户等），失败已明示
-    remove_install_dirs || true
+        "${LOGROTATE_PATH}" "${SHORTCUT_PATH}" \
+        || local_failures="${local_failures} unit/logrotate/快捷命令文件"
+    systemctl daemon-reload >/dev/null 2>&1 \
+        || local_failures="${local_failures} systemd-daemon-reload"
+    # 目录删除失败不中断卸载收尾（删服务用户等），但累计报告
+    remove_install_dirs || local_failures="${local_failures} 受管目录"
     if [ "${full_uninstall}" -eq 1 ]; then
         # acme 账户/证书数据在 ${OPT_DIR}/acme，已随 OPT_DIR 删除；
         # 再删证书备份目录（apt 包/journal 等系统残留见卸载说明）。
         remove_managed_dir "${cert_backup_dir}" \
-            cert.pem key.pem camo-cert.pem camo-key.pem || true
+            cert.pem key.pem camo-cert.pem camo-key.pem \
+            || local_failures="${local_failures} 证书备份目录"
         # 运行锁文件在 /run（tmpfs）不删：正持有 flock 时 unlink
         # 会让新实例建新锁文件并发进入；锁随进程退出释放。
     fi
     if [ "${CFG_USER_CREATED}" = "1" ] && id "${SERVICE_USER}" >/dev/null 2>&1; then
         userdel "${SERVICE_USER}" >/dev/null 2>&1 \
-            || warn "删除系统用户 ${SERVICE_USER} 失败，可手动 userdel ${SERVICE_USER}。"
+            || { warn "删除系统用户 ${SERVICE_USER} 失败，可手动 userdel ${SERVICE_USER}。"; \
+                 local_failures="${local_failures} 系统用户${SERVICE_USER}"; }
     fi
-    if [ -n "${CF_CLEANUP_PENDING}" ]; then
+    if [ -n "${local_failures}" ]; then
+        warn "$([ "${full_uninstall}" -eq 1 ] && printf '全量' || printf '普通')卸载未完全完成，以下残留需手动清理:${local_failures}。"
+        [ -n "${CF_CLEANUP_PENDING}" ] \
+            && warn "Cloudflare 侧以下未删除/未恢复，需手动清理: ${CF_CLEANUP_PENDING}。"
+    elif [ -n "${CF_CLEANUP_PENDING}" ]; then
         log "$([ "${full_uninstall}" -eq 1 ] && printf '全量' || printf '普通')卸载完成，脚本文件已删除，回到未安装状态（apt 软件包、systemd journal、shell 历史等系统残留不删）。"
         warn "Cloudflare 侧以下未删除/未恢复，需手动清理: ${CF_CLEANUP_PENDING}。"
     else
@@ -20270,6 +20450,7 @@ cmd_uninstall() {
     if [ "${CFG_NGINX_BY_US}" = "1" ]; then
         log "提示: nginx 是本脚本 apt 装的，软件包保留，系统 nginx.service 保持禁用；需要时 systemctl enable --now nginx。"
     fi
+    [ -z "${local_failures}" ]
 }
 
 cert_group_needs_repair() {
@@ -20308,7 +20489,7 @@ cmd_repair() {
         CFG_USER_CREATED=1
     fi
     mkdir -p "${UNIT_DIR}" "${PREFIX}/run" "$(dirname "${SHORTCUT_PATH}")"
-    ensure_dir_perms
+    ensure_dir_perms || die "目录/文件权限设置失败，已停止（凭据权限未收紧不继续）。"
     if needs_nginx && ! nginx_stream_module_line >/dev/null 2>&1; then
         log "nginx 或 stream 模块缺失，补装依赖..."
         ensure_apt_deps
@@ -20318,7 +20499,7 @@ cmd_repair() {
         download_singbox "${arch}" "${BIN_PATH}"
         CFG_VERSION="${DOWNLOADED_VERSION}"
     fi
-    install_self_script
+    install_self_script || die "脚本自拷贝到 ${OPT_DIR}/install.sh 失败，已停止。"
     prepare_secrets "${BIN_PATH}"
     if needs_cf_cert; then
         # 逐证书组校验（含独立伪装证书）：缺失/过期/SAN 不覆盖/
@@ -20358,11 +20539,11 @@ EOF_GROUPS
             warn "Tunnel 已启用但状态里无 Cloudflare Token，cloudflared 二进制已补，隧道/DNS/token 无法同步；补 Token 后运行 singbox repair。"
         fi
     fi
-    gen_credentials direct
+    gen_credentials direct || die "生成 direct 凭据失败，已停止修复。"
     local ob_name
     for ob_name in $(outbound_names); do
         if validate_outbound_name "${ob_name}"; then
-            gen_credentials "${ob_name}"
+            gen_credentials "${ob_name}" || die "生成出站 ${ob_name} 凭据失败，已停止修复。"
         else
             warn "出站文件名不合法，跳过凭据修复: ${ob_name}"
         fi
@@ -20643,6 +20824,7 @@ EOF
     # 即使残留也不会被续到）。acme.sh 退出码 2 = 未到期跳过，
     # 属正常；续期成功后经 reloadcmd 自动重载 nginx/sing-box。
     failures=""
+    rm -f "${RENEW_RELOAD_FAIL_PATH}"
     while IFS='|' read -r group domains cert key; do
         [ -n "${group}" ] || continue
         local renew_rc=0
@@ -20661,6 +20843,10 @@ EOF
     done <<EOF
 ${groups}
 EOF
+    if [ -e "${RENEW_RELOAD_FAIL_PATH}" ]; then
+        warn "续期后重载失败: $(cat "${RENEW_RELOAD_FAIL_PATH}" 2>/dev/null)"
+        failures="${failures:+${failures}、}续期后重载失败（内存中可能仍是旧证书）"
+    fi
     if [ -n "${failures}" ]; then
         record_status "${RENEW_STATUS_PATH}" "失败: ${failures}，见 journalctl -u singbox-lite-renew"
         die "证书续期失败: ${failures}。用 journalctl -u singbox-lite-renew 查看原因。"
