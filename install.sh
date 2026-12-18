@@ -41,7 +41,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="3.0.1"
+SCRIPT_VERSION="3.0.2"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -7126,6 +7126,29 @@ detect_public_ipv6() {
 
 detect_public_ip() { detect_public_ipv4; }
 
+detect_public_ips_fresh() {
+    # $1/$2 = 是否探测 v4/v6（1/0）。两族并行探测（各自内部
+    # 仍按服务顺序重试），输出 "ipv4<TAB>ipv6"，失败族为空。
+    # 状态汇总专用：串行最长约 60 秒，并行减半；子探测关
+    # 进度提示防两个 spinner 抢终端，外层统一提示。
+    local want4="${1:-1}" want6="${2:-1}" d pid4="" pid6=""
+    d="$(mktemp -d)" || return 1
+    if [ "${want4}" = "1" ]; then
+        ( CFG_PUBLIC_IPV4=""; SINGBOX_LITE_NO_PROGRESS=1 \
+            detect_public_ipv4 > "${d}/4" 2>/dev/null ) &
+        pid4=$!
+    fi
+    if [ "${want6}" = "1" ]; then
+        ( CFG_PUBLIC_IPV6=""; SINGBOX_LITE_NO_PROGRESS=1 \
+            detect_public_ipv6 > "${d}/6" 2>/dev/null ) &
+        pid6=$!
+    fi
+    [ -n "${pid4}" ] && { wait "${pid4}" || true; }
+    [ -n "${pid6}" ] && { wait "${pid6}" || true; }
+    printf '%s\t%s' "$(cat "${d}/4" 2>/dev/null)" "$(cat "${d}/6" 2>/dev/null)"
+    rm -rf "${d}"
+}
+
 
 # 基础工具：命令:apt包:显示名。验证 CF Token、下载、端口检查在装 nginx
 # 之前就要用，预检阶段先补齐，免得极简系统在输 Token 那步才失败。
@@ -12574,12 +12597,15 @@ EOF_CERTS
     # 值时直接回显存量值，直接调用永远测不出变化（死代码）；
     # 必须在子 shell 里清掉存量值再真探测。手动指定的 IP 不比
     # （节点地址以手动值为准，公网探测不同不算变化）。
-    local now4="" now6=""
-    if [ "${CFG_PUBLIC_IPV4_SOURCE}" != "manual" ]; then
-        now4="$(CFG_PUBLIC_IPV4=""; detect_public_ipv4 2>/dev/null || true)"
-    fi
-    if [ "${CFG_PUBLIC_IPV6_SOURCE}" != "manual" ]; then
-        now6="$(CFG_PUBLIC_IPV6=""; detect_public_ipv6 2>/dev/null || true)"
+    local now4="" now6="" want4=1 want6=1 _ips=""
+    [ "${CFG_PUBLIC_IPV4_SOURCE}" = "manual" ] && want4=0
+    [ "${CFG_PUBLIC_IPV6_SOURCE}" = "manual" ] && want6=0
+    if [ "${want4}" -eq 1 ] || [ "${want6}" -eq 1 ]; then
+        _ips="$(with_progress_tty "探测公网 IP" \
+            detect_public_ips_fresh "${want4}" "${want6}" 2>/dev/null || true)"
+        now4="${_ips%%$'\t'*}"
+        now6="${_ips#*$'\t'}"
+        [ "${now6}" = "${_ips}" ] && now6=""
     fi
     if { [ -n "${now4}" ] && [ "${now4}" != "${CFG_PUBLIC_IPV4}" ]; } \
         || { [ -n "${now6}" ] && [ "${now6}" != "${CFG_PUBLIC_IPV6}" ]; }; then
@@ -12875,28 +12901,41 @@ finish_change() {
         publish_nginx_config || ok=0
     fi
     if [ "${ok}" -eq 1 ]; then
-        systemctl daemon-reload >/dev/null 2>&1 || true
-        restart_service ${UNIT_SINGBOX} || ok=0
+        # systemd 操作失败不能吞：daemon-reload/enable/disable/
+        # timer 启停任一失败都累计 ok=0 走回滚，不假报成功
+        # （旧 unit 继续跑、DDNS/续期 timer 没启用都属此类）。
+        systemctl daemon-reload >/dev/null 2>&1 \
+            || { warn "systemctl daemon-reload 失败，systemd 未加载新 unit。"; ok=0; }
+        [ "${ok}" -eq 1 ] && { restart_service ${UNIT_SINGBOX} || ok=0; }
     fi
     if [ "${ok}" -eq 1 ]; then
         if needs_nginx; then
-            systemctl enable ${UNIT_NGINX} >/dev/null 2>&1 || true
-            reload_or_restart_service ${UNIT_NGINX} || ok=0
+            systemctl enable ${UNIT_NGINX} >/dev/null 2>&1 \
+                || { warn "systemctl enable ${UNIT_NGINX} 失败，开机自启未设置。"; ok=0; }
+            [ "${ok}" -eq 1 ] && { reload_or_restart_service ${UNIT_NGINX} || ok=0; }
         else
-            systemctl disable --now ${UNIT_NGINX} >/dev/null 2>&1 || true
+            systemctl disable --now ${UNIT_NGINX} >/dev/null 2>&1 \
+                || { warn "systemctl disable --now ${UNIT_NGINX} 失败，旧 nginx 服务可能仍在运行。"; ok=0; }
         fi
         if feature_enabled tunnel; then
-            systemctl enable ${UNIT_CLOUDFLARED} >/dev/null 2>&1 || true
-            restart_service ${UNIT_CLOUDFLARED} || ok=0
-        else
-            systemctl disable --now ${UNIT_CLOUDFLARED} >/dev/null 2>&1 || true
+            systemctl enable ${UNIT_CLOUDFLARED} >/dev/null 2>&1 \
+                || { warn "systemctl enable ${UNIT_CLOUDFLARED} 失败，开机自启未设置。"; ok=0; }
+            [ "${ok}" -eq 1 ] && { restart_service ${UNIT_CLOUDFLARED} || ok=0; }
+        elif [ -f "${UNIT_DIR}/${UNIT_CLOUDFLARED}" ] \
+            || [ "$(unit_state is-active ${UNIT_CLOUDFLARED} inactive)" = "active" ]; then
+            # unit 文件已随 write_units 删除且服务未运行则无可停；
+            # 文件在或服务还活着时 disable 失败必须报（隧道还通着）。
+            systemctl disable --now ${UNIT_CLOUDFLARED} >/dev/null 2>&1 \
+                || { warn "systemctl disable --now ${UNIT_CLOUDFLARED} 失败，旧 cloudflared 可能仍在运行。"; ok=0; }
         fi
         if needs_cf_cert; then
             systemctl enable --now ${UNIT_DDNS_TIMER} \
-                ${UNIT_RENEW_TIMER} >/dev/null 2>&1 || true
+                ${UNIT_RENEW_TIMER} >/dev/null 2>&1 \
+                || { warn "启用 DDNS/证书续期 timer 失败，定时任务可能不运行。"; ok=0; }
         else
             systemctl disable --now ${UNIT_DDNS_TIMER} \
-                ${UNIT_RENEW_TIMER} >/dev/null 2>&1 || true
+                ${UNIT_RENEW_TIMER} >/dev/null 2>&1 \
+                || { warn "停用 DDNS/证书续期 timer 失败，旧定时任务可能仍在运行。"; ok=0; }
         fi
     fi
     if [ "${ok}" -eq 1 ]; then
@@ -15846,7 +15885,8 @@ cmd_install() {
     needs_nginx && units_to_enable+=(${UNIT_NGINX})
     feature_enabled tunnel && units_to_enable+=(${UNIT_CLOUDFLARED})
     needs_cf_cert && units_to_enable+=(${UNIT_DDNS_TIMER} ${UNIT_RENEW_TIMER})
-    systemctl enable "${units_to_enable[@]}" >/dev/null 2>&1 || true
+    systemctl enable "${units_to_enable[@]}" >/dev/null 2>&1 \
+        || die "systemctl enable 服务/timer 失败（开机自启与定时任务未设置），已回滚。"
     systemctl reset-failed ${UNIT_SINGBOX} ${UNIT_NGINX} \
         ${UNIT_CLOUDFLARED} >/dev/null 2>&1 || true
     with_progress_tty "启动服务" \
@@ -19586,15 +19626,24 @@ cmd_update_singbox() {
         log "更新完成: sing-box ${CFG_VERSION}，配置已按新版重写，服务运行正常。"
     else
         warn "新版启动失败（服务状态: $(service_state ${UNIT_SINGBOX})），正在恢复旧二进制与旧配置..."
-        install -m 0755 "${TMP_DIR}/sing-box.old" "${BIN_PATH}"
+        # 显式回滚逐项检查：任一步失败不解除 trap 武装，
+        # die 退出时 trap 再试一次恢复；不无条件宣称已恢复。
+        local rb_fail=0
+        install -m 0755 "${TMP_DIR}/sing-box.old" "${BIN_PATH}" \
+            || { warn "恢复旧 sing-box 二进制失败，请手动处理 ${BIN_PATH}。"; rb_fail=1; }
         if [ -n "${old_cfg_bak}" ] && [ -f "${old_cfg_bak}" ]; then
-            mv "${old_cfg_bak}" "${CONFIG_PATH}"
+            mv "${old_cfg_bak}" "${CONFIG_PATH}" \
+                || { warn "恢复旧配置失败，旧配置备份保留在 ${old_cfg_bak}。"; rb_fail=1; }
             chmod 600 "${CONFIG_PATH}" 2>/dev/null || true
             chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" \
                 2>/dev/null || true
         fi
-        restart_service ${UNIT_SINGBOX} || true
-        # 已手动恢复：解除 trap 回滚，避免退出时二次恢复/重启
+        restart_service ${UNIT_SINGBOX} \
+            || { warn "旧版 sing-box 服务重启失败，请手动 systemctl restart singbox-lite 并查看 journalctl -u singbox-lite。"; rb_fail=1; }
+        if [ "${rb_fail}" -ne 0 ]; then
+            die "更新失败且回滚不完整（见上方逐项警告），退出时将再试一次恢复；请手动确认旧二进制、配置与服务状态。"
+        fi
+        # 已确认恢复：解除 trap 回滚，避免退出时二次恢复/重启
         UPDATE_SINGBOX_SWAP_ARMED=0
         UPDATE_SINGBOX_NEW_CFG=""
         UPDATE_SINGBOX_OLD_CFG_BAK=""
@@ -19625,6 +19674,21 @@ migrate_state() {
     fi
 }
 
+restore_old_script_after_update() {
+    # 恢复旧脚本并确认结果；失败时把旧脚本副本留到持久路径
+    # （TMP_DIR 退出即清理），报告手动恢复命令。成功返回 0。
+    if install -m 0700 "${TMP_DIR}/install.sh.old" "${OPT_DIR}/install.sh"; then
+        return 0
+    fi
+    local keep="${OPT_DIR}/install.sh.old.bak"
+    if cp -a "${TMP_DIR}/install.sh.old" "${keep}" 2>/dev/null; then
+        warn "恢复旧脚本失败，旧脚本副本保留在 ${keep}；手动恢复: install -m 0700 ${keep} ${OPT_DIR}/install.sh"
+    else
+        warn "恢复旧脚本失败且副本保存也失败，旧脚本仅在临时目录 ${TMP_DIR}/install.sh.old（退出即清理）。"
+    fi
+    return 1
+}
+
 cmd_update_script() {
     require_installed
     make_tmp
@@ -19637,9 +19701,12 @@ cmd_update_script() {
     fi
     log "脚本 ${SCRIPT_VERSION} -> ${new_version}（来源 ${SINGBOX_LITE_UPDATE_URL:-${DEFAULT_UPDATE_URL}}）"
     confirm "确认更新脚本本身？（保留状态与配置，失败保留旧脚本）" || return 1
-    cp -a "${OPT_DIR}/install.sh" "${TMP_DIR}/install.sh.old"
-    install -m 0700 "${TMP_DIR}/install.sh.new" "${OPT_DIR}/install.sh"
-    ln -sfn "${OPT_DIR}/install.sh" "${SHORTCUT_PATH}"
+    cp -a "${OPT_DIR}/install.sh" "${TMP_DIR}/install.sh.old" \
+        || die "备份旧脚本失败，未更新，保留旧版 ${SCRIPT_VERSION}。"
+    install -m 0700 "${TMP_DIR}/install.sh.new" "${OPT_DIR}/install.sh" \
+        || die "安装新脚本失败，旧脚本备份在 ${TMP_DIR}/install.sh.old（临时目录退出即清理，请立即手动恢复或重跑更新）。"
+    ln -sfn "${OPT_DIR}/install.sh" "${SHORTCUT_PATH}" \
+        || warn "快捷命令 ${SHORTCUT_PATH} 更新失败，请手动确认。"
     if bash "${OPT_DIR}/install.sh" --help >/dev/null 2>&1; then
         # 迁移由新脚本子进程执行（不取运行锁：父进程正持有，
         # 子进程只读写状态文件）；失败恢复旧脚本。
@@ -19650,12 +19717,14 @@ cmd_update_script() {
                 "$(script_repair_since_of "${TMP_DIR}/install.sh.new")"
         else
             warn "新脚本状态迁移失败，正在恢复旧脚本..."
-            install -m 0700 "${TMP_DIR}/install.sh.old" "${OPT_DIR}/install.sh"
+            restore_old_script_after_update \
+                || die "脚本更新失败（状态迁移未完成）且旧脚本恢复失败（见上），请按上方路径手动恢复。"
             die "脚本更新失败（状态迁移未完成），已恢复旧版 ${SCRIPT_VERSION}。"
         fi
     else
         warn "新脚本自检失败，正在恢复旧脚本..."
-        install -m 0700 "${TMP_DIR}/install.sh.old" "${OPT_DIR}/install.sh"
+        restore_old_script_after_update \
+            || die "脚本更新失败且旧脚本恢复失败（见上），请按上方路径手动恢复。"
         die "脚本更新失败，已恢复旧版 ${SCRIPT_VERSION}。"
     fi
 }
@@ -19779,8 +19848,21 @@ cmd_update_acme() {
     if [ "${install_rc}" -ne 0 ] || [ "${new_version}" != "${latest}" ]; then
         if [ -n "${backup}" ]; then
             warn "acme.sh 更新失败，正在恢复旧版 ${current}..."
-            rm -rf "${ACME_HOME}"
-            cp -a "${backup}" "${ACME_HOME}"
+            # rm/cp 逐项检查：恢复失败把备份留到持久路径
+            # （TMP_DIR 退出即清理），不假报证书注册未动。
+            local acme_rb_fail=0
+            rm -rf "${ACME_HOME}" || acme_rb_fail=1
+            if [ "${acme_rb_fail}" -eq 0 ]; then
+                cp -a "${backup}" "${ACME_HOME}" || acme_rb_fail=1
+            fi
+            if [ "${acme_rb_fail}" -ne 0 ]; then
+                local keep="${ACME_HOME}.bak"
+                [ -e "${keep}" ] && keep="${ACME_HOME}.bak.$(date +%Y%m%d%H%M%S)"
+                if cp -a "${backup}" "${keep}" 2>/dev/null; then
+                    die "acme.sh 更新失败且旧版恢复失败，账户与证书注册备份保留在 ${keep}；手动恢复: rm -rf ${ACME_HOME} && mv ${keep} ${ACME_HOME}"
+                fi
+                die "acme.sh 更新失败且旧版恢复失败，备份仅在临时目录 ${backup}（退出即清理），请立即手动保存。"
+            fi
             chmod 700 "${ACME_HOME}" 2>/dev/null || true
         fi
         die "acme.sh 更新失败，已保留/恢复旧版 ${current:-未安装}，证书注册未动。"
@@ -20342,12 +20424,18 @@ refresh_config_for_public_ips() {
     if [ "$(unit_state is-active ${UNIT_SINGBOX} inactive)" = "active" ]; then
         if ! restart_service ${UNIT_SINGBOX}; then
             warn "DDNS: 新配置重启 sing-box 失败，恢复旧配置并重启。"
-            # bak 与目标同目录，mv 原子恢复（cp 中断会损坏配置）
-            mv "${bak}" "${CONFIG_PATH}" 2>/dev/null || true
+            # bak 与目标同目录，mv 原子恢复（cp 中断会损坏配置）；
+            # 恢复逐项检查，失败明示不完整、备份不删。
+            local rb_fail=0
+            mv "${bak}" "${CONFIG_PATH}" 2>/dev/null \
+                || { warn "DDNS: 恢复旧配置失败，旧配置备份保留在 ${bak}，磁盘上仍是新配置。"; rb_fail=1; }
             chmod 600 "${CONFIG_PATH}" 2>/dev/null || true
             chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" \
                 2>/dev/null || true
-            restart_service ${UNIT_SINGBOX} >/dev/null 2>&1 || true
+            restart_service ${UNIT_SINGBOX} >/dev/null 2>&1 \
+                || { warn "DDNS: 恢复后重启 sing-box 失败，服务可能停摆，请手动 systemctl restart singbox-lite。"; rb_fail=1; }
+            [ "${rb_fail}" -ne 0 ] \
+                && warn "DDNS: 配置恢复不完整（见上方逐项警告），请手动确认配置与服务状态。"
             return 1
         fi
     fi
