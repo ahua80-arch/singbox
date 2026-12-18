@@ -41,7 +41,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="3.0.2"
+SCRIPT_VERSION="3.0.3"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -19703,8 +19703,14 @@ cmd_update_script() {
     confirm "确认更新脚本本身？（保留状态与配置，失败保留旧脚本）" || return 1
     cp -a "${OPT_DIR}/install.sh" "${TMP_DIR}/install.sh.old" \
         || die "备份旧脚本失败，未更新，保留旧版 ${SCRIPT_VERSION}。"
-    install -m 0700 "${TMP_DIR}/install.sh.new" "${OPT_DIR}/install.sh" \
-        || die "安装新脚本失败，旧脚本备份在 ${TMP_DIR}/install.sh.old（临时目录退出即清理，请立即手动恢复或重跑更新）。"
+    if ! install -m 0700 "${TMP_DIR}/install.sh.new" "${OPT_DIR}/install.sh"; then
+        # install 可能已部分覆盖目标文件：立即恢复旧脚本并确认，
+        # 恢复也失败时旧副本留持久路径（TMP_DIR 退出即清理）。
+        warn "安装新脚本失败，正在恢复旧脚本..."
+        restore_old_script_after_update \
+            || die "安装新脚本失败且旧脚本恢复失败（见上），请按上方路径手动恢复。"
+        die "安装新脚本失败，已恢复旧版 ${SCRIPT_VERSION}。"
+    fi
     ln -sfn "${OPT_DIR}/install.sh" "${SHORTCUT_PATH}" \
         || warn "快捷命令 ${SHORTCUT_PATH} 更新失败，请手动确认。"
     if bash "${OPT_DIR}/install.sh" --help >/dev/null 2>&1; then
