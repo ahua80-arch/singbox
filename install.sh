@@ -41,7 +41,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="3.0.0"
+SCRIPT_VERSION="3.0.1"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -2182,6 +2182,956 @@ port_free_error() {
 check_port_free() {
     local err
     err="$(port_free_error "$1" "$2" "$3")" || die "${err}"
+}
+
+# ---------- 端口劫持规则检测与清理（v3.0.1） ----------
+# 旧 Docker 等残留的 DNAT/REDIRECT 规则会把脚本端口的流量
+# 转发到已不存在的容器：ss 看监听一切正常，节点却不通（真实
+# 事故：残留 DNAT 劫持 80/443，Reality 不通、AnyTLS 高位
+# 端口正常）。原则：用了脚本就是脚本接管节点端口——残留规则
+# 自动清理，指向活服务的规则才询问。doctor 只报告，repair
+# 与 install 清理。规则文本一律按 token 解析后以 argv 传给
+# iptables/nft，绝不 eval；解析不了的规则按活冲突报告、不删。
+HIJACK_SEP=$'\037'
+HIJACK_RECORDS=()
+HIJACK_DOCKER_RULES=()
+HIJACK_DOCKER_CHAINS=()
+HIJACK_SCAN_STATUS="ok"
+HIJACK_UNREADABLE=""
+HIJACK_PORTS=""
+HIJACK_LIVE_APPROVED=0
+HIJACK_GATE_SIG=""
+RULE_TOKENS=()
+
+hijack_script_ports() {
+    # 输出脚本当前对外端口清单（每行 port/proto，去重）：按已
+    # 启用功能取，安装时 camo 恒启用故含 80。内部端口不查：
+    # 外部 DNAT 劫持不到 127.0.0.1 内部入站。
+    local out="" p
+    feature_enabled camo && out="${out} ${HTTP_PORT}/tcp"
+    needs_nginx && out="${out} ${CFG_PORT}/tcp"
+    feature_enabled hy2 && out="${out} ${CFG_PORT}/udp"
+    feature_enabled anytls && [ -n "${CFG_ANYTLS_PORT:-}" ] \
+        && out="${out} ${CFG_ANYTLS_PORT}/tcp"
+    feature_enabled cdn && [ -n "${CFG_CDN_ORIGIN_PORT:-}" ] \
+        && out="${out} ${CFG_CDN_ORIGIN_PORT}/tcp"
+    if feature_enabled ss2022 && [ -n "${CFG_SS_PORT:-}" ]; then
+        out="${out} ${CFG_SS_PORT}/tcp ${CFG_SS_PORT}/udp"
+    fi
+    local seen=" "
+    for p in ${out}; do
+        case "${seen}" in *" ${p} "*) continue ;; esac
+        seen="${seen}${p} "
+        printf '%s\n' "${p}"
+    done
+}
+
+hijack_dport_hit() {
+    # $1 规则协议 tcp|udp|all, $2 dport 规格（单端口/范围
+    # lo:hi 或 lo-hi/逗号列表/空=全部端口）。命中脚本端口时
+    # 输出 port/proto 并返回 0。
+    local proto="$1" spec="$2" entry port eproto lo hi part hits=""
+    while IFS= read -r entry; do
+        [ -n "${entry}" ] || continue
+        port="${entry%%/*}"; eproto="${entry##*/}"
+        [ "${proto}" = "all" ] || [ "${proto}" = "${eproto}" ] || continue
+        if [ -z "${spec}" ]; then
+            hits="${hits:+${hits} }${entry}"; continue
+        fi
+        local IFS=','
+        for part in ${spec}; do
+            case "${part}" in
+                *:*)
+                    lo="${part%%:*}"; hi="${part##*:}" ;;
+                *-*)
+                    lo="${part%%-*}"; hi="${part##*-}" ;;
+                *)
+                    lo="${part}"; hi="${part}" ;;
+            esac
+            case "${lo}" in ''|*[!0-9]*) continue ;; esac
+            case "${hi}" in ''|*[!0-9]*) continue ;; esac
+            lo="$(normalize_port "${lo}")"; hi="$(normalize_port "${hi}")"
+            if [ "${port}" -ge "${lo}" ] && [ "${port}" -le "${hi}" ]; then
+                hits="${hits:+${hits} }${entry}"; break
+            fi
+        done
+        unset IFS
+    done <<EOF_HP
+${HIJACK_PORTS}
+EOF_HP
+    [ -n "${hits}" ] || return 1
+    printf '%s' "${hits}"
+}
+
+tokenize_rule() {
+    # $1 规则行 -> RULE_TOKENS 数组。处理单/双引号与反斜杠
+    # 转义；未闭合引号/控制字符返回 1。只分词不求值，含
+    # $()/反引号/分号的 token 原样保留为普通参数。
+    RULE_TOKENS=()
+    local line="$1" i c cur="" quote="" has=0
+    case "${line}" in *[$'\001'-$'\010'$'\013'-$'\037'$'\177']*) return 1 ;; esac
+    for ((i = 0; i < ${#line}; i++)); do
+        c="${line:i:1}"
+        if [ -n "${quote}" ]; then
+            if [ "${c}" = "${quote}" ]; then
+                quote=""
+            elif [ "${c}" = '\' ] && [ "${quote}" = '"' ]; then
+                i=$((i + 1)); [ "${i}" -lt "${#line}" ] || return 1
+                cur+="${line:i:1}"
+            else
+                cur+="${c}"
+            fi
+            has=1
+        elif [ "${c}" = '"' ] || [ "${c}" = "'" ]; then
+            quote="${c}"; has=1
+        elif [ "${c}" = '\' ]; then
+            i=$((i + 1)); [ "${i}" -lt "${#line}" ] || return 1
+            cur+="${line:i:1}"; has=1
+        elif [ "${c}" = ' ' ] || [ "${c}" = $'\t' ]; then
+            if [ "${has}" -eq 1 ]; then
+                RULE_TOKENS+=("${cur}"); cur=""; has=0
+            fi
+        else
+            cur+="${c}"; has=1
+        fi
+    done
+    [ -z "${quote}" ] || return 1
+    [ "${has}" -eq 1 ] && RULE_TOKENS+=("${cur}")
+    [ "${#RULE_TOKENS[@]}" -gt 0 ]
+}
+
+hijack_iface_exists() {
+    # 0 存在 / 1 不存在 / 2 无法判断（无 ip 命令）
+    command -v ip >/dev/null 2>&1 || return 2
+    ip link show dev "$1" >/dev/null 2>&1
+}
+
+hijack_docker_bridges() {
+    # 0 有 docker 网桥 / 1 无 / 2 无法判断
+    command -v ip >/dev/null 2>&1 || return 2
+    local out
+    out="$(ip -o link show 2>/dev/null)" || return 2
+    printf '%s' "${out}" | grep -Eq ': (docker0|br-[0-9a-f]+)[@:]'
+}
+
+hijack_docker_absent() {
+    # Docker 整体不存在：无网桥，且（无 docker 二进制或服务
+    # 未运行）。拿不准（无 ip/有网桥/服务在跑）返回 1 保守。
+    local br=0
+    hijack_docker_bridges || br=$?
+    [ "${br}" -eq 1 ] || return 1
+    command -v docker >/dev/null 2>&1 || return 0
+    if command -v systemctl >/dev/null 2>&1; then
+        [ "$(service_state docker.service)" != "active" ]
+        return $?
+    fi
+    return 1
+}
+
+hijack_listener() {
+    # $1 proto $2 port：0 有监听 / 1 无 / 2 无法判断（无 ss）
+    command -v ss >/dev/null 2>&1 || return 2
+    if [ "$1" = "udp" ]; then
+        udp_port_in_use "$2"
+    else
+        port_in_use "$2"
+    fi
+}
+
+hijack_target_local() {
+    # $1 IP：0 本机地址（含回环）/ 1 非本机 / 2 无法判断
+    case "$1" in 127.*|::1) return 0 ;; esac
+    command -v ip >/dev/null 2>&1 || return 2
+    local out
+    out="$(ip -o addr show 2>/dev/null)" || return 2
+    printf '%s' "${out}" | grep -Fq " $1/"
+}
+
+hijack_classify() {
+    # $1 链名 $2 kind(DNAT|REDIRECT) $3 目标IP(可空) $4 目标端口
+    # $5 协议 $6 入接口(可空) $7 入接口是否取反(0/1)
+    # 输出 stale|live + 原因（空格分隔，原因不含空格）。
+    # 保守原则：证据确凿是残留才判 stale，拿不准判 live。
+    local chain="$1" kind="$2" tip="$3" tport="$4" proto="$5" \
+        iface="$6" neg="$7" rc=0
+    if [ -n "${iface}" ] && [ "${neg}" != "1" ]; then
+        hijack_iface_exists "${iface}" || rc=$?
+        if [ "${rc}" -eq 1 ]; then
+            printf 'stale 入接口%s不存在' "${iface}"; return 0
+        fi
+    fi
+    case "${chain}" in
+        DOCKER|DOCKER-*)
+            if hijack_docker_absent; then
+                printf 'stale Docker已不存在的残留规则'; return 0
+            fi
+            ;;
+    esac
+    # Docker 生成的规则带网桥接口条件（! -i br-* 等），Docker
+    # 已不存在时即残留，不看目标网段（172.16/12 也可能是有意
+    # 转发到局域网主机，不能凭网段判死）。
+    case "${iface}" in
+        docker0|br-[0-9a-f]*)
+            if hijack_docker_absent; then
+                printf 'stale Docker已不存在的残留规则'; return 0
+            fi
+            ;;
+    esac
+    if [ "${kind}" = "REDIRECT" ]; then
+        case "${tport}" in ''|*[!0-9]*)
+            printf 'live 重定向目标无法解析'; return 0 ;;
+        esac
+        rc=0; hijack_listener "${proto}" "${tport}" || rc=$?
+        if [ "${rc}" -eq 1 ]; then
+            printf 'stale 重定向目标端口无监听'; return 0
+        fi
+        printf 'live 重定向目标可能在用'; return 0
+    fi
+    # DNAT 到本机地址但目标端口无监听：流量被转进黑洞，残留。
+    rc=0; hijack_target_local "${tip}" || rc=$?
+    if [ "${rc}" -eq 0 ] && [ -n "${tport}" ]; then
+        local lrc=0
+        hijack_listener "${proto}" "${tport}" || lrc=$?
+        if [ "${lrc}" -eq 1 ]; then
+            printf 'stale 目标为本机且端口无监听'; return 0
+        fi
+    fi
+    printf 'live 目标可能还活着'
+}
+
+hijack_add_record() {
+    # $1 backend $2 位置 $3 命中port/proto $4 目标描述
+    # $5 class $6 原因 $7 删除载荷 $8 链内序号
+    HIJACK_RECORDS+=("$1${HIJACK_SEP}$2${HIJACK_SEP}$3${HIJACK_SEP}$4${HIJACK_SEP}$5${HIJACK_SEP}$6${HIJACK_SEP}$7${HIJACK_SEP}$8")
+}
+
+hijack_scan_iptables() {
+    # $1 backend(ipt4|ipt6) $2 命令(iptables|ip6tables)
+    # 返回 0 已扫 / 3 无此工具 / 4 读不了
+    local backend="$1" cmd="$2"
+    command -v "${cmd}" >/dev/null 2>&1 || return 3
+    local out
+    out="$("${cmd}" -t nat -S 2>/dev/null)" || return 4
+    # 只查 PREROUTING 可达链上的规则：OUTPUT 独占链的 DNAT
+    # 只影响本机外连、不劫持入站节点流量，不报不删。
+    local -A reachable=([PREROUTING]=1)
+    local edges="" eline echain etarget changed=1 e
+    while IFS= read -r eline; do
+        case "${eline}" in '-A '*) ;; *) continue ;; esac
+        echain="${eline#-A }"; echain="${echain%% *}"
+        if [[ "${eline}" =~ [[:space:]]-j[[:space:]]([A-Za-z0-9_-]+) ]]; then
+            edges="${edges} ${echain}>${BASH_REMATCH[1]}"
+        fi
+    done <<EOF_HE
+${out}
+EOF_HE
+    while [ "${changed}" -eq 1 ]; do
+        changed=0
+        for e in ${edges}; do
+            if [ -n "${reachable[${e%%>*}]:-}" ] \
+                && [ -z "${reachable[${e##*>}]:-}" ]; then
+                reachable[${e##*>}]=1; changed=1
+            fi
+        done
+    done
+    local -A chain_idx=()
+    local line chain idx
+    while IFS= read -r line; do
+        case "${line}" in '-A '*) ;; *) continue ;; esac
+        chain="${line#-A }"; chain="${chain%% *}"
+        idx=$(( ${chain_idx[${chain}]:-0} + 1 ))
+        chain_idx[${chain}]="${idx}"
+        [ -n "${reachable[${chain}]:-}" ] || continue
+        case "${line}" in
+            *' -j DNAT'*|*' -j REDIRECT'*) ;;
+            *) continue ;;
+        esac
+        if ! tokenize_rule "${line}"; then
+            hijack_add_record "${backend}" "nat/${chain}" "未知" \
+                "无法解析的规则" "live" "规则无法解析需手动处理" \
+                "UNPARSEABLE" "${idx}"
+            continue
+        fi
+        local proto="all" dport="" kind="" dest="" tports="" \
+            iface="" iface_neg=0 i tok neg=0
+        for ((i = 0; i < ${#RULE_TOKENS[@]}; i++)); do
+            tok="${RULE_TOKENS[i]}"
+            case "${tok}" in
+                '!')
+                    neg=1 ;;
+                -p|--protocol)
+                    proto="${RULE_TOKENS[i + 1]:-all}"; neg=0 ;;
+                --dport|--destination-port)
+                    dport="${RULE_TOKENS[i + 1]:-}"; neg=0 ;;
+                --dports)
+                    dport="${RULE_TOKENS[i + 1]:-}"; neg=0 ;;
+                -i|--in-interface)
+                    iface="${RULE_TOKENS[i + 1]:-}"; iface_neg="${neg}"; neg=0 ;;
+                -j|--jump)
+                    kind="${RULE_TOKENS[i + 1]:-}"; neg=0 ;;
+                --to-destination)
+                    dest="${RULE_TOKENS[i + 1]:-}"; neg=0 ;;
+                --to-ports)
+                    tports="${RULE_TOKENS[i + 1]:-}"; neg=0 ;;
+                *)
+                    neg=0 ;;
+            esac
+        done
+        case "${kind}" in DNAT|REDIRECT) ;; *) continue ;; esac
+        case "${proto}" in
+            tcp|udp) ;;
+            all|0) proto="all" ;;
+            *) continue ;;
+        esac
+        local hit
+        hit="$(hijack_dport_hit "${proto}" "${dport}")" || continue
+        local tip="" tport="" tdesc=""
+        if [ "${kind}" = "REDIRECT" ]; then
+            tport="${tports%%-*}"
+            tdesc="本机:${tports}"
+        else
+            tdesc="${dest}"
+            case "${dest}" in
+                '['*']'*)
+                    tip="${dest#\[}"; tip="${tip%%\]*}"
+                    tport="${dest##*\]:}"
+                    [ "${tport}" = "${dest}" ] && tport=""
+                    ;;
+                *:*)
+                    tip="${dest%:*}"; tport="${dest##*:}"
+                    case "${tip}" in *-*) tip="${tip%%-*}" ;; esac
+                    case "${tport}" in *-*) tport="${tport%%-*}" ;; esac
+                    ;;
+                *)
+                    tip="${dest%%-*}" ;;
+            esac
+            case "${tport}" in ''|*[!0-9]*) tport="" ;; esac
+        fi
+        local cls reason
+        read -r cls reason <<EOF_HC
+$(hijack_classify "${chain}" "${kind}" "${tip}" "${tport}" \
+    "${hit##*/}" "${iface}" "${iface_neg}")
+EOF_HC
+        hijack_add_record "${backend}" "nat/${chain}" "${hit}" \
+            "${tdesc}" "${cls}" "${reason}" "${line}" "${idx}"
+    done <<EOF_HS
+${out}
+EOF_HS
+    return 0
+}
+
+hijack_scan_docker_residue() {
+    # Docker 整体不存在时，登记全部 Docker iptables 规则与链
+    # （四表、v4/v6），供清理器连带清掉。Docker 还在则不登记。
+    hijack_docker_absent || return 0
+    local backend cmd table out line chain idx
+    for backend in ipt4 ipt6; do
+        cmd="iptables"; [ "${backend}" = "ipt6" ] && cmd="ip6tables"
+        command -v "${cmd}" >/dev/null 2>&1 || continue
+        for table in raw mangle nat filter; do
+            out="$("${cmd}" -t "${table}" -S 2>/dev/null)" || continue
+            local -A chain_idx=()
+            while IFS= read -r line; do
+                case "${line}" in
+                    '-N DOCKER'*)
+                        chain="${line#-N }"; chain="${chain%% *}"
+                        HIJACK_DOCKER_CHAINS+=("${backend}${HIJACK_SEP}${table}${HIJACK_SEP}${chain}")
+                        ;;
+                    '-A '*)
+                        chain="${line#-A }"; chain="${chain%% *}"
+                        idx=$(( ${chain_idx[${chain}]:-0} + 1 ))
+                        chain_idx[${chain}]="${idx}"
+                        case "${line}" in
+                            '-A DOCKER '*|'-A DOCKER-'*|\
+                            *' -j DOCKER '*|*' -j DOCKER'|*' -j DOCKER-'*|\
+                            *' br-'[0-9a-f]*|*' docker0'*|\
+                            *' -s 172.1'[6-9].*'-j MASQUERADE'*|\
+                            *' -s 172.2'[0-9].*'-j MASQUERADE'*|\
+                            *' -s 172.3'[01].*'-j MASQUERADE'*)
+                                HIJACK_DOCKER_RULES+=("${backend}${HIJACK_SEP}${table}${HIJACK_SEP}${idx}${HIJACK_SEP}${line}")
+                                ;;
+                        esac
+                        ;;
+                esac
+            done <<EOF_HD
+${out}
+EOF_HD
+        done
+    done
+    return 0
+}
+
+hijack_scan_nft() {
+    # nft 原生规则集。iptables-nft 后端下 ip/ip6 的标准表与
+    # iptables 视图重复，对应 iptables 命令存在时跳过防双删；
+    # inet 与非标准表名（如 firewalld）照常查。
+    command -v nft >/dev/null 2>&1 || return 3
+    local out
+    out="$(nft -a list ruleset 2>/dev/null)" || return 4
+    local line family="" table="" chain="" trimmed hook=""
+    while IFS= read -r line; do
+        trimmed="${line#"${line%%[![:space:]]*}"}"
+        case "${trimmed}" in
+            'table '*)
+                local _t
+                read -r _t family table _t <<EOF_HT
+${trimmed}
+EOF_HT
+                chain=""; hook=""
+                continue
+                ;;
+            'chain '*)
+                chain="${trimmed#chain }"; chain="${chain%% *}"
+                chain="${chain%\{}"
+                hook=""
+                continue
+                ;;
+            'type nat hook '*)
+                hook="${trimmed#type nat hook }"; hook="${hook%% *}"
+                continue
+                ;;
+            '}')
+                continue
+                ;;
+        esac
+        [ -n "${family}" ] && [ -n "${chain}" ] || continue
+        [ "${hook}" != "output" ] || continue
+        case "${family}" in
+            ip)
+                case "${table}" in
+                    nat|filter|raw|mangle|security)
+                        command -v iptables >/dev/null 2>&1 && continue
+                        ;;
+                esac
+                ;;
+            ip6)
+                case "${table}" in
+                    nat|filter|raw|mangle|security)
+                        command -v ip6tables >/dev/null 2>&1 && continue
+                        ;;
+                esac
+                ;;
+        esac
+        case "${trimmed}" in
+            *' dnat '*|*' redirect '*) ;;
+            *) continue ;;
+        esac
+        local kind="DNAT"
+        case "${trimmed}" in *' redirect '*) kind="REDIRECT" ;; esac
+        local proto="all" dport=""
+        if [[ "${trimmed}" =~ (tcp|udp)[[:space:]]+dport[[:space:]]+(\{[^\}]*\}|[0-9]+(-[0-9]+)?) ]]; then
+            proto="${BASH_REMATCH[1]}"
+            dport="${BASH_REMATCH[2]}"
+            dport="${dport//[\{\} ]/}"
+        fi
+        local hit
+        hit="$(hijack_dport_hit "${proto}" "${dport}")" || continue
+        local handle=""
+        if [[ "${trimmed}" =~ \#[[:space:]]handle[[:space:]]([0-9]+) ]]; then
+            handle="${BASH_REMATCH[1]}"
+        fi
+        local target="" tip="" tport=""
+        if [ "${kind}" = "REDIRECT" ]; then
+            if [[ "${trimmed}" =~ redirect[[:space:]]+to[[:space:]]+:?([0-9]+) ]]; then
+                tport="${BASH_REMATCH[1]}"; target="本机:${tport}"
+            fi
+        elif [[ "${trimmed}" =~ dnat[[:space:]]+(ip6?[[:space:]]+)?to[[:space:]]+(\[[0-9a-fA-F:]+\]|[0-9.]+)(:([0-9]+))? ]]; then
+            tip="${BASH_REMATCH[2]}"; tport="${BASH_REMATCH[4]:-}"
+            tip="${tip#\[}"; tip="${tip%\]}"
+            target="${tip}${tport:+:${tport}}"
+        fi
+        local iface="" iface_neg=0
+        if [[ "${trimmed}" =~ iifname[[:space:]]+(!=)?[[:space:]]*\"?([A-Za-z0-9_.-]+)\"? ]]; then
+            [ -n "${BASH_REMATCH[1]:-}" ] && iface_neg=1
+            iface="${BASH_REMATCH[2]}"
+        fi
+        local cls reason
+        read -r cls reason <<EOF_HC2
+$(hijack_classify "${chain}" "${kind}" "${tip}" "${tport}" \
+    "${hit##*/}" "${iface}" "${iface_neg}")
+EOF_HC2
+        local payload="${family}|${table}|${chain}|${handle}|${trimmed}"
+        [ -n "${handle}" ] || { cls="live"; reason="规则无handle需手动处理"; }
+        hijack_add_record "nft" "${family}/${table}/${chain}" \
+            "${hit}" "${target:-未知}" "${cls}" "${reason}" \
+            "${payload}" "0"
+    done <<EOF_HN
+${out}
+EOF_HN
+    return 0
+}
+
+hijack_scan() {
+    HIJACK_RECORDS=()
+    HIJACK_DOCKER_RULES=()
+    HIJACK_DOCKER_CHAINS=()
+    HIJACK_UNREADABLE=""
+    HIJACK_PORTS="$(hijack_script_ports)"
+    local tools=0 rc=0
+    hijack_scan_iptables ipt4 iptables || rc=$?
+    case "${rc}" in
+        0) tools=1 ;;
+        4) tools=1; HIJACK_UNREADABLE="${HIJACK_UNREADABLE} iptables" ;;
+    esac
+    rc=0
+    hijack_scan_iptables ipt6 ip6tables || rc=$?
+    case "${rc}" in
+        0) tools=1 ;;
+        4) tools=1; HIJACK_UNREADABLE="${HIJACK_UNREADABLE} ip6tables" ;;
+    esac
+    rc=0
+    hijack_scan_nft || rc=$?
+    case "${rc}" in
+        0) tools=1 ;;
+        4) tools=1; HIJACK_UNREADABLE="${HIJACK_UNREADABLE} nft" ;;
+    esac
+    hijack_scan_docker_residue
+    if [ "${tools}" -eq 0 ]; then
+        HIJACK_SCAN_STATUS="notools"
+    elif [ -n "${HIJACK_UNREADABLE}" ]; then
+        HIJACK_SCAN_STATUS="unreadable"
+    else
+        HIJACK_SCAN_STATUS="ok"
+    fi
+    return 0
+}
+
+hijack_count() {
+    # $1 class 过滤（stale|live|all）
+    local n=0 rec cls
+    for rec in "${HIJACK_RECORDS[@]}"; do
+        cls="$(printf '%s' "${rec}" | cut -d"${HIJACK_SEP}" -f5)"
+        [ "$1" = "all" ] || [ "${cls}" = "$1" ] || continue
+        n=$((n + 1))
+    done
+    printf '%s' "${n}"
+}
+
+hijack_print_records() {
+    # $1 class 过滤；逐条打印（不含删除载荷原文中的敏感信息，
+    # 规则本身无凭据）。
+    local rec backend pos hit target cls reason
+    for rec in "${HIJACK_RECORDS[@]}"; do
+        IFS="${HIJACK_SEP}" read -r backend pos hit target cls reason _rest \
+            <<< "${rec}"
+        [ "$1" = "all" ] || [ "${cls}" = "$1" ] || continue
+        if [ "${cls}" = "stale" ]; then
+            printf '  - [%s %s] %s 被转发到 %s（残留：%s）\n' \
+                "${backend}" "${pos}" "${hit}" "${target}" "${reason}"
+        else
+            printf '  - [%s %s] %s 被转发到 %s（活冲突：%s）\n' \
+                "${backend}" "${pos}" "${hit}" "${target}" "${reason}"
+        fi
+    done
+}
+
+hijack_ipt_cmd() {
+    [ "$1" = "ipt6" ] && printf 'ip6tables' || printf 'iptables'
+}
+
+hijack_delete_record() {
+    # $1 记录。按精确规格删一条。
+    local backend pos hit target cls reason payload idx
+    IFS="${HIJACK_SEP}" read -r backend pos hit target cls reason payload idx \
+        <<< "$1"
+    [ "${payload}" != "UNPARSEABLE" ] || return 1
+    if [ "${backend}" = "nft" ]; then
+        local fam tbl ch handle _raw
+        IFS='|' read -r fam tbl ch handle _raw <<< "${payload}"
+        case "${handle}" in ''|*[!0-9]*) return 1 ;; esac
+        case "${fam}" in ip|ip6|inet) ;; *) return 1 ;; esac
+        case "${tbl}" in ''|*[!A-Za-z0-9_-]*) return 1 ;; esac
+        case "${ch}" in ''|*[!A-Za-z0-9_-]*) return 1 ;; esac
+        nft delete rule "${fam}" "${tbl}" "${ch}" handle "${handle}" \
+            >/dev/null 2>&1
+        return $?
+    fi
+    tokenize_rule "${payload}" || return 1
+    [ "${RULE_TOKENS[0]:-}" = "-A" ] || return 1
+    RULE_TOKENS[0]="-D"
+    "$(hijack_ipt_cmd "${backend}")" -t nat "${RULE_TOKENS[@]}" \
+        >/dev/null 2>&1
+}
+
+hijack_restore_record() {
+    # $1 记录。把已删规则加回（iptables 按原链内序号插入；
+    # nft 追加到链尾，顺序可能变化）。
+    local backend pos hit target cls reason payload idx
+    IFS="${HIJACK_SEP}" read -r backend pos hit target cls reason payload idx \
+        <<< "$1"
+    [ "${payload}" != "UNPARSEABLE" ] || return 1
+    if [ "${backend}" = "nft" ]; then
+        local fam tbl ch handle raw
+        IFS='|' read -r fam tbl ch handle raw <<< "${payload}"
+        raw="${raw% # handle *}"
+        tokenize_rule "${raw}" || return 1
+        nft add rule "${fam}" "${tbl}" "${ch}" "${RULE_TOKENS[@]}" \
+            >/dev/null 2>&1
+        return $?
+    fi
+    tokenize_rule "${payload}" || return 1
+    [ "${RULE_TOKENS[0]:-}" = "-A" ] || return 1
+    local chain="${RULE_TOKENS[1]:-}"
+    case "${idx}" in ''|*[!0-9]*|0) idx=1 ;; esac
+    "$(hijack_ipt_cmd "${backend}")" -t nat -I "${chain}" "${idx}" \
+        "${RULE_TOKENS[@]:2}" >/dev/null 2>&1
+}
+
+hijack_rules_file() {
+    # $1 backend -> 持久化文件路径
+    case "$1" in
+        ipt4) printf '%s/etc/iptables/rules.v4' "${PREFIX}" ;;
+        ipt6) printf '%s/etc/iptables/rules.v6' "${PREFIX}" ;;
+        nft) printf '%s/etc/nftables.conf' "${PREFIX}" ;;
+    esac
+}
+
+hijack_filter_rules_content() {
+    # $1 输入文件 $2 输出文件 $3 backend。删掉与已删规则对应
+    # 的行；Docker 已不存在时连带删 Docker 残留行。其余行
+    # 原样保留。已删规则行清单从全局 HIJACK_DELETED_LINES 读
+    # （每行 backend<TAB>原文）。
+    local in="$1" out="$2" backend="$3" line trimmed dline dback drop
+    local docker_gone=0
+    hijack_docker_absent && docker_gone=1
+    : > "${out}" || return 1
+    while IFS= read -r line || [ -n "${line}" ]; do
+        trimmed="${line#"${line%%[![:space:]]*}"}"
+        trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+        drop=0
+        while IFS=$'\t' read -r dback dline; do
+            [ "${dback}" = "${backend}" ] || continue
+            if [ "${trimmed}" = "${dline}" ]; then drop=1; break; fi
+        done <<EOF_HF
+${HIJACK_DELETED_LINES:-}
+EOF_HF
+        if [ "${drop}" -eq 0 ] && [ "${docker_gone}" -eq 1 ] \
+            && [ "${backend}" != "nft" ]; then
+            case "${trimmed}" in
+                ':DOCKER '*|':DOCKER-'*' '*|'-A DOCKER '*|'-A DOCKER-'*' '*)
+                    drop=1 ;;
+                *' -j DOCKER '*|*' -j DOCKER-'*|*' -j DOCKER')
+                    drop=1 ;;
+                *' -i br-'[0-9a-f]*|*' ! -i br-'[0-9a-f]*|\
+                *' -o br-'[0-9a-f]*|*' -i docker0 '*|*' -o docker0 '*)
+                    drop=1 ;;
+                *' -s 172.1'[6-9].*'-j MASQUERADE'*|\
+                *' -s 172.2'[0-9].*'-j MASQUERADE'*|\
+                *' -s 172.3'[01].*'-j MASQUERADE'*)
+                    drop=1 ;;
+            esac
+        fi
+        [ "${drop}" -eq 1 ] || printf '%s\n' "${line}" >> "${out}"
+    done < "${in}"
+    return 0
+}
+
+hijack_clean_inner() {
+    # $1 是否连活冲突一起删（1/0）。删残留（+已批准的活规则）
+    # 与 Docker 残留，同步持久化文件。任一步失败：恢复已删
+    # 规则并返回 1，如实报告不完整。
+    local include_live="$1"
+    local -a todo=() deleted=()
+    local rec cls
+    for rec in "${HIJACK_RECORDS[@]}"; do
+        cls="$(printf '%s' "${rec}" | cut -d"${HIJACK_SEP}" -f5)"
+        if [ "${cls}" = "stale" ] || [ "${include_live}" = "1" ]; then
+            todo+=("${rec}")
+        fi
+    done
+    local docker_residue=0
+    if [ "${#HIJACK_DOCKER_RULES[@]}" -gt 0 ] \
+        || [ "${#HIJACK_DOCKER_CHAINS[@]}" -gt 0 ]; then
+        docker_residue=1
+    fi
+    if [ "${#todo[@]}" -eq 0 ] && [ "${docker_residue}" -eq 0 ]; then
+        return 0
+    fi
+    # 已删规则原文清单（供持久化文件过滤）
+    HIJACK_DELETED_LINES=""
+    local backend payload
+    for rec in "${todo[@]}"; do
+        backend="$(printf '%s' "${rec}" | cut -d"${HIJACK_SEP}" -f1)"
+        payload="$(printf '%s' "${rec}" | cut -d"${HIJACK_SEP}" -f7)"
+        if [ "${backend}" = "nft" ]; then
+            payload="${payload##*|}"
+            payload="${payload% # handle *}"
+        fi
+        [ "${payload}" = "UNPARSEABLE" ] && continue
+        HIJACK_DELETED_LINES="${HIJACK_DELETED_LINES}${backend}"$'\t'"${payload}"$'\n'
+    done
+    # 先准备持久化文件新内容（同目录临时文件），准备失败不
+    # 动内核规则。
+    local -a persist_files=() persist_tmps=() persist_backups=()
+    local be file tmp backup stamp
+    stamp="$(date +%Y%m%d%H%M%S)"
+    for be in ipt4 ipt6 nft; do
+        file="$(hijack_rules_file "${be}")"
+        [ -f "${file}" ] || continue
+        # 该后端无删除且无 Docker 残留则不动文件
+        local relevant=0
+        case "${HIJACK_DELETED_LINES}" in "${be}"$'\t'*) relevant=1 ;; esac
+        case $'\n'"${HIJACK_DELETED_LINES}" in *$'\n'"${be}"$'\t'*) relevant=1 ;; esac
+        [ "${docker_residue}" -eq 1 ] && [ "${be}" != "nft" ] && relevant=1
+        [ "${relevant}" -eq 1 ] || continue
+        tmp="$(mktemp "$(dirname "${file}")/.rules-hijack.XXXXXX")" || {
+            warn "端口劫持清理中止：无法在 $(dirname "${file}") 建临时文件，未改动任何规则。"
+            return 1
+        }
+        if ! hijack_filter_rules_content "${file}" "${tmp}" "${be}"; then
+            rm -f "${tmp}"
+            warn "端口劫持清理中止：处理 ${file} 失败，未改动任何规则。"
+            return 1
+        fi
+        if cmp -s "${file}" "${tmp}"; then
+            rm -f "${tmp}"; continue
+        fi
+        backup="${file}.bak-${stamp}"
+        [ -e "${backup}" ] && backup="${backup}-$$"
+        persist_files+=("${file}")
+        persist_tmps+=("${tmp}")
+        persist_backups+=("${backup}")
+    done
+    # 删劫持规则（逆序）
+    local i fail=0
+    for ((i = ${#todo[@]} - 1; i >= 0; i--)); do
+        if hijack_delete_record "${todo[i]}"; then
+            deleted+=("${todo[i]}")
+        else
+            fail=1; break
+        fi
+    done
+    # 连带清 Docker 残留（规则逆序删、再删链）
+    local -a deleted_docker_rules=() deleted_docker_chains=()
+    if [ "${fail}" -eq 0 ] && [ "${docker_residue}" -eq 1 ]; then
+        local -A already=()
+        for rec in "${deleted[@]}"; do
+            backend="$(printf '%s' "${rec}" | cut -d"${HIJACK_SEP}" -f1)"
+            payload="$(printf '%s' "${rec}" | cut -d"${HIJACK_SEP}" -f7)"
+            already["${backend}|${payload}"]=1
+        done
+        local drec dtable didx dline
+        for ((i = ${#HIJACK_DOCKER_RULES[@]} - 1; i >= 0; i--)); do
+            drec="${HIJACK_DOCKER_RULES[i]}"
+            IFS="${HIJACK_SEP}" read -r backend dtable didx dline <<< "${drec}"
+            [ -n "${already[${backend}|${dline}]:-}" ] && continue
+            if tokenize_rule "${dline}" \
+                && [ "${RULE_TOKENS[0]:-}" = "-A" ]; then
+                RULE_TOKENS[0]="-D"
+                if "$(hijack_ipt_cmd "${backend}")" -t "${dtable}" \
+                    "${RULE_TOKENS[@]}" >/dev/null 2>&1; then
+                    deleted_docker_rules+=("${drec}")
+                    continue
+                fi
+            fi
+            fail=1; break
+        done
+        if [ "${fail}" -eq 0 ]; then
+            local crec cchain
+            for crec in "${HIJACK_DOCKER_CHAINS[@]}"; do
+                IFS="${HIJACK_SEP}" read -r backend dtable cchain <<< "${crec}"
+                "$(hijack_ipt_cmd "${backend}")" -t "${dtable}" \
+                    -F "${cchain}" >/dev/null 2>&1 || true
+                if "$(hijack_ipt_cmd "${backend}")" -t "${dtable}" \
+                    -X "${cchain}" >/dev/null 2>&1; then
+                    deleted_docker_chains+=("${crec}")
+                else
+                    fail=1; break
+                fi
+            done
+        fi
+    fi
+    if [ "${fail}" -ne 0 ]; then
+        # 恢复：先重建链、再按原序号升序加回 Docker 规则、
+        # 最后加回劫持规则；恢复不完整如实报告。
+        local restore_fail=0 crec drec backend2 dtable didx dline cchain
+        for crec in "${deleted_docker_chains[@]}"; do
+            IFS="${HIJACK_SEP}" read -r backend2 dtable cchain <<< "${crec}"
+            "$(hijack_ipt_cmd "${backend2}")" -t "${dtable}" \
+                -N "${cchain}" >/dev/null 2>&1 || restore_fail=1
+        done
+        for ((i = ${#deleted_docker_rules[@]} - 1; i >= 0; i--)); do
+            drec="${deleted_docker_rules[i]}"
+            IFS="${HIJACK_SEP}" read -r backend2 dtable didx dline <<< "${drec}"
+            if tokenize_rule "${dline}" \
+                && [ "${RULE_TOKENS[0]:-}" = "-A" ]; then
+                local rchain="${RULE_TOKENS[1]:-}"
+                "$(hijack_ipt_cmd "${backend2}")" -t "${dtable}" \
+                    -I "${rchain}" "${didx}" "${RULE_TOKENS[@]:2}" \
+                    >/dev/null 2>&1 || restore_fail=1
+            else
+                restore_fail=1
+            fi
+        done
+        for ((i = ${#deleted[@]} - 1; i >= 0; i--)); do
+            hijack_restore_record "${deleted[i]}" || restore_fail=1
+        done
+        for tmp in "${persist_tmps[@]}"; do rm -f "${tmp}"; done
+        if [ "${restore_fail}" -eq 0 ]; then
+            warn "端口劫持清理失败，已恢复原规则，未做改动。请手动检查 iptables/nft 规则后重试。"
+        else
+            warn "端口劫持清理失败且恢复不完整，规则状态可能已变化。请立即手动检查 iptables/nft 规则。"
+        fi
+        return 1
+    fi
+    # 内核删完，落盘持久化文件（先备份原文件）
+    for ((i = 0; i < ${#persist_files[@]}; i++)); do
+        chmod --reference="${persist_files[i]}" \
+            "${persist_tmps[i]}" 2>/dev/null || true
+        if ! cp -a "${persist_files[i]}" "${persist_backups[i]}" \
+            || ! mv "${persist_tmps[i]}" "${persist_files[i]}"; then
+            rm -f "${persist_tmps[i]}"
+            warn "端口劫持规则已从内核删除，但同步 ${persist_files[i]} 失败（备份: ${persist_backups[i]}）。重启后旧规则可能复活，请手动处理该文件。"
+            return 1
+        fi
+        log "已同步清理 ${persist_files[i]}（原文件备份: ${persist_backups[i]}）"
+    done
+    if [ "${#deleted[@]}" -gt 0 ]; then
+        log "已清理 ${#deleted[@]} 条端口劫持规则。"
+    fi
+    if [ "${docker_residue}" -eq 1 ]; then
+        log "已连带清理 Docker 残留 iptables 规则与链（Docker 已不存在）。"
+    fi
+    # 复查：应删的劫持规则确实消失
+    hijack_scan
+    local remain_stale remain_live
+    remain_stale="$(hijack_count stale)"
+    remain_live="$(hijack_count live)"
+    if [ "${remain_stale}" -ne 0 ] \
+        || { [ "${include_live}" = "1" ] && [ "${remain_live}" -ne 0 ]; }; then
+        warn "端口劫持清理后复查仍有规则残留（残留 ${remain_stale} 条、活冲突 ${remain_live} 条），请手动检查。"
+        return 1
+    fi
+    return 0
+}
+
+hijack_clean() {
+    # $1 是否连活冲突一起删。带运行中提示。
+    with_progress_tty "清理端口劫持规则" hijack_clean_inner "$1"
+}
+
+hijack_gate_install() {
+    # 安装确认汇总阶段：扫描并处理询问（不删，确认安装后才
+    # 删）。残留只告知；活冲突询问接管/中止，--yes 视为接管。
+    # 返回 1 表示中止安装。
+    hijack_scan
+    local sig="${HIJACK_RECORDS[*]:-}|${#HIJACK_DOCKER_RULES[@]}"
+    if [ "${sig}" = "${HIJACK_GATE_SIG}" ]; then
+        return 0
+    fi
+    if [ "${HIJACK_SCAN_STATUS}" = "unreadable" ]; then
+        warn "部分防火墙规则无法读取（${HIJACK_UNREADABLE# }），端口劫持检查可能不完整；若装完节点不通，请手动检查 DNAT/REDIRECT 规则。"
+    fi
+    local stale live
+    stale="$(hijack_count stale)"; live="$(hijack_count live)"
+    if [ "${stale}" -gt 0 ]; then
+        log "发现 ${stale} 条残留端口劫持规则（指向已不存在的服务），确认安装后自动清理："
+        hijack_print_records stale
+        printf '\n'
+    fi
+    if [ "${live}" -gt 0 ]; then
+        log "发现 ${live} 条端口转发规则指向可能还活着的服务，与脚本端口冲突："
+        hijack_print_records live
+        printf '\n'
+        if confirm "清掉以上规则、由脚本接管端口？（清掉后不恢复，指向的服务将失去该端口）"; then
+            HIJACK_LIVE_APPROVED=1
+            HIJACK_GATE_SIG="${sig}"
+            return 0
+        fi
+        return 1
+    fi
+    HIJACK_GATE_SIG="${sig}"
+    return 0
+}
+
+hijack_clean_for_install() {
+    # 确认安装后、查端口占用前实际清理。失败 die（规则已由
+    # 清理器恢复，不带病安装）。
+    hijack_scan
+    if [ "${HIJACK_SCAN_STATUS}" = "unreadable" ]; then
+        warn "部分防火墙规则无法读取（${HIJACK_UNREADABLE# }），只清理已读到的劫持规则；若装完节点不通，请手动检查 DNAT/REDIRECT 规则。"
+    fi
+    local live include_live=0
+    live="$(hijack_count live)"
+    if [ "${live}" -gt 0 ]; then
+        if [ "${HIJACK_LIVE_APPROVED}" -eq 1 ] || [ "${ASSUME_YES}" -eq 1 ]; then
+            include_live=1
+        else
+            # 汇总后新出现的活冲突（或未走汇总的路径）再问一次
+            log "发现 ${live} 条端口转发规则指向可能还活着的服务，与脚本端口冲突："
+            hijack_print_records live
+            printf '\n'
+            confirm "清掉以上规则、由脚本接管端口？（清掉后不恢复，指向的服务将失去该端口）" \
+                || die "已取消安装，未改动转发规则。"
+            include_live=1
+        fi
+    fi
+    hijack_clean "${include_live}" \
+        || die "端口劫持清理失败（见上），已中止安装。"
+}
+
+hijack_clean_for_repair() {
+    # repair：残留自动清；活冲突单独确认，拒绝则保留并继续
+    # 其余修复。清理失败返回 1（调用方中止 repair）。
+    hijack_scan
+    if [ "${HIJACK_SCAN_STATUS}" = "unreadable" ]; then
+        warn "部分防火墙规则无法读取（${HIJACK_UNREADABLE# }），只清理已读到的劫持规则；其余修复继续。"
+    fi
+    local stale live include_live=0
+    stale="$(hijack_count stale)"; live="$(hijack_count live)"
+    if [ "${stale}" -eq 0 ] && [ "${live}" -eq 0 ] \
+        && [ "${#HIJACK_DOCKER_RULES[@]}" -eq 0 ] \
+        && [ "${#HIJACK_DOCKER_CHAINS[@]}" -eq 0 ]; then
+        return 0
+    fi
+    if [ "${stale}" -gt 0 ]; then
+        log "发现 ${stale} 条残留端口劫持规则，自动清理："
+        hijack_print_records stale
+        printf '\n'
+    fi
+    if [ "${live}" -gt 0 ]; then
+        log "发现 ${live} 条端口转发规则指向可能还活着的服务，与脚本端口冲突："
+        hijack_print_records live
+        printf '\n'
+        if confirm "清掉以上规则、由脚本接管端口？（清掉后不恢复，指向的服务将失去该端口）"; then
+            include_live=1
+        else
+            warn "已保留活冲突转发规则，相关节点端口可能仍不通；其余修复继续。"
+        fi
+    fi
+    hijack_clean "${include_live}"
+}
+
+doctor_hijack() {
+    hijack_scan
+    if [ "${HIJACK_SCAN_STATUS}" = "notools" ]; then
+        doctor_report pass "端口劫持" "无 iptables/nft，无劫持规则"
+        return 0
+    fi
+    local stale live detail=""
+    stale="$(hijack_count stale)"; live="$(hijack_count live)"
+    if [ "${stale}" -eq 0 ] && [ "${live}" -eq 0 ]; then
+        if [ "${HIJACK_SCAN_STATUS}" = "unreadable" ]; then
+            doctor_report warn "端口劫持" \
+                "部分防火墙规则无法读取（${HIJACK_UNREADABLE# }），未能完整核实 DNAT/REDIRECT 劫持"
+            return 0
+        fi
+        if [ "${#HIJACK_DOCKER_RULES[@]}" -gt 0 ]; then
+            doctor_report pass "端口劫持" \
+                "脚本端口无劫持（另有 Docker 残留规则 ${#HIJACK_DOCKER_RULES[@]} 条不影响节点，repair 可连带清理）"
+        else
+            doctor_report pass "端口劫持" "脚本端口无 DNAT/REDIRECT 劫持"
+        fi
+        return 0
+    fi
+    local rec backend pos hit target cls reason
+    for rec in "${HIJACK_RECORDS[@]}"; do
+        IFS="${HIJACK_SEP}" read -r backend pos hit target cls reason _rest \
+            <<< "${rec}"
+        detail="${detail}${hit}→${target}（${backend} ${pos}，${reason}）；"
+    done
+    doctor_report fail "端口劫持" \
+        "${detail}流量被转发走、节点不通，运行 singbox repair 清理（残留自动清，活冲突会询问）"
 }
 
 is_internal_port() {
@@ -14386,6 +15336,7 @@ install_summary_and_confirm() {
             fi
             return 1
         fi
+        hijack_gate_install || return 1
         if [ "${INSTALL_INTERACTIVE}" -ne 1 ]; then
             confirm "确认安装？" || return 1
             return 0
@@ -14799,6 +15750,7 @@ cmd_install() {
     : > "${CF_JOURNAL_FILE}"; chmod 600 "${CF_JOURNAL_FILE}"
     snapshot_install_preexisting
     snapshot_system_nginx
+    hijack_clean_for_install
     check_install_ports
     ensure_apt_deps
     download_singbox "${arch}" "${TMP_DIR}/sing-box"
@@ -15550,6 +16502,7 @@ doctor_run() {
         doctor_port udp "${CFG_SS_PORT}" "SS2022 端口 UDP"
     fi
     feature_enabled camo && doctor_port tcp "${HTTP_PORT}" "HTTP 跳转端口"
+    doctor_hijack
     if needs_cf_cert; then
         # 按证书组逐组查（分主域名时伪装/CDN 两张，CDN 禁用
         # 时 cert_groups 不含 CDN 组，不查不在用的证书）
@@ -19249,6 +20202,8 @@ cmd_repair() {
         || die "残缺安装且状态文件缺失，无法自动修复。请选择卸载清理后重新安装。"
     read_env_file
     confirm "按保存的状态修复安装（补二进制/配置/服务/证书）？" || return 1
+    hijack_clean_for_repair \
+        || die "端口劫持清理失败（见上），已中止修复。"
     local arch
     arch="$(detect_arch "$(uname -m)")" \
         || die "不支持的架构: $(uname -m)。"

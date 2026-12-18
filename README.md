@@ -2,7 +2,7 @@
 
 轻量二进制部署脚本：sing-box + nginx（选 Tunnel 另装 cloudflared），配合 Cloudflare API 做 DNS、DDNS 与 ACME DNS-01 证书。中转出站绑定入站才生成节点，不绑只存储。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v3.0.0（稳定版）
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v3.0.1（稳定版）
 - Debian / Ubuntu + systemd、amd64 / arm64、root；**必须有 Cloudflare 托管域名**，无域名无法使用，中转机同样全功能安装。
 - 不用 Docker、不带面板，快捷命令 `singbox` 管理。已有二进制 nginx 可共用（需 stream），有 Docker nginx 的机器不建议用。
 - 要么安装、要么卸载：没有备份/恢复、订阅、流量统计、多用户、二维码、BBR。
@@ -89,3 +89,4 @@ Permissions 里逐项添加，英文界面照英文列搜索；Zone Resources �
 
 - ufw/firewalld 运行时询问自动放行（只删脚本自己的规则）；云安全组手动放行主端口 TCP、AnyTLS TCP、Hy2 UDP、CDN 回源 TCP、SS2022 TCP+UDP；Tunnel 无对外端口。
 - Token/凭据只存本机 0600，不回显、不进日志/argv；sing-box 低权限运行，unit 带 systemd 沙箱，CDN 秘密路径不落访问日志。
+- 端口劫持清理：旧 Docker 等残留的 DNAT/REDIRECT 规则会把 80/主端口流量转发到已不存在的容器，监听看似正常、节点却不通。安装与 repair 时自动清理指向已死服务的残留规则（含 Docker 残留链与 rules.v4 同步清理、原文件备份），指向活服务的转发先询问是否由脚本接管；doctor 只报告不删。老安装更新后跑一次 repair 即可。
