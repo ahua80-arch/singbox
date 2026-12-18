@@ -2,7 +2,7 @@
 
 轻量二进制部署脚本：sing-box + nginx（选 Tunnel 另装 cloudflared），配合 Cloudflare API 做 DNS、DDNS 与 ACME DNS-01 证书。中转出站绑定入站才生成节点，不绑只存储。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v3.0.4（稳定版）
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v3.0.5（稳定版）
 - Debian / Ubuntu + systemd、amd64 / arm64、root；**必须有 Cloudflare 托管域名**，无域名无法使用，中转机同样全功能安装。
 - 不用 Docker、不带面板，快捷命令 `singbox` 管理。已有二进制 nginx 可共用（需 stream），有 Docker nginx 的机器不建议用。
 - 要么安装、要么卸载：没有备份/恢复、订阅、流量统计、多用户、二维码、BBR。

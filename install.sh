@@ -41,7 +41,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="3.0.4"
+SCRIPT_VERSION="3.0.5"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -3680,13 +3680,6 @@ outbound_bound_to() {
     esac
 }
 
-outbound_stored_bound_to() {
-    # 存储绑定判断（含旧版本残留的已删除协议绑定）。
-    case ",$(outbound_bindings_stored "$1")," in
-        *",$2,"*) return 0 ;;
-        *) return 1 ;;
-    esac
-}
 
 bound_outbounds_for() {
     local name
@@ -3839,11 +3832,6 @@ gen_credentials() {
         || { rm -f "${file}.tmp"; return 1; }
 }
 
-set_outbound_bindings() {
-    local normalized
-    normalized="$(normalize_bindings "$2")" || return 1
-    gen_credentials "$1" "${normalized}"
-}
 
 reset_credential_fields() {
     local name="$1" proto="$2" file="${CREDENTIALS_DIR}/$1.json"
@@ -7151,7 +7139,6 @@ detect_public_ipv6() {
     return 1
 }
 
-detect_public_ip() { detect_public_ipv4; }
 
 detect_public_ips_fresh() {
     # $1/$2 = 是否探测 v4/v6（1/0）。两族并行探测（各自内部
@@ -7866,7 +7853,6 @@ cf_zone_id_for() {
     printf '%s' "${id}"
 }
 
-cf_zone_id() { cf_zone_id_for "${CFG_ZONE}"; }
 
 cf_cleanup_probe_records() {
     # $1 zone_id，$2 force=1 时不看年龄全清（探针前/安装结束
@@ -8310,7 +8296,6 @@ cf_upsert_record() {
     fi
 }
 
-cf_upsert_a() { cf_upsert_record "$1" A "$2" "$3" "${4:-false}"; }
 
 cf_upsert_domain_ips() {
     # $1 zone_id, $2 域名, $3 proxied。按本机 v4/v6 建 A/AAAA。
@@ -9011,10 +8996,10 @@ _cf_ensure_tunnel_inner() {
         || { rm -f "${tmp}"; die "写入 Tunnel token 失败，已停止（旧 token 保留）。"; }
     chmod 600 "${tmp}" \
         || { rm -f "${tmp}"; die "写入 Tunnel token 失败，已停止（旧 token 保留）。"; }
-    chown "${SERVICE_USER}:${SERVICE_USER}" "${tmp}" 2>/dev/null || true
+    chown "${SERVICE_USER}:${SERVICE_USER}" "${tmp}" 2>/dev/null \
+        || { rm -f "${tmp}"; die "Tunnel token 属主设置失败，已停止（旧 token 保留，cloudflared 以服务用户运行读不了 root 所有 token）。"; }
     mv "${tmp}" "${TUNNEL_TOKEN_PATH}" \
         || { rm -f "${tmp}"; die "写入 Tunnel token 失败，已停止（旧 token 保留）。"; }
-    chmod 600 "${TUNNEL_TOKEN_PATH}"
     log "Cloudflare: Tunnel ${CFG_TUNNEL_NAME} 已就绪（${CFG_TUNNEL_DOMAIN} 秘密路径 -> 本机 WS 入站、其余路径 -> 伪装站，token 已存 0600 文件）。"
 }
 
@@ -9948,9 +9933,6 @@ cert_groups() {
     fi
 }
 
-cert_domains() {
-    cert_groups | cut -d'|' -f2 | tr ',' '\n'
-}
 
 cert_reissue_needed() {
     # 任一证书组现有证书不可复用（SAN 不精确/自签/未生效/临期/私钥不配）
@@ -10868,14 +10850,14 @@ publish_singbox_config() {
         rm -f "${tmp}"; return 1
     fi
     chmod 600 "${tmp}" || { rm -f "${tmp}"; return 1; }
-    chown "${SERVICE_USER}:${SERVICE_USER}" "${tmp}" 2>/dev/null || true
+    # 属主 mv 前确认（mv 后原样保留）：失败旧配置原样保留，
+    # 不留服务用户读不了的 root 所有 600 配置。
+    chown "${SERVICE_USER}:${SERVICE_USER}" "${tmp}" 2>/dev/null \
+        || { rm -f "${tmp}"; return 1; }
     if ! "${BIN_PATH}" check -c "${tmp}"; then
         rm -f "${tmp}"; return 1
     fi
     mv "${tmp}" "${CONFIG_PATH}" || { rm -f "${tmp}"; return 1; }
-    chmod 600 "${CONFIG_PATH}" || return 1
-    chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" \
-        2>/dev/null || true
     return 0
 }
 
@@ -13752,12 +13734,6 @@ acme_domain_dir() {
     printf '%s/%s_ecc' "${ACME_HOME}" "$1"
 }
 
-acme_registered() {
-    # $1 首域名：acme.sh 里有该域名的注册 conf 才算已注册续期。
-    local conf
-    conf="$(acme_domain_dir "$1")/$1.conf"
-    [ -f "${conf}" ] && grep -q '^Le_Domain=' "${conf}"
-}
 
 acme_conf_value() {
     # $1 conf $2 键：输出值（去首尾单/双引号）；无此键输出空。
@@ -15936,8 +15912,10 @@ cmd_install() {
     install -m 0755 "${TMP_DIR}/sing-box" "${BIN_PATH}"
     if feature_enabled tunnel; then
         install -m 0755 "${TMP_DIR}/cloudflared" "${CLOUDFLARED_BIN}"
-        [ -f "${TUNNEL_TOKEN_PATH}" ] \
-            && chown "${SERVICE_USER}:${SERVICE_USER}" "${TUNNEL_TOKEN_PATH}" 2>/dev/null || true
+        if [ -f "${TUNNEL_TOKEN_PATH}" ]; then
+            chown "${SERVICE_USER}:${SERVICE_USER}" "${TUNNEL_TOKEN_PATH}" \
+                2>/dev/null || die "Tunnel token 属主设置失败，已停止（cloudflared 以服务用户运行读不了 root 所有 token）。"
+        fi
     fi
     install_self_script || die "脚本自拷贝到 ${OPT_DIR}/install.sh 失败，已停止。"
 
@@ -19718,7 +19696,11 @@ cmd_update_singbox() {
             UPDATE_SINGBOX_NEW_CFG=""; UPDATE_SINGBOX_OLD_CFG_BAK=""
             die "按新版 sing-box 重写配置失败，已保留旧二进制与旧配置，未做改动。"
         fi
-        chmod 600 "${new_cfg}" 2>/dev/null || true
+        chmod 600 "${new_cfg}" 2>/dev/null || {
+            rm -f "${new_cfg}" "${old_cfg_bak}"
+            UPDATE_SINGBOX_NEW_CFG=""; UPDATE_SINGBOX_OLD_CFG_BAK=""
+            die "新配置权限设置失败，已保留旧二进制与旧配置，未做改动。"
+        }
         if ! "${TMP_DIR}/sing-box" check -c "${new_cfg}"; then
             rm -f "${new_cfg}" "${old_cfg_bak}"
             UPDATE_SINGBOX_NEW_CFG=""; UPDATE_SINGBOX_OLD_CFG_BAK=""
@@ -20579,11 +20561,16 @@ refresh_config_for_public_ips() {
     cfg_dir="$(dirname "${CONFIG_PATH}")"
     # 清上次中断残留的刷新临时文件（含凭据，不能久留）；
     # 本函数在运行锁内执行，不会误删并发刷新正在用的文件。
+    local stale_fail=0
     ( set +f
       for stale in "${cfg_dir}"/.config.* "${cfg_dir}"/.config-bak.*; do
           [ -e "${stale}" ] || [ -L "${stale}" ] || continue
-          rm -f "${stale}"
-      done )
+          rm -f "${stale}" || exit 1
+      done ) || stale_fail=1
+    if [ "${stale_fail}" -ne 0 ]; then
+        warn "DDNS: 清理旧刷新临时文件失败（含凭据残留），保留旧配置，请手动清理 ${cfg_dir}/.config* 后重试。"
+        return 1
+    fi
     tmp="$(mktemp "${cfg_dir}/.config.XXXXXX")" || return 1
     bak="$(mktemp "${cfg_dir}/.config-bak.XXXXXX")" \
         || { rm -f "${tmp}"; return 1; }
@@ -20594,8 +20581,16 @@ refresh_config_for_public_ips() {
         rm -f "${tmp}" "${bak}"
         return 1
     fi
-    chmod 600 "${tmp}" 2>/dev/null || true
-    chown "${SERVICE_USER}:${SERVICE_USER}" "${tmp}" 2>/dev/null || true
+    # 属主/权限在 mv 前设好并确认：mv 原子替换后原样保留，
+    # 失败时旧配置未动、直接放弃（chown 失败留 root 所有
+    # 600 配置，服务用户读不了、服务停摆时更无重启暴露）。
+    if ! chmod 600 "${tmp}" 2>/dev/null \
+        || ! chown "${SERVICE_USER}:${SERVICE_USER}" "${tmp}" 2>/dev/null; then
+        warn "DDNS: 新配置属主/权限设置失败，保留旧配置（防回环列表未刷新）。"
+        rm -f "${tmp}" "${bak}" \
+            || warn "DDNS: 清理刷新临时文件失败，请手动清理 ${cfg_dir}/.config*。"
+        return 1
+    fi
     if [ -x "${BIN_PATH}" ] && ! "${BIN_PATH}" check -c "${tmp}" >/dev/null 2>&1; then
         warn "DDNS: 新 sing-box 配置校验失败，保留旧配置（防回环列表未刷新）。"
         rm -f "${tmp}" "${bak}"
@@ -20606,19 +20601,22 @@ refresh_config_for_public_ips() {
         rm -f "${tmp}" "${bak}"
         return 1
     fi
-    chmod 600 "${CONFIG_PATH}" 2>/dev/null || true
-    chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" 2>/dev/null || true
     if [ "$(unit_state is-active ${UNIT_SINGBOX} inactive)" = "active" ]; then
         if ! restart_service ${UNIT_SINGBOX}; then
             warn "DDNS: 新配置重启 sing-box 失败，恢复旧配置并重启。"
             # bak 与目标同目录，mv 原子恢复（cp 中断会损坏配置）；
             # 恢复逐项检查，失败明示不完整、备份不删。
             local rb_fail=0
-            mv "${bak}" "${CONFIG_PATH}" 2>/dev/null \
-                || { warn "DDNS: 恢复旧配置失败，旧配置备份保留在 ${bak}，磁盘上仍是新配置。"; rb_fail=1; }
-            chmod 600 "${CONFIG_PATH}" 2>/dev/null || true
-            chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" \
-                2>/dev/null || true
+            # 备份先设属主/权限再 mv（同上，mv 后原样保留）；
+            # 设置失败不 mv、备份保留明示，不留 root 所有配置。
+            if ! chmod 600 "${bak}" 2>/dev/null \
+                || ! chown "${SERVICE_USER}:${SERVICE_USER}" "${bak}" 2>/dev/null; then
+                warn "DDNS: 旧配置备份属主/权限设置失败，备份保留在 ${bak}，磁盘上仍是新配置。"
+                rb_fail=1
+            elif ! mv "${bak}" "${CONFIG_PATH}" 2>/dev/null; then
+                warn "DDNS: 恢复旧配置失败，旧配置备份保留在 ${bak}，磁盘上仍是新配置。"
+                rb_fail=1
+            fi
             restart_service ${UNIT_SINGBOX} >/dev/null 2>&1 \
                 || { warn "DDNS: 恢复后重启 sing-box 失败，服务可能停摆，请手动 systemctl restart singbox-lite。"; rb_fail=1; }
             [ "${rb_fail}" -ne 0 ] \
@@ -20626,7 +20624,10 @@ refresh_config_for_public_ips() {
             return 1
         fi
     fi
-    rm -f "${bak}"
+    if ! rm -f "${bak}"; then
+        warn "DDNS: 配置已刷新，但删除旧配置备份失败（含凭据残留 ${bak}），请手动删除。"
+        return 1
+    fi
     log "DDNS: sing-box 配置已按新公网 IP 刷新（防回环列表同步）。"
     return 0
 }
