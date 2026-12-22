@@ -41,7 +41,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="3.0.5"
+SCRIPT_VERSION="3.0.6"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -6138,6 +6138,9 @@ derive_domains() {
 }
 
 validate_cfg_domains() {
+    # $1=skip-ports：交互安装域名收集阶段端口尚未生成（AnyTLS
+    # 随机端口在 collect_install_ports 才抽），只验域名不验端口；
+    # 端口定完后 install_probe_and_dns_check 等无参调用仍严格校验。
     local d
     for d in "${CFG_CAMO_DOMAIN}" "${CFG_CDN_DOMAIN}" "${CFG_TUNNEL_DOMAIN}"; do
         [ -n "${d}" ] || continue
@@ -6157,7 +6160,7 @@ validate_cfg_domains() {
         [ -n "${CFG_ZONE}" ] || die "缺少 ZONE_NAME（主域名，如 example.com；伪装分主域名时另给 CAMO_ZONE_NAME）。"
         validate_hostname "${CFG_ZONE}" || die "ZONE_NAME 不合法: ${CFG_ZONE}"
     fi
-    if feature_enabled anytls; then
+    if feature_enabled anytls && [ "${1:-}" != "skip-ports" ]; then
         validate_port "${CFG_ANYTLS_PORT}" \
             || die "AnyTLS 端口不合法: ${CFG_ANYTLS_PORT}（应为 1-65535）。"
     fi
@@ -6185,7 +6188,7 @@ validate_cfg_domains() {
             || die "reality 需要 REALITY_DOMAIN（用户输入的完整域名，脚本不扫描、不验可用性）。"
         validate_reality_target "${CFG_REALITY_TARGET}"
     fi
-    validate_port_conflicts
+    [ "${1:-}" = "skip-ports" ] || validate_port_conflicts
 }
 
 load_input() {
@@ -15279,7 +15282,7 @@ collect_selected_domains() {
         done
     fi
     derive_domains
-    ( validate_cfg_domains ) || return 1
+    ( validate_cfg_domains skip-ports ) || return 1
     return 0
 }
 
