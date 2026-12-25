@@ -2,7 +2,7 @@
 
 轻量二进制部署脚本：sing-box + nginx（选 Tunnel 另装 cloudflared），配合 Cloudflare API 做 DNS、DDNS 与 ACME DNS-01 证书。中转出站绑定入站才生成节点，不绑只存储。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v3.0.6（稳定版）
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v3.0.7（稳定版）
 - Debian / Ubuntu + systemd、amd64 / arm64、root；**必须有 Cloudflare 托管域名**，无域名无法使用，中转机同样全功能安装。
 - 不用 Docker、不带面板，快捷命令 `singbox` 管理。已有二进制 nginx 可共用（需 stream），有 Docker nginx 的机器不建议用。
 - 要么安装、要么卸载：没有备份/恢复、订阅、流量统计、多用户、二维码、BBR。
@@ -42,6 +42,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
 | 伪装站 | 公司内部门户页，每台随机身份 | 主端口 TCP（SNI 分流） |
 
 主端口（默认 443）由 nginx SNI 分流：Reality 域名进 Reality，CDN 域名只有秘密 WS 路径进 sing-box、其余回伪装站，伪装/未知/无 SNI 进伪装站（仅 Reality 时黑洞拒绝）；80 跳转伪装站。端口被占拒绝、不强占。主端口 443 时伪装/CDN 橙云、Zone SSL 设 Full (Strict)（卸载可恢复）；自定义主端口翻灰云。存量 AnyTLS 端口不迁移，改端口后须重新导入、云安全组放行新端口。
+
+**NAT 机（IPv6 独享 + IPv4 共享）**：这类机器网卡上只有内网 IPv4（如 100.64 段），公网 IPv4 是商家共享出口、入站靠端口映射。脚本探测到公网 IPv4 不在本机网卡上时按 NAT 处理：不建 A 记录、不生成 IPv4 节点，伪装/CDN 域名只建 AAAA，Cloudflare 橙云回源走 IPv6；直连节点只有 IPv6 链接（客户端须有 IPv6），Tunnel 不受影响、照常可用。DDNS 同口径，不会把 A 记录补回来。
 
 ## 为抗封锁所做的设计
 

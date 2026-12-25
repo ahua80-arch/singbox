@@ -41,7 +41,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="3.0.6"
+SCRIPT_VERSION="3.0.7"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -6540,6 +6540,21 @@ nginx_worker_user() {
     fi
 }
 
+ensure_service_user() {
+    # 服务用户必须在任何 chown 它之前存在：全新机装 Tunnel 时
+    # cf_ensure_tunnel 写 token 要 chown，旧顺序用户在 CF 副作用
+    # 之后才建，全新机必失败回滚（存量机用户已存在所以没暴露）。
+    # PREFIX 隔离测试不建真用户。新建时记 CREATED_USER 供回滚/
+    # 卸载删除；已存在不动标记。
+    [ -n "${PREFIX}" ] && return 0
+    if ! id "${SERVICE_USER}" >/dev/null 2>&1; then
+        useradd --system --no-create-home --shell /usr/sbin/nologin \
+            "${SERVICE_USER}" || return 1
+        CREATED_USER=1
+        CFG_USER_CREATED=1
+    fi
+}
+
 ensure_dir_perms() {
     # 目录/文件权限复核（repair/变更/安装共用）：存量安装权限被
     # 手改宽后 repair 能收回来。只收紧脚本自己的目录与文件。
@@ -7093,6 +7108,31 @@ install_state() {
 
 # ---------- 公网 IP / 预检 / 防火墙 ----------
 
+ipv4_is_nat_egress() {
+    # $1 探测到的公网 IPv4。网卡上没有这个地址 = NAT 共享出口
+    # （v6vps 类 NAT 机：网卡只有 100.64 内网地址，公网 v4 是
+    # 商家共享的，443 入站到不了本机）。这种地址建 A 记录会让
+    # Cloudflare 橙云回源连共享 IP 的 443 超时、伪装站打不开，
+    # 节点 v4 链接也连不上。判 NAT 后不建 A、不出 v4 节点。
+    # 读不到网卡地址（无 ip 命令/隔离测试）时不判 NAT，保持旧
+    # 行为。SINGBOX_LITE_LOCAL_IPV4S 仅供测试模拟网卡地址列表。
+    local ip="$1" local_ips addr
+    validate_ipv4 "${ip}" || return 1
+    if [ -n "${SINGBOX_LITE_LOCAL_IPV4S+x}" ]; then
+        local_ips="${SINGBOX_LITE_LOCAL_IPV4S}"
+        [ -n "${local_ips}" ] || return 1
+    else
+        command -v ip >/dev/null 2>&1 || return 1
+        local_ips="$(ip -4 -o addr show scope global 2>/dev/null \
+            | awk '{print $4}' | cut -d/ -f1)" || return 1
+        [ -n "${local_ips}" ] || return 1
+    fi
+    for addr in ${local_ips}; do
+        [ "${addr}" = "${ip}" ] && return 1
+    done
+    return 0
+}
+
 detect_public_ipv4() {
     if [ -n "${CFG_PUBLIC_IPV4:-}" ]; then
         printf '%s' "${CFG_PUBLIC_IPV4}"
@@ -7104,6 +7144,13 @@ detect_public_ipv4() {
             curl -4 -fsS --noproxy '*' --connect-timeout 5 --max-time 10 \
             "${url}" 2>/dev/null | tr -d '[:space:]' || true)"
         if validate_ipv4 "${ip}"; then
+            # NAT 共享出口不是本机可达地址：当无公网 IPv4 处理
+            # （不建 A 记录、不出 v4 节点，伪装站靠 AAAA 回源）。
+            # 手动 PUBLIC_IPV4 不走这里，用户明确给的照用。
+            if ipv4_is_nat_egress "${ip}"; then
+                warn "探测到的 IPv4 ${ip} 不在本机网卡上（NAT 共享出口），不建 A 记录、不生成 IPv4 节点；伪装站/CDN 回源走 IPv6。"
+                return 1
+            fi
             printf '%s' "${ip}"
             return 0
         fi
@@ -15880,6 +15927,10 @@ cmd_install() {
     CFG_VERSION="${DOWNLOADED_VERSION}"
     prepare_secrets "${TMP_DIR}/sing-box"
 
+    # 服务用户先建：Tunnel token 写入要 chown 它，全新机没有
+    # 会失败回滚。建用户在 CF 副作用之前，失败不留外部变更。
+    ensure_service_user || die "创建系统用户 ${SERVICE_USER} 失败。"
+
     # Cloudflare 外部副作用（DNS / Origin Rule / SSL 模式）
     if needs_cf_cert; then
         [ -n "${CFG_ZONE_ID}" ] || CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
@@ -15902,13 +15953,6 @@ cmd_install() {
         if feature_enabled tunnel; then
             cf_ensure_tunnel
         fi
-    fi
-
-    if ! id "${SERVICE_USER}" >/dev/null 2>&1; then
-        useradd --system --no-create-home --shell /usr/sbin/nologin \
-            "${SERVICE_USER}" || die "创建系统用户 ${SERVICE_USER} 失败。"
-        CREATED_USER=1
-        CFG_USER_CREATED=1
     fi
     mkdir -p "${UNIT_DIR}" "${PREFIX}/run" "$(dirname "${SHORTCUT_PATH}")"
     ensure_dir_perms || die "目录/文件权限设置失败，已停止（凭据权限未收紧不继续）。"
@@ -20467,12 +20511,7 @@ cmd_repair() {
     install_traps
     begin_change
     migrate_legacy_node_domain
-    if ! id "${SERVICE_USER}" >/dev/null 2>&1; then
-        useradd --system --no-create-home --shell /usr/sbin/nologin \
-            "${SERVICE_USER}" || die "创建系统用户失败。"
-        CREATED_USER=1
-        CFG_USER_CREATED=1
-    fi
+    ensure_service_user || die "创建系统用户失败。"
     mkdir -p "${UNIT_DIR}" "${PREFIX}/run" "$(dirname "${SHORTCUT_PATH}")"
     ensure_dir_perms || die "目录/文件权限设置失败，已停止（凭据权限未收紧不继续）。"
     if needs_nginx && ! nginx_stream_module_line >/dev/null 2>&1; then
