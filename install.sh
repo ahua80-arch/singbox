@@ -45,7 +45,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="3.3.2"
+SCRIPT_VERSION="3.3.3"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -13534,11 +13534,14 @@ install_traps() {
 }
 
 rollback_update_singbox() {
-    # cmd_update_singbox 中断/失败收尾（trap 调用，幂等）：
-    # 临时新配置/旧配置备份在 ETC_DIR 下含凭据，任何退出路径
-    # 都不能残留；已开始换二进制/配置（SWAP_ARMED）后中断，
-    # 须恢复旧二进制+旧配置并重启服务，不能留下新旧混搭或
-    # 服务停摆。先清全局再动手，防 trap 重入二次回滚。
+    # cmd_update_singbox 失败/中断收尾（显式调用与 trap 共用
+    # 一份逻辑，幂等）：临时新配置/旧配置备份在 ETC_DIR 下
+    # 含凭据，任何退出路径都不能残留；已开始换二进制/配置
+    # （SWAP_ARMED）后失败，须恢复旧二进制+旧配置并重启
+    # 服务，不能留下新旧混搭或服务停摆。先清全局再动手，
+    # 防 trap 重入二次回滚。显式回滚失败不解除武装，die
+    # 退出时 trap 以 final 再试一次；final 再失败则把旧
+    # 二进制备份保留到持久路径，不随 TMP_DIR 清理丢失。
     local armed="${UPDATE_SINGBOX_SWAP_ARMED}"
     local new_cfg="${UPDATE_SINGBOX_NEW_CFG}"
     local old_cfg_bak="${UPDATE_SINGBOX_OLD_CFG_BAK}"
@@ -13564,6 +13567,9 @@ rollback_update_singbox() {
         if [ -n "${old_cfg_bak}" ]; then
             if [ -f "${old_cfg_bak}" ]; then
                 if mv "${old_cfg_bak}" "${CONFIG_PATH}"; then
+                    # 备份已消费：显式回滚失败重新武装时不能
+                    # 再登记已不存在的路径，trap 重试会误判缺失
+                    old_cfg_bak=""
                     chmod 600 "${CONFIG_PATH}" \
                         || { warn "恢复旧配置权限失败。"; fail=1; }
                     chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" \
@@ -13577,7 +13583,9 @@ rollback_update_singbox() {
                 fail=1
             fi
         fi
-        [ -n "${new_cfg}" ] && { rm -f "${new_cfg}" || fail=1; }
+        if [ -n "${new_cfg}" ]; then
+            rm -f "${new_cfg}" && new_cfg="" || fail=1
+        fi
         restart_service ${UNIT_SINGBOX} \
             || { warn "旧版 sing-box 服务重启失败，请手动 systemctl restart singbox-lite 并查看 journalctl -u singbox-lite。"; fail=1; }
     else
@@ -13585,13 +13593,21 @@ rollback_update_singbox() {
         [ -n "${old_cfg_bak}" ] && { rm -f "${old_cfg_bak}" || fail=1; }
     fi
     if [ "${fail}" -ne 0 ]; then
-        # 旧二进制备份在 TMP_DIR，退出清理即删：回滚不完整时
-        # 先保留到持久路径（同变更/安装回滚口径），手动恢复
-        # 才有据可依。旧配置备份在 ETC_DIR 本就持久，报路径。
-        [ -n "${old_bin}" ] && [ -f "${old_bin}" ] \
-            && preserve_rollback_snapshot "${old_bin}"
-        [ -n "${old_cfg_bak}" ] && [ -f "${old_cfg_bak}" ] \
-            && warn "旧配置备份保留在 ${old_cfg_bak}。"
+        if [ "${armed}" -eq 1 ] && [ "${1:-}" != "final" ]; then
+            UPDATE_SINGBOX_SWAP_ARMED=1
+            UPDATE_SINGBOX_NEW_CFG="${new_cfg}"
+            UPDATE_SINGBOX_OLD_CFG_BAK="${old_cfg_bak}"
+            UPDATE_SINGBOX_OLD_BIN="${old_bin}"
+        else
+            # 旧二进制备份在 TMP_DIR，退出清理即删：回滚不
+            # 完整时先保留到持久路径（同变更/安装回滚口径），
+            # 手动恢复才有据可依。旧配置备份在 ETC_DIR 本就
+            # 持久，报路径。
+            [ -n "${old_bin}" ] && [ -f "${old_bin}" ] \
+                && preserve_rollback_snapshot "${old_bin}"
+            [ -n "${old_cfg_bak}" ] && [ -f "${old_cfg_bak}" ] \
+                && warn "旧配置备份保留在 ${old_cfg_bak}。"
+        fi
         warn "sing-box 更新回滚不完整（见上方逐项警告），请手动确认旧二进制、配置与服务状态。"
         return 1
     fi
@@ -13690,7 +13706,7 @@ on_exit_trap() {
     if [ "${UPDATE_SINGBOX_SWAP_ARMED}" -eq 1 ] \
         || [ -n "${UPDATE_SINGBOX_NEW_CFG}" ] \
         || [ -n "${UPDATE_SINGBOX_OLD_CFG_BAK}" ]; then
-        rollback_update_singbox
+        rollback_update_singbox final
     fi
     # cloudflared 更新事务同理（备份在 TMP_DIR，
     # 必须在 cleanup_tmp 之前恢复）
@@ -20547,32 +20563,13 @@ cmd_update_singbox() {
         else
             warn "新版启动失败（服务状态: $(service_state ${UNIT_SINGBOX})），正在恢复旧二进制与旧配置..."
         fi
-        # 显式回滚逐项检查：任一步失败不解除 trap 武装，
-        # die 退出时 trap 再试一次恢复；不无条件宣称已恢复。
-        local rb_fail=0
-        install -m 0755 "${TMP_DIR}/sing-box.old" "${BIN_PATH}" \
-            || { warn "恢复旧 sing-box 二进制失败，请手动处理 ${BIN_PATH}。"; rb_fail=1; }
-        if [ -n "${old_cfg_bak}" ] && [ -f "${old_cfg_bak}" ]; then
-            mv "${old_cfg_bak}" "${CONFIG_PATH}" \
-                || { warn "恢复旧配置失败，旧配置备份保留在 ${old_cfg_bak}。"; rb_fail=1; }
-            if [ "${rb_fail}" -eq 0 ]; then
-                chmod 600 "${CONFIG_PATH}" \
-                    || { warn "恢复旧配置权限失败。"; rb_fail=1; }
-                chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" \
-                    || { warn "恢复旧配置属主失败，服务用户可能读不到配置。"; rb_fail=1; }
-            fi
+        # 显式回滚与 trap 共用 rollback_update_singbox 一份
+        # 逻辑：失败不解除武装，die 退出时 trap 再试一次；
+        # 成功已解除武装，不无条件宣称已恢复。
+        if rollback_update_singbox; then
+            die "更新失败，已恢复旧版 sing-box ${CFG_VERSION} 与旧配置。用 journalctl -u singbox-lite 查看原因。"
         fi
-        restart_service ${UNIT_SINGBOX} \
-            || { warn "旧版 sing-box 服务重启失败，请手动 systemctl restart singbox-lite 并查看 journalctl -u singbox-lite。"; rb_fail=1; }
-        if [ "${rb_fail}" -ne 0 ]; then
-            die "更新失败且回滚不完整（见上方逐项警告），退出时将再试一次恢复；请手动确认旧二进制、配置与服务状态。"
-        fi
-        # 已确认恢复：解除 trap 回滚，避免退出时二次恢复/重启
-        UPDATE_SINGBOX_SWAP_ARMED=0
-        UPDATE_SINGBOX_NEW_CFG=""
-        UPDATE_SINGBOX_OLD_CFG_BAK=""
-        UPDATE_SINGBOX_OLD_BIN=""
-        die "更新失败，已恢复旧版 sing-box ${CFG_VERSION} 与旧配置。用 journalctl -u singbox-lite 查看原因。"
+        die "更新失败且回滚不完整（见上方逐项警告），退出时将再试一次恢复；请手动确认旧二进制、配置与服务状态。"
     fi
 }
 
