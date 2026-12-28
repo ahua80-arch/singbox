@@ -45,7 +45,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="3.2.1"
+SCRIPT_VERSION="3.2.2"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -217,7 +217,6 @@ DNS_OVERWRITE_APPROVED=" "
 CHANGE_OLD_FIREWALL_RULES=""
 SYSTEM_NGINX_WAS_ACTIVE=""
 SYSTEM_NGINX_WAS_ENABLED=""
-WARP_CLIENT_FILE=""
 LOCK_HELD=0
 LOCK_MODE=""
 LOCK_OWNER_PID=""
@@ -1219,7 +1218,7 @@ reality_inner_display() {
     esac
 }
 
-REALITY_ANYTLS_CLIENT_NOTE="不是所有客户端都支持（Clash/mihomo、Anywhere 不支持；v2rayN 导入后把 tls 改为 reality；小火箭、misub 可正常导入）"
+REALITY_ANYTLS_CLIENT_NOTE="不是所有客户端都支持（Clash/mihomo、Anywhere 不支持；小火箭、misub、v2rayN 可正常导入）"
 
 valid_feature() {
     # $1 是否为已知功能名（含 camo）。先挡 glob 字符，避免
@@ -1952,15 +1951,33 @@ invalid_input() {
 # stderr），不污染 stdout 命令替换捕获。嵌套调用只跑命令。
 PROGRESS_ACTIVE=0
 PROGRESS_SPINNER_PID=""
+PROGRESS_SPINNER_OWNER=""
 PROGRESS_OUT=""
 progress_stop() {
     # 停 spinner 并清行/恢复光标。die 在菜单子 shell 里 exit
     # 时 with_progress 尾部清理跑不到，on_exit_trap 调这里
     # 收尾；无 spinner 时无操作。
+    # 只停自己启动的 spinner：子 shell 继承的 PROGRESS_SPINNER_PID
+    # 是父 shell 的子进程，子 shell 的 on_exit_trap 若去 kill/wait
+    # 它，会误杀父 spinner 且 wait 非子进程触发 bash 的
+    # wait_for: No record of process 噪音（v3.2.2 实机）。
     [ -n "${PROGRESS_SPINNER_PID}" ] || return 0
+    if [ "${PROGRESS_SPINNER_OWNER}" != "${BASHPID}" ]; then
+        return 0
+    fi
     kill "${PROGRESS_SPINNER_PID}" 2>/dev/null || true
-    wait "${PROGRESS_SPINNER_PID}" 2>/dev/null || true
+    # spinner 启动时已 disown（不在 job 表里），这里不 wait：
+    # kill 后 wait 已被 SIGCHLD 回收的 job 同样会触发
+    # wait_for 噪音。短轮询等它退出清行即可，僵尸由 bash
+    # 的 SIGCHLD 处理回收。
+    local _tries=0
+    while kill -0 "${PROGRESS_SPINNER_PID}" 2>/dev/null \
+        && [ "${_tries}" -lt 10 ]; do
+        sleep 0.05
+        _tries=$((_tries + 1))
+    done
     PROGRESS_SPINNER_PID=""
+    PROGRESS_SPINNER_OWNER=""
     [ -n "${PROGRESS_OUT}" ] \
         && printf '\r\033[K\033[?25h' >"${PROGRESS_OUT}" 2>/dev/null
     PROGRESS_OUT=""
@@ -2028,8 +2045,15 @@ with_progress() {
             sleep 0.2
         done
         printf '\r\033[K\033[?25h' >"${out}" 2>/dev/null
-    ) &
+    ) </dev/null >/dev/null 2>&1 &
+    # spinner 只写 ${out}（tty/stderr），stdin/stdout 必须隔离：
+    # with_progress 在命令替换里跑时，spinner 若继承 stdout 管道
+    # 会拖住 EOF，响应捕获与候选回传都可能被竞态干扰。
     PROGRESS_SPINNER_PID=$!
+    PROGRESS_SPINNER_OWNER="${owner}"
+    # 移出 job 表：progress_stop 只 kill 不 wait，避免 wait
+    # 已回收 job 的 wait_for 噪音（见 progress_stop 注释）。
+    disown "${PROGRESS_SPINNER_PID}" 2>/dev/null || true
     PROGRESS_OUT="${out}"
     PROGRESS_ACTIVE=1
     "$@" || rc=$?
@@ -9740,12 +9764,11 @@ warp_register_api() {
         resp="$(warp_register_api_once "${pubkey}" "${cand}")"
         rc=$?
         if [ "${rc}" -eq 0 ]; then
-            # 本函数在命令替换子 shell 里跑，成功候选经文件回传父 shell。
-            # 文件在 make_tmp 的 0700 mktemp 目录内（WARP_CLIENT_FILE，
-            # 父 shell 预先建好），不用可预测 /tmp 路径，防符号链接跟随。
-            if [ -n "${WARP_CLIENT_FILE:-}" ]; then
-                printf '%s' "${cand}" > "${WARP_CLIENT_FILE}" 2>/dev/null || true
-            fi
+            # 调用方 warp_register 不再用命令替换跑本函数（响应重定向
+            # 到临时文件），这里直接写 CFG_WARP_CLIENT 同 shell 回传，
+            # 不经候选文件跨子 shell 传递（实机曾出现候选丢失）。
+            # cand 只来自 warp_client_candidates 列表本身，无注入面。
+            CFG_WARP_CLIENT="${cand}"
             printf '%s' "${resp}"
             return 0
         fi
@@ -9818,24 +9841,19 @@ warp_register() {
     }
     priv="${keypair% *}"; pub="${keypair#* }"
     make_tmp
-    WARP_CLIENT_FILE="$(mktemp "${TMP_DIR}/warp-client.XXXXXX")" || WARP_CLIENT_FILE=""
-    if ! resp="$(with_progress "注册 WARP 免费临时账号" warp_register_api "${pub}")"; then
+    # 响应重定向到 0700 临时目录内文件，不用命令替换：with_progress
+    # 的 spinner 与命令替换 stdout 管道交互曾在实机导致成功候选
+    # 回传丢失；同 shell 跑 warp_register_api 直接写 CFG_WARP_CLIENT。
+    local resp_file
+    resp_file="$(mktemp "${TMP_DIR}/warp-resp.XXXXXX")" || return 1
+    if ! with_progress "注册 WARP 免费临时账号" \
+            warp_register_api "${pub}" > "${resp_file}"; then
         printf '\n' >&2
-        [ -n "${WARP_CLIENT_FILE}" ] && rm -f "${WARP_CLIENT_FILE}"
-        WARP_CLIENT_FILE=""
+        rm -f "${resp_file}"
         return 1
     fi
-    if [ -n "${WARP_CLIENT_FILE}" ] && [ -r "${WARP_CLIENT_FILE}" ]; then
-        local cand_back
-        cand_back="$(cat "${WARP_CLIENT_FILE}")"
-        rm -f "${WARP_CLIENT_FILE}"
-        # 读回白名单：必须是候选列表里的一行，且格式合法，
-        # 否则不采纳（防临时文件被替换后注入状态）。
-        if printf '%s\n' "$(warp_client_candidates)" | grep -qxF "${cand_back}"; then
-            CFG_WARP_CLIENT="${cand_back}"
-        fi
-    fi
-    WARP_CLIENT_FILE=""
+    resp="$(cat "${resp_file}")"
+    rm -f "${resp_file}"
     tmp_cred="${TMP_DIR}/warp-cred-$$.json"
     if ! warp_cred_from_response "${priv}" "${resp}" "${tmp_cred}"; then
         warn "WARP 注册响应解析失败（地址/端点字段异常）。"
@@ -22287,7 +22305,7 @@ singbox-lite ${SCRIPT_VERSION}: 全二进制轻量版（sing-box，选 CDN/伪�
                        [--reality-inner vless|anytls] [--yes]
                                         新加 AnyTLS 未给端口默认随机高位 ${RANDOM_PORT_MIN}-${RANDOM_PORT_MAX}；
                                         Reality 内层默认 vless，anytls 不是所有客户端都支持
-                                        （Clash/mihomo 不支持，v2rayN 导入后需把 tls 改为 reality）
+                                        （Clash/mihomo、Anywhere 不支持；小火箭、misub、v2rayN 可正常导入）
   ./install.sh disable <功能>[,<功能>...] [--yes]
                                         真删除：配置/凭据/绑定/节点全清、无反悔（delete 同效）；
                                         可多选逗号分隔一次删多个，不能删光全部协议

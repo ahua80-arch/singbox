@@ -2,7 +2,7 @@
 
 轻量二进制部署脚本：sing-box 为主，选 CDN/伪装站另加 nginx，选 Tunnel 另装 cloudflared；需要域名时配合 Cloudflare API 做 DNS、DDNS 与 ACME DNS-01 证书。中转出站绑定入站才生成节点，不绑只存储。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v3.2.1（稳定版）
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v3.2.2（稳定版）
 - Debian / Ubuntu + systemd、amd64 / arm64、root。**按协议分三档**（混合勾选按最高档，中转机同样全功能安装）：
 
   | 档 | 协议 | 域名/伪装站 |
@@ -23,7 +23,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
 1. 先选协议：多选、**默认全不选**、至少选一个，按最高档决定后续流程。各阶段输 `0` 或 Ctrl-D 取消。
 2. 一档（Reality/SS2022）不问域名直接装，节点链接用本机 IP，**IP 变化后需重新导入**。二/三档输 Cloudflare API Token（隐藏输入），无效或无可用域名直接提示无法继续；三档再建伪装站 + nginx（有可用证书备份时自动设置域名/公司名、同步 DNS、复用证书；无备份时定公司名与伪装域名，前缀默认公司名首词小写，并选主域名）。
 3. 选 CDN 才建 CDN 域名+证书（证书只含 CDN 域名），选 Tunnel 才建隧道，不选不建。只有伪装、CDN、Tunnel 三个子域名，没有节点域名。
-4. Reality 域名完整输入，内层可选 VLESS+Vision（默认）或 AnyTLS（连接复用+填充；不是所有客户端都支持，Clash/mihomo、Anywhere 不支持，v2rayN 导入后把 tls 改为 reality，小火箭、misub 可正常导入）；AnyTLS 端口默认随机高位（20000–59999），回车即用，可自定或输 `random` 重抽；Hy2 混淆默认 gecko，可选 salamander 或关闭。
+4. Reality 域名完整输入，内层可选 VLESS+Vision（默认）或 AnyTLS（连接复用+填充；不是所有客户端都支持，Clash/mihomo、Anywhere 不支持，小火箭、misub、v2rayN 可正常导入）；AnyTLS 端口默认随机高位（20000–59999），回车即用，可自定或输 `random` 重抽；Hy2 混淆默认 gecko，可选 salamander 或关闭。
 5. 节点名前缀默认自动「国旗+国家-公司首词」（如 `🇸🇬 SG-ZENIX`），可自定义或无前缀；再问自定义出站与 WARP（默认关），确认后执行，失败自动回滚。装完直接进入查看节点。
 
 ## 菜单与常用命令
@@ -56,9 +56,10 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
 
 只降低被识别与封锁的概率，不保证不被封，不做假防护。
 
-- **Reality 为主力**：目标用第三方大站，Vision + chrome 指纹。内层默认 VLESS+Vision；可选 AnyTLS 内层（连接复用+填充，节点名标 AnyTLS-Reality），但不是所有客户端都支持：小火箭可正常导入（shortid 等参数齐全），misub 可添加、测速与订阅分发，v2rayN 导入后把 tls 改为 reality，Clash/mihomo 明确不支持（YAML 省略该节点）、Anywhere 不支持。切换内层走删 Reality 重加。**目标域名绝不能偷自己的域名，也不要用套了 CDN 的域名**：伪装/CDN 域名是黄云、公开可达且证书在 CT 日志可见，偷自己等于把自有域名与节点公开绑定，易被扫描并被当 ProxyIP 盗刷流量。目标能否用由用户导入实测。
+- **Reality 为主力**：目标用第三方大站，Vision + chrome 指纹。内层默认 VLESS+Vision；可选 AnyTLS 内层（连接复用+填充，节点名标 AnyTLS-Reality），但不是所有客户端都支持：小火箭、misub、v2rayN 可正常导入，Clash/mihomo 明确不支持（YAML 省略该节点）、Anywhere 不支持。切换内层走删 Reality 重加。**目标域名绝不能偷自己的域名，也不要用套了 CDN 的域名**：伪装/CDN 域名是黄云、公开可达且证书在 CT 日志可见，偷自己等于把自有域名与节点公开绑定，易被扫描并被当 ProxyIP 盗刷流量。目标能否用由用户导入实测。
 - **伪装站按需建**：只在三档（独立 AnyTLS/Hy2 需要 SNI/证书载体）才建；只用 Reality/SS2022 免域名，只用 CDN/Tunnel 不建伪装站——这两条路本身抗封锁强，不需要伪装站。伪装站是黄云 + 真证书的公司内部门户页，域名、证书、站内身份一致；文案/配色/登录接口/结构每台随机生成并沿用。登录框不收集凭据。
 - **AnyTLS 为备用**：随机高位端口，SNI/证书用伪装域名，padding 每台随机。官方入站无 fallback，认证失败直接断开，nginx SNI 前置也挡不住带正确 SNI 的主动探测，抗探测以 Reality 为主力。
+- **Reality 不通先对照排查**：Reality 节点不通不一定是 VPS 问题，可能是目标域名失效。同时装独立 AnyTLS 时用它对照（连 IP 字面量、SNI 只作证书校验，伪装域名 DNS 失效不影响）：独立 AnyTLS 通而 Reality 不通，优先怀疑目标域名失效或 443 被针对；两者都不通才是 VPS/IP/商家网络问题。
 - **Hysteria2**：UDP 443，默认 gecko 混淆（分片大小每台随机），可换 salamander 或关闭，masquerade 指向伪装站。gecko 需客户端 sing-box 1.14+ / mihomo 1.19.34+ / hysteria 2.9.2+，v2rayNG 旧版（如 2.3.15）可能握手失败，可换客户端或改 salamander。
 - **CDN / Tunnel 备用，二选一优先 Tunnel**：客户端连优选地址（默认域名 `cf.090227.xyz:443`，可改域名/IP 与端口，修改菜单或空白回车恢复默认），靠秘密 WS 路径 + UUID，根路径等其余路径有伪装站回伪装站、无伪装站 404。CDN 性能好只是理论上：实际优选 IP 经常被 Cloudflare error 1034 限制（分段授权，部分 IP 段对普通橙云域名返回 403），就优选 IP 而言不如 Tunnel——Tunnel 优选不受 1034 限制，且 cloudflared 主动外连、不暴露回源端口，IP 被封仍有路。CDN 保留作不想装 cloudflared 时的备选。两者代价都是多一跳延迟，且只有 TCP，UDP/游戏仍靠直连协议。
 - **优选 IP 检验**：填优选 IP 时脚本自动拿 CDN 域名验一遍 1034，不通会提示改用默认域名或执意使用；主菜单「检验优选 IP」可单独验（`IP` 或 `IP:端口`）。检验只判通不通，延迟好坏仍以本地测速为准。
