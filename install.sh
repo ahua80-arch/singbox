@@ -45,7 +45,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="3.2.2"
+SCRIPT_VERSION="3.3.0"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -18736,7 +18736,8 @@ cmd_enable() {
     if [ "${feature}" = "reality" ]; then
         # 新加 Reality 定内层：预设照用，交互箭头选（默认
         # VLESS+Vision，AnyTLS 选项带客户端兼容提醒），
-        # 非交互默认 vless。切换内层走删 reality 重加。
+        # 非交互默认 vless。装好后切换内层走修改菜单
+        # 「切换 Reality 内层」原地切换，不用删重加。
         collect_reality_inner_interactive || return 1
     fi
     derive_domains
@@ -19249,6 +19250,58 @@ cmd_set_reality_domain() {
     CFG_REALITY_TARGET="${domain}"
     finish_change
     log "Reality 域名已改为 ${domain}。"
+    print_client_info
+}
+
+cmd_set_reality_inner() {
+    # 原地切换 Reality 内层（vless <-> anytls）：只装 Reality
+    # 一个协议时删重加被「至少保留一个协议」拦住，必须有
+    # 原地切换入口。目标域名/密钥对/short ID/主端口/出站
+    # 绑定全保留，只换内层凭据（uuid 与 reality_anytls_password
+    # 一并清掉重生成，旧链接不复活）；节点链接变化须重新导入。
+    require_installed
+    feature_enabled reality || die "reality 功能未启用。先 $0 enable reality。"
+    local target cur cur_display target_display
+    target="$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')"
+    case "${target}" in
+        vless|anytls) ;;
+        *) die "用法: $0 set-reality-inner <vless|anytls>（当前内层 $(reality_inner_display)；anytls ${REALITY_ANYTLS_CLIENT_NOTE}）" ;;
+    esac
+    cur="$(reality_inner)"
+    cur_display="$(reality_inner_display)"
+    if [ "${target}" = "anytls" ]; then
+        target_display="AnyTLS"
+    else
+        target_display="VLESS+Vision"
+    fi
+    if [ "${target}" = "${cur}" ]; then
+        log "Reality 内层已经是 ${cur_display}。"
+        return 0
+    fi
+    local note="目标域名/密钥/short ID/主端口/出站绑定保留，只换内层凭据；节点链接变化须重新导入，旧链接重启后失效。"
+    if [ "${target}" = "anytls" ]; then
+        note="${note}提醒: AnyTLS 内层${REALITY_ANYTLS_CLIENT_NOTE}。"
+    fi
+    confirm "确认把 Reality 内层从 ${cur_display} 改为 ${target_display}？（${note}）" || return 1
+    begin_change
+    install_traps
+    CFG_REALITY_INNER="${target}"
+    # 切到 AnyTLS 且此前无填充方案（没装过独立 AnyTLS）时
+    # 现生成；切回 vless 保留方案（独立 AnyTLS 可能在用，
+    # 再切回来沿用同一套）。
+    [ "${target}" = "anytls" ] && ensure_anytls_padding
+    # 全部出站（含 direct 与未绑 Reality 的中转）的 Reality
+    # 内层凭据清掉重生成：绑定不变，绑了 Reality 的按新内层
+    # 补凭据，未绑的只清残留、防日后绑定时旧凭据复活。
+    # 任一文件失败 die 触发事务回滚，不留新旧混搭。
+    local name
+    for name in $(all_outbound_names); do
+        [ -f "${CREDENTIALS_DIR}/${name}.json" ] || continue
+        reset_credential_fields "${name}" reality \
+            || die "重置出站 ${name} 的 Reality 内层凭据失败，已回滚。"
+    done
+    finish_change
+    log "Reality 内层已改为 ${target_display}，请重新导入 Reality 节点。"
     print_client_info
 }
 
@@ -21982,6 +22035,7 @@ menu_modify() {
             '9) 改节点名前缀' \
             '10) WARP 域名分流（开关/改域名/重新注册）' \
             '11) Hy2 混淆类型（gecko / salamander / 关）' \
+            '12) 切换 Reality 内层（VLESS+Vision / AnyTLS）' \
             '0) 返回' || return 0
         choice="${MENU_CHOICE}"
         case "${choice}" in
@@ -22171,6 +22225,32 @@ menu_modify() {
                     esac
                 done
                 ;;
+            12)
+                # 子菜单循环：子输入取消回本子菜单，
+                # 本子菜单选 0 才回修改菜单。只装 Reality
+                # 也能切（原地切换，不走删重加）。
+                while :; do
+                    if [ -f "${ENV_PATH}" ]; then
+                        read_env_file soft 2>/dev/null || break
+                    fi
+                    if ! feature_enabled reality; then
+                        printf 'Reality 未启用，先在增删协议里添加。\n\n'
+                        break
+                    fi
+                    menu_choose "Reality 内层（当前 $(reality_inner_display)；目标域名/密钥/绑定保留，只换内层凭据，链接须重新导入）:" \
+                        '0' '返回' '选择: ' \
+                        '1) VLESS+Vision' \
+                        "2) AnyTLS（连接复用+填充；${REALITY_ANYTLS_CLIENT_NOTE}）" \
+                        '0) 返回' || break
+                    answer="${MENU_CHOICE}"
+                    case "$(normalize_number "${answer}")" in
+                        1) menu_run cmd_set_reality_inner vless ;;
+                        2) menu_run cmd_set_reality_inner anytls ;;
+                        0|'') break ;;
+                        *) invalid_input '请选 1/2/0。' ;;
+                    esac
+                done
+                ;;
             0|'') return 0 ;;
             *) invalid_input '请重选。' ;;
         esac
@@ -22337,6 +22417,11 @@ singbox-lite ${SCRIPT_VERSION}: 全二进制轻量版（sing-box，选 CDN/伪�
   ./install.sh set-cdn-origin-port <端口|random> [--yes]
   ./install.sh set-cdn-preferred-domain <域名/IP[:端口]> [--yes]   默认 ${DEFAULT_CDN_PREFERRED_DOMAIN}
   ./install.sh set-reality-domain <完整域名> [--yes]
+  ./install.sh set-reality-inner <vless|anytls> [--yes]
+                                        切换 Reality 内层（目标域名/密钥/short ID/绑定保留，
+                                        只换内层凭据，链接变化须重新导入；只装 Reality 也能切；
+                                        anytls 不是所有客户端都支持
+                                        （Clash/mihomo、Anywhere 不支持；小火箭、misub、v2rayN 可正常导入））
   ./install.sh set-domain <camo|cdn|tunnel> <前缀> [主域名] [--yes]
   ./install.sh set-token [--yes]        更换 CF Token（验证通过才替换）
   ./install.sh reset-credentials [协议|cdn-path|tunnel-path|all] [出站名] [--yes]
@@ -22429,7 +22514,7 @@ cli_validate_opts() {
         add-outbound|edit-outbound|set-binding) allowed=" --bind --yes " ;;
         disable|delete|remove-outbound|rename-outbound|set-port|set-anytls-port|\
         set-cdn-origin-port|set-cdn-preferred-domain|set-reality-domain|\
-        set-hy2-obfs|set-domain|set-token|reset-credentials|set-node-name-prefix|check-preferred-ip)
+        set-reality-inner|set-hy2-obfs|set-domain|set-token|reset-credentials|set-node-name-prefix|check-preferred-ip)
             allowed=" --yes " ;;
         warp)
             case "${sub}" in
@@ -22521,7 +22606,7 @@ main() {
                     case "$2" in --*) ;; *) shift; cmd_arg2="$1" ;; esac
                 fi ;;
             remove-outbound|enable|disable|delete|set-port|set-anytls-port|set-cdn-origin-port|\
-            set-cdn-preferred-domain|set-reality-domain|set-hy2-obfs)
+            set-cdn-preferred-domain|set-reality-domain|set-reality-inner|set-hy2-obfs)
                 cli_set_cmd "$1"
                 cmd="$1"; shift
                 [ $# -gt 0 ] || die "用法: $0 ${cmd} <参数>"
@@ -22768,6 +22853,7 @@ main() {
         set-cdn-preferred-domain) cmd_set_cdn_preferred_domain "${cmd_arg}" ;;
         check-preferred-ip) cmd_check_preferred_ip "${cmd_arg}" ;;
         set-reality-domain) cmd_set_reality_domain "${cmd_arg}" ;;
+        set-reality-inner) cmd_set_reality_inner "${cmd_arg}" ;;
         set-domain) cmd_set_domain "${cmd_arg}" "${cmd_arg2}" "${cmd_arg3}" ;;
         set-token) cmd_set_token "${CLOUDFLARE_TOKEN:-}" ;;
         reset-credentials) cmd_reset_credentials "${cmd_arg:-all}" "${cmd_arg2}" ;;

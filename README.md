@@ -2,7 +2,7 @@
 
 轻量二进制部署脚本：sing-box 为主，选 CDN/伪装站另加 nginx，选 Tunnel 另装 cloudflared；需要域名时配合 Cloudflare API 做 DNS、DDNS 与 ACME DNS-01 证书。中转出站绑定入站才生成节点，不绑只存储。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v3.2.2（稳定版）
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v3.3.0（稳定版）
 - Debian / Ubuntu + systemd、amd64 / arm64、root。**按协议分三档**（混合勾选按最高档，中转机同样全功能安装）：
 
   | 档 | 协议 | 域名/伪装站 |
@@ -31,7 +31,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
 运行 `singbox`：查看节点 / 修改 / 卸载 / 健康自检（doctor）/ 节点连通性自测 / 查看日志 / 查看脚本设置/状态 / 修复（repair）。
 
 - 查看节点按 IPv4 / IPv6 / CDN / Tunnel 分组；`singbox show yaml` 出 Clash YAML，`show all` 出全量。
-- 修改：增删协议（可多选，不能删光；伪装站不是协议）、出站管理、改端口/域名/前缀/凭据、Hy2 混淆、换 Token、WARP。后加协议自动升档（免域名加 CDN/Tunnel 时才要求 CF API 并建 nginx，Reality 退到 nginx 后但链接不变；加 AnyTLS/Hy2 时才建伪装站），删协议不反向迁移、伪装站/nginx/证书保留。改 AnyTLS 端口或 Hy2 混淆后须重新导入节点。
+- 修改：增删协议（可多选，不能删光；伪装站不是协议）、出站管理、改端口/域名/前缀/凭据、Hy2 混淆、切换 Reality 内层、换 Token、WARP。后加协议自动升档（免域名加 CDN/Tunnel 时才要求 CF API 并建 nginx，Reality 退到 nginx 后但链接不变；加 AnyTLS/Hy2 时才建伪装站），删协议不反向迁移、伪装站/nginx/证书保留。改 AnyTLS 端口、Hy2 混淆或 Reality 内层后须重新导入节点。
 - `doctor` 只读自检不报假警报；`test-nodes` 实连报出口 IP；`logs`/`status`/`repair` 看日志、状态、按保存状态修复。存量 Tunnel 升级后运行一次 `singbox repair` 同步 ingress 分流。
 - 选择均为上下键：多选打勾（空格勾选、`a` 全选），单选与确认回车选定，数字键/`y`/`n` 直达，`q` 返回。
 - 菜单不设更新项：每次运行自动检查更新（脚本/sing-box/nginx/acme.sh，Tunnel 另含 cloudflared），缓存 6 小时，有更新才打勾多选，失败静默；`singbox check-update` 强制实查。需要 repair 才生效的版本，更新后会询问是否立即 repair；节点不能使用时先 `singbox repair` 再重新导入。
@@ -56,7 +56,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
 
 只降低被识别与封锁的概率，不保证不被封，不做假防护。
 
-- **Reality 为主力**：目标用第三方大站，Vision + chrome 指纹。内层默认 VLESS+Vision；可选 AnyTLS 内层（连接复用+填充，节点名标 AnyTLS-Reality），但不是所有客户端都支持：小火箭、misub、v2rayN 可正常导入，Clash/mihomo 明确不支持（YAML 省略该节点）、Anywhere 不支持。切换内层走删 Reality 重加。**目标域名绝不能偷自己的域名，也不要用套了 CDN 的域名**：伪装/CDN 域名是黄云、公开可达且证书在 CT 日志可见，偷自己等于把自有域名与节点公开绑定，易被扫描并被当 ProxyIP 盗刷流量。目标能否用由用户导入实测。
+- **Reality 为主力**：目标用第三方大站，Vision + chrome 指纹。内层默认 VLESS+Vision；可选 AnyTLS 内层（连接复用+填充，节点名标 AnyTLS-Reality），但不是所有客户端都支持：小火箭、misub、v2rayN 可正常导入，Clash/mihomo 明确不支持（YAML 省略该节点）、Anywhere 不支持。切换内层在修改菜单原地切换（只装 Reality 也能切）：目标域名、密钥、short ID、出站绑定保留，只换内层凭据，链接变化须重新导入、旧链接失效。**目标域名绝不能偷自己的域名，也不要用套了 CDN 的域名**：伪装/CDN 域名是黄云、公开可达且证书在 CT 日志可见，偷自己等于把自有域名与节点公开绑定，易被扫描并被当 ProxyIP 盗刷流量。目标能否用由用户导入实测。
 - **伪装站按需建**：只在三档（独立 AnyTLS/Hy2 需要 SNI/证书载体）才建；只用 Reality/SS2022 免域名，只用 CDN/Tunnel 不建伪装站——这两条路本身抗封锁强，不需要伪装站。伪装站是黄云 + 真证书的公司内部门户页，域名、证书、站内身份一致；文案/配色/登录接口/结构每台随机生成并沿用。登录框不收集凭据。
 - **AnyTLS 为备用**：随机高位端口，SNI/证书用伪装域名，padding 每台随机。官方入站无 fallback，认证失败直接断开，nginx SNI 前置也挡不住带正确 SNI 的主动探测，抗探测以 Reality 为主力。
 - **Reality 不通先对照排查**：Reality 节点不通不一定是 VPS 问题，可能是目标域名失效。同时装独立 AnyTLS 时用它对照（连 IP 字面量、SNI 只作证书校验，伪装域名 DNS 失效不影响）：独立 AnyTLS 通而 Reality 不通，优先怀疑目标域名失效或 443 被针对；两者都不通才是 VPS/IP/商家网络问题。
