@@ -2,7 +2,7 @@
 
 轻量二进制部署脚本：sing-box 为主，选 CDN/伪装站另加 nginx，选 Tunnel 另装 cloudflared；需要域名时配合 Cloudflare API 做 DNS、DDNS 与 ACME DNS-01 证书。中转出站绑定入站才生成节点，不绑只存储。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v3.3.1（稳定版）
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v3.3.2（稳定版）
 - Debian / Ubuntu + systemd、amd64 / arm64、root。**按协议分三档**（混合勾选按最高档，中转机同样全功能安装）：
 
   | 档 | 协议 | 域名/伪装站 |

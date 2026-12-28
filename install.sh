@@ -45,7 +45,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="3.3.1"
+SCRIPT_VERSION="3.3.2"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -13550,18 +13550,31 @@ rollback_update_singbox() {
     local fail=0
     if [ "${armed}" -eq 1 ]; then
         warn "sing-box 更新中断/失败，正在恢复旧二进制与旧配置..."
+        # 武装后旧二进制备份必然已生成：缺失（外部清理 TMP/
+        # 文件系统异常）是恢复失败，不能跳过假报已恢复旧版。
+        # 旧配置备份为空合法（未重写配置），已设路径但文件
+        # 缺失同样判失败。
         if [ -n "${old_bin}" ] && [ -f "${old_bin}" ]; then
             install -m 0755 "${old_bin}" "${BIN_PATH}" \
                 || { warn "恢复旧 sing-box 二进制失败，请手动处理 ${BIN_PATH}。"; fail=1; }
+        else
+            warn "旧 sing-box 二进制备份缺失（${old_bin:-未记录}），无法恢复旧二进制，请手动处理 ${BIN_PATH}。"
+            fail=1
         fi
-        if [ -n "${old_cfg_bak}" ] && [ -f "${old_cfg_bak}" ]; then
-            mv "${old_cfg_bak}" "${CONFIG_PATH}" \
-                || { warn "恢复旧配置失败，请手动处理 ${CONFIG_PATH}。"; fail=1; }
-            if [ "${fail}" -eq 0 ]; then
-                chmod 600 "${CONFIG_PATH}" \
-                    || { warn "恢复旧配置权限失败。"; fail=1; }
-                chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" \
-                    || { warn "恢复旧配置属主失败，服务用户可能读不到配置。"; fail=1; }
+        if [ -n "${old_cfg_bak}" ]; then
+            if [ -f "${old_cfg_bak}" ]; then
+                if mv "${old_cfg_bak}" "${CONFIG_PATH}"; then
+                    chmod 600 "${CONFIG_PATH}" \
+                        || { warn "恢复旧配置权限失败。"; fail=1; }
+                    chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" \
+                        || { warn "恢复旧配置属主失败，服务用户可能读不到配置。"; fail=1; }
+                else
+                    warn "恢复旧配置失败，请手动处理 ${CONFIG_PATH}。"
+                    fail=1
+                fi
+            else
+                warn "旧配置备份缺失（${old_cfg_bak}），无法恢复旧配置，请手动处理 ${CONFIG_PATH}。"
+                fail=1
             fi
         fi
         [ -n "${new_cfg}" ] && { rm -f "${new_cfg}" || fail=1; }
@@ -13617,6 +13630,11 @@ rollback_update_cloudflared() {
         done
         restore_path "${backup}" logrotate "${LOGROTATE_PATH}" \
             || { warn "恢复旧 logrotate 配置失败，请手动处理。"; fail=1; }
+    else
+        # 武装后快照必然已生成：缺失是恢复失败，不能只恢复
+        # systemd 状态就假报已恢复旧版。
+        warn "cloudflared 更新备份缺失（${backup:-未记录}），无法恢复旧二进制与 unit，请手动处理。"
+        fail=1
     fi
     if ! systemctl daemon-reload >/dev/null 2>&1; then
         warn "回滚时 systemctl daemon-reload 失败：磁盘上是旧 unit、systemd 内存里可能仍是新 unit，请手动 systemctl daemon-reload 后确认。"
