@@ -2,7 +2,7 @@
 
 轻量二进制部署脚本：sing-box + nginx（选 Tunnel 另装 cloudflared），配合 Cloudflare API 做 DNS、DDNS 与 ACME DNS-01 证书。中转出站绑定入站才生成节点，不绑只存储。
 
-- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v3.0.7（稳定版）
+- 仓库：<https://github.com/ahua80-arch/singbox>，当前版本 v3.1.0（稳定版）
 - Debian / Ubuntu + systemd、amd64 / arm64、root；**必须有 Cloudflare 托管域名**，无域名无法使用，中转机同样全功能安装。
 - 不用 Docker、不带面板，快捷命令 `singbox` 管理。已有二进制 nginx 可共用（需 stream），有 Docker nginx 的机器不建议用。
 - 要么安装、要么卸载：没有备份/恢复、订阅、流量统计、多用户、二维码、BBR。
@@ -16,7 +16,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
 1. 输 Cloudflare API Token（隐藏输入）；无效或无可用域名直接提示无法继续。各阶段输 `0` 或 Ctrl-D 取消。
 2. 建伪装站 + nginx。有可用证书备份时自动设置域名/公司名、同步 DNS、复用证书；无备份时定公司名与伪装域名（前缀默认公司名首词小写）并选主域名。
 3. 选协议：多选、**默认全不选**、至少选一个。选 CDN 才建 CDN 域名+证书，选 Tunnel 才建隧道，不选不建。只有伪装、CDN、Tunnel 三个子域名，没有节点域名。
-4. Reality 域名完整输入；AnyTLS 端口默认随机高位（20000–59999），回车即用，可自定或输 `random` 重抽；Hy2 混淆默认 gecko，可选 salamander 或关闭。
+4. Reality 域名完整输入，内层可选 VLESS+Vision（默认）或 AnyTLS（连接复用+填充；不是所有客户端都支持，Clash/mihomo、Anywhere 不支持，v2rayN 导入后把 tls 改为 reality，小火箭、misub 可正常导入）；AnyTLS 端口默认随机高位（20000–59999），回车即用，可自定或输 `random` 重抽；Hy2 混淆默认 gecko，可选 salamander 或关闭。
 5. 节点名前缀默认自动「国旗+国家-公司首词」（如 `🇸🇬 SG-ZENIX`），可自定义或无前缀；再问自定义出站与 WARP（默认关），确认后执行，失败自动回滚。装完直接进入查看节点。
 
 ## 菜单与常用命令
@@ -33,7 +33,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
 
 | 协议 | 说明 | 对外端口 |
 |---|---|---|
-| Reality | VLESS + Reality，域名用户自备 | 主端口 TCP（默认 443） |
+| Reality | 内层 VLESS+Vision（默认）或 AnyTLS，域名用户自备 | 主端口 TCP（默认 443） |
 | AnyTLS | 伪装域名正规证书，填充每台随机 | AnyTLS 端口 TCP（默认随机 20000–59999） |
 | Hysteria2 | UDP，混淆默认 gecko，masquerade 伪装站 | 主端口同号 UDP（默认 443） |
 | CDN | VLESS + WS + TLS，经橙云回源 | 客户端 443 |
@@ -49,7 +49,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ahua80-arch/singbox/main/ins
 
 只降低被识别与封锁的概率，不保证不被封，不做假防护。
 
-- **Reality 为主力**：目标用第三方大站，Vision + chrome 指纹。**目标域名绝不能偷自己的域名，也不要用套了 CDN 的域名**：伪装/CDN 域名是黄云、公开可达且证书在 CT 日志可见，偷自己等于把自有域名与节点公开绑定，易被扫描并被当 ProxyIP 盗刷流量。目标能否用由用户导入实测。
+- **Reality 为主力**：目标用第三方大站，Vision + chrome 指纹。内层默认 VLESS+Vision；可选 AnyTLS 内层（连接复用+填充，节点名标 AnyTLS-Reality），但不是所有客户端都支持：小火箭可正常导入（shortid 等参数齐全），misub 可添加、测速与订阅分发，v2rayN 导入后把 tls 改为 reality，Clash/mihomo 明确不支持（YAML 省略该节点）、Anywhere 不支持。切换内层走删 Reality 重加。**目标域名绝不能偷自己的域名，也不要用套了 CDN 的域名**：伪装/CDN 域名是黄云、公开可达且证书在 CT 日志可见，偷自己等于把自有域名与节点公开绑定，易被扫描并被当 ProxyIP 盗刷流量。目标能否用由用户导入实测。
 - **伪装站**：黄云 + 真证书的公司内部门户页，域名、证书、站内身份一致；文案/配色/登录接口/结构每台随机生成并沿用。登录框不收集凭据。
 - **AnyTLS 为备用**：随机高位端口，SNI/证书用伪装域名，padding 每台随机。官方入站无 fallback，认证失败直接断开，nginx SNI 前置也挡不住带正确 SNI 的主动探测，抗探测以 Reality 为主力。
 - **Hysteria2**：UDP 443，默认 gecko 混淆（分片大小每台随机），可换 salamander 或关闭，masquerade 指向伪装站。gecko 需客户端 sing-box 1.14+ / mihomo 1.19.34+ / hysteria 2.9.2+，v2rayNG 旧版（如 2.3.15）可能握手失败，可换客户端或改 salamander。

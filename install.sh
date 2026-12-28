@@ -5,7 +5,8 @@
 # 有效后统一建伪装站 + nginx，再选节点协议（默认一个都不选，至少选一个；
 # CDN 选了才建其域名+证书，不选不建；无 install-relay 无域名入口，
 # 中转机同样全功能安装、任选协议作中转入站）：
-#   reality  VLESS+Reality，SNI 为用户输入的域名（不扫描、不验可用性）
+#   reality  Reality（内层 VLESS+Vision 默认 / AnyTLS 可选），
+#            SNI 为用户输入的域名（不扫描、不验可用性）
 #   anytls   AnyTLS 独立 TCP 端口（默认随机高位 20000-59999，
 #            可自定），TLS 用伪装域名+证书，
 #            填充方案每台随机（服务端下发，客户端零改动）
@@ -41,7 +42,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="3.0.7"
+SCRIPT_VERSION="3.1.0"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -159,6 +160,7 @@ WITH_FEATURES=""
 CLI_PORT=""
 CLI_CDN_ORIGIN_PORT=""
 CLI_ANYTLS_PORT=""
+CLI_REALITY_INNER=""
 CLI_BIND_FEATURES=""
 CLI_BIND_SET=0
 CLI_NODE_NAME_PREFIX=""
@@ -243,6 +245,8 @@ BACKUP_DETECTED_ENDDATE="" BACKUP_DETECTED_REASON=""
 #           / port 合法才去前导零 / lower 小写 / source 枚举
 #           manual|auto 否则清空 / ddns 非数字归 0 后去前导零
 #           / hy2type 小写+枚举 / warpmode 小写+旧别名归一
+#           / realityinner 只小写（非法值保留，由校验明确报错，
+#           不静默清空改语义）
 #   模式: rw 读写 / meta STATE_VERSION、SCRIPT_VERSION
 #         readonly 只读旧键（NODE_DOMAIN，不写回）
 #         ignore 旧键忽略（NODE_PREFIX、WARP_ORG、WARP_EMAIL）
@@ -281,6 +285,7 @@ CFG_FIELD_REGISTRY=(
     "REALITY_PRIVATE_KEY_B64|CFG_REALITY_PRIVATE_KEY||b64|0|-|rw"
     "REALITY_PUBLIC_KEY|CFG_REALITY_PUBLIC_KEY||plain|19|-|rw"
     "REALITY_SHORT_ID|CFG_REALITY_SHORT_ID||plain|20|-|rw"
+    "REALITY_INNER|CFG_REALITY_INNER||plain|49|realityinner|rw"
     "HY2_OBFS|CFG_HY2_OBFS|1|plain|0|number|rw"
     "HY2_OBFS_TYPE|CFG_HY2_OBFS_TYPE||plain|42|hy2type|rw"
     "HY2_GECKO_MIN|CFG_HY2_GECKO_MIN||plain|43|number|rw"
@@ -1188,6 +1193,29 @@ join_domain() {
 feature_enabled() {
     case ",${CFG_FEATURES}," in *",$1,"*) return 0 ;; *) return 1 ;; esac
 }
+
+reality_inner() {
+    # Reality 内层协议：存量状态无 REALITY_INNER（空）按 vless，
+    # 老机器零影响；非法值原样输出，由 validate_cfg_domains
+    # 等校验入口明确报错，不在这里静默归一。
+    case "${CFG_REALITY_INNER:-}" in
+        '') printf 'vless' ;;
+        *) printf '%s' "${CFG_REALITY_INNER}" ;;
+    esac
+}
+
+reality_inner_anytls() {
+    feature_enabled reality && [ "$(reality_inner)" = "anytls" ]
+}
+
+reality_inner_display() {
+    case "$(reality_inner)" in
+        anytls) printf 'AnyTLS' ;;
+        *) printf 'VLESS+Vision' ;;
+    esac
+}
+
+REALITY_ANYTLS_CLIENT_NOTE="不是所有客户端都支持（Clash/mihomo、Anywhere 不支持；v2rayN 导入后把 tls 改为 reality；小火箭、misub 可正常导入）"
 
 valid_feature() {
     # $1 是否为已知功能名（含 camo）。先挡 glob 字符，避免
@@ -3775,10 +3803,11 @@ gen_credentials() {
     mkdir -p "${CREDENTIALS_DIR}" || return 1
     chmod 700 "${CREDENTIALS_DIR}" || return 1
     local file="${CREDENTIALS_DIR}/${name}.json"
-    local uuid="" anytls_pw="" hy2_pw="" cdn_uuid="" tunnel_uuid="" ss_psk="" old_bindings=""
+    local uuid="" anytls_pw="" reality_anytls_pw="" hy2_pw="" cdn_uuid="" tunnel_uuid="" ss_psk="" old_bindings=""
     if [ -f "${file}" ]; then
         uuid="$(cred_field "${name}" uuid)"
         anytls_pw="$(cred_field "${name}" anytls_password)"
+        reality_anytls_pw="$(cred_field "${name}" reality_anytls_password)"
         hy2_pw="$(cred_field "${name}" hy2_password)"
         cdn_uuid="$(cred_field "${name}" cdn_uuid)"
         tunnel_uuid="$(cred_field "${name}" tunnel_uuid)"
@@ -3810,6 +3839,13 @@ gen_credentials() {
     done
     effective="${_eff}"
     case ",${effective}," in *",reality,"*) [ -n "${uuid}" ] || uuid="$(gen_uuid)" ;; esac
+    # Reality 内层 AnyTLS 用独立密码（与独立 AnyTLS 的
+    # anytls_password 分开生成/清理，删其一不影响另一条）。
+    if reality_inner_anytls; then
+        case ",${effective}," in
+            *",reality,"*) [ -n "${reality_anytls_pw}" ] || reality_anytls_pw="$(gen_password)" ;;
+        esac
+    fi
     case ",${effective}," in *",anytls,"*) [ -n "${anytls_pw}" ] || anytls_pw="$(gen_password)" ;; esac
     case ",${effective}," in *",hy2,"*) [ -n "${hy2_pw}" ] || hy2_pw="$(gen_password)" ;; esac
     case ",${effective}," in *",cdn,"*) [ -n "${cdn_uuid}" ] || cdn_uuid="$(gen_uuid)" ;; esac
@@ -3819,9 +3855,11 @@ gen_credentials() {
     # 生产者/chmod/mv 任一失败删 tmp 返回 1，绝不把截断的
     # tmp 发布成凭据文件（旧凭据原样保留）。
     SB_CRED_UUID="${uuid}" SB_CRED_ANYTLS="${anytls_pw}" \
+    SB_CRED_REALITY_ANYTLS="${reality_anytls_pw}" \
     SB_CRED_HY2="${hy2_pw}" SB_CRED_CDN="${cdn_uuid}" SB_CRED_TUNNEL="${tunnel_uuid}" \
     SB_CRED_SS="${ss_psk}" SB_CRED_BINDINGS="${bindings}" \
     jq -n '{uuid: $ENV.SB_CRED_UUID, anytls_password: $ENV.SB_CRED_ANYTLS,
+          reality_anytls_password: $ENV.SB_CRED_REALITY_ANYTLS,
           hy2_password: $ENV.SB_CRED_HY2, cdn_uuid: $ENV.SB_CRED_CDN, tunnel_uuid: $ENV.SB_CRED_TUNNEL,
           ss_user_psk: $ENV.SB_CRED_SS, bindings: $ENV.SB_CRED_BINDINGS}' \
         > "${file}.tmp" \
@@ -3838,13 +3876,14 @@ reset_credential_fields() {
     [ -f "${file}" ] || die "没有出站 ${name} 的凭据。"
     local jq_expr='.'
     case "${proto}" in
-        reality) jq_expr='.uuid = ""' ;;
+        reality) jq_expr='.uuid = "" | .reality_anytls_password = ""' ;;
         anytls) jq_expr='.anytls_password = ""' ;;
         hy2) jq_expr='.hy2_password = ""' ;;
         cdn) jq_expr='.cdn_uuid = ""' ;;
         tunnel) jq_expr='.tunnel_uuid = ""' ;;
         ss2022) jq_expr='.ss_user_psk = ""' ;;
-        all) jq_expr='.uuid = "" | .anytls_password = "" | .hy2_password = ""
+        all) jq_expr='.uuid = "" | .anytls_password = ""
+                        | .reality_anytls_password = "" | .hy2_password = ""
                         | .cdn_uuid = "" | .tunnel_uuid = "" | .ss_user_psk = ""' ;;
         *) die "未知协议: ${proto}" ;;
     esac
@@ -5795,12 +5834,23 @@ parse_outbound_link() {
             # trojan/hy2/tuic/anytls 本身即 TLS：security=none 等
             # 与协议矛盾的值不静默忽略（会误以为明文或降级）。
             case "${scheme}" in
-                trojan|hysteria2|hy2|tuic|anytls)
+                trojan|hysteria2|hy2|tuic)
                     case "${q_security}" in
                         ''|tls) ;;
                         *)
                             printf '%s:// 不支持的 security: %s（该协议固定 TLS）。\n' \
                                 "${scheme}" "${q_security}" >&2
+                            return 1 ;;
+                    esac
+                    ;;
+                anytls)
+                    # AnyTLS 可走普通 TLS，也可套 Reality
+                    # （security=reality+pbk/sid，本脚本杂交链接）。
+                    case "${q_security}" in
+                        ''|tls|reality) ;;
+                        *)
+                            printf 'anytls:// 不支持的 security: %s（可选 tls/reality）。\n' \
+                                "${q_security}" >&2
                             return 1 ;;
                     esac
                     ;;
@@ -6026,7 +6076,20 @@ parse_outbound_link() {
                     local password
                     password="$(url_decode "${userinfo}")"
                     [ -n "${password}" ] || { printf 'anytls:// 链接缺少密码。\n' >&2; return 1; }
-                    tls_json="$(build_tls_json "${q_sni}" "${q_fp}" "${q_alpn}" "${q_insecure}" "" "")"
+                    if [ "${q_security}" = "reality" ]; then
+                        if [ -z "${q_pbk}" ]; then
+                            printf 'anytls:// Reality 链接缺少 pbk（公钥）。\n' >&2
+                            return 1
+                        fi
+                        [ -n "${q_sni}" ] || q_sni="${host}"
+                        tls_json="$(build_tls_json "${q_sni}" "${q_fp:-chrome}" "${q_alpn}" 0 "${q_pbk}" "${q_sid}")"
+                    else
+                        if [ -n "${q_pbk}" ] || [ -n "${q_sid}" ]; then
+                            printf 'anytls:// 带 pbk/sid 但 security 不是 reality，已拒绝（不静默忽略 Reality 参数）。\n' >&2
+                            return 1
+                        fi
+                        tls_json="$(build_tls_json "${q_sni}" "${q_fp}" "${q_alpn}" "${q_insecure}" "" "")"
+                    fi
                     LINK_OUTBOUND_TYPE="anytls"
                     SB_LINK_PASSWORD="${password}" jq -n --arg tag "${tag}" --arg server "${host}" \
                         --argjson port "${port}" \
@@ -6097,7 +6160,7 @@ parse_env_file() {
             CLOUDFLARE_TOKEN|ZONE_NAME|CAMO_ZONE_NAME|CAMO_PREFIX|\
             CDN_PREFIX|TUNNEL_PREFIX|TUNNEL_NAME|CAMO_DOMAIN|CDN_DOMAIN|TUNNEL_DOMAIN|TUNNEL_ZONE_NAME|FEATURES|SINGBOX_PORT|\
             NODE_PORT|ANYTLS_PORT|CDN_ORIGIN_PORT|CDN_PREFERRED_DOMAIN|REALITY_DOMAIN|\
-            REALITY_TARGET|PUBLIC_IPV4|PUBLIC_IPV6|NODE_NAME_PREFIX|SS_PORT|\
+            REALITY_TARGET|REALITY_INNER|PUBLIC_IPV4|PUBLIC_IPV6|NODE_NAME_PREFIX|SS_PORT|\
             SS_ALLOW_IP|HY2_OBFS|HY2_OBFS_TYPE|ACME_EMAIL|FIREWALL_AUTO|\
             WARP_MODE|WARP_DOMAINS)
                 FILE_INPUT["${key}"]="${value}" ;;
@@ -6187,6 +6250,10 @@ validate_cfg_domains() {
         [ -n "${CFG_REALITY_TARGET}" ] \
             || die "reality 需要 REALITY_DOMAIN（用户输入的完整域名，脚本不扫描、不验可用性）。"
         validate_reality_target "${CFG_REALITY_TARGET}"
+        case "${CFG_REALITY_INNER:-}" in
+            ''|vless|anytls) ;;
+            *) die "REALITY_INNER 不合法: ${CFG_REALITY_INNER}（可选 vless/anytls，默认 vless）。" ;;
+        esac
     fi
     [ "${1:-}" = "skip-ports" ] || validate_port_conflicts
 }
@@ -6209,6 +6276,14 @@ load_input() {
     CFG_REALITY_TARGET="$(normalize_domain "$(input_value REALITY_DOMAIN)")"
     [ -n "${CFG_REALITY_TARGET}" ] \
         || CFG_REALITY_TARGET="$(normalize_domain "$(input_value REALITY_TARGET)")"
+    # Reality 内层：--reality-inner / REALITY_INNER，默认 vless；
+    # 非法值当场报错，不静默落盘。未选 reality 时不保留残值。
+    CFG_REALITY_INNER="$(printf '%s' "${CLI_REALITY_INNER:-$(input_value REALITY_INNER)}" | tr 'A-Z' 'a-z')"
+    case "${CFG_REALITY_INNER}" in
+        ''|vless) CFG_REALITY_INNER="vless" ;;
+        anytls) ;;
+        *) die "REALITY_INNER 不合法: ${CFG_REALITY_INNER}（可选 vless/anytls，默认 vless）。" ;;
+    esac
     CFG_PORT="${CLI_PORT:-$(input_value SINGBOX_PORT)}"
     [ -n "${CFG_PORT}" ] || CFG_PORT="$(input_value NODE_PORT)"
     [ -n "${CFG_PORT}" ] || CFG_PORT="${DEFAULT_PORT}"
@@ -6316,6 +6391,7 @@ load_input() {
         || die "缺少要安装的节点协议：用 --with reality,anytls,hy2,cdn,tunnel,ss2022 或 FEATURES 指定（默认一个都不选，至少选一个；伪装站+nginx 统一建）。"
     CFG_FEATURES="$(normalize_install_features "${features_input}")"
     validate_feature_selection "${CFG_FEATURES}"
+    feature_enabled reality || CFG_REALITY_INNER=""
     if feature_enabled cdn; then
         local origin_spec
         origin_spec="${CLI_CDN_ORIGIN_PORT:-$(input_value CDN_ORIGIN_PORT)}"
@@ -7015,6 +7091,10 @@ read_env_file() {
                     && ! validate_ipv6 "${!_nvar}"; then
                     printf -v "${_nvar}" '%s' "${!_nvar%.}"
                 fi
+                ;;
+            realityinner)
+                printf -v "${_nvar}" '%s' \
+                    "$(printf '%s' "${!_nvar}" | tr 'A-Z' 'a-z')"
                 ;;
             warpmode)
                 printf -v "${_nvar}" '%s' \
@@ -10395,7 +10475,12 @@ validate_inbound_users() {
     for proto in "${PROTOCOL_FEATURE_LIST[@]}"; do
         feature_enabled "${proto}" || continue
         case "${proto}" in
-            reality) field="uuid" ;;
+            reality)
+                if reality_inner_anytls; then
+                    field="reality_anytls_password"
+                else
+                    field="uuid"
+                fi ;;
             anytls) field="anytls_password" ;;
             hy2) field="hy2_password" ;;
             cdn) field="cdn_uuid" ;;
@@ -10520,7 +10605,36 @@ write_singbox_config() {
     local inbounds="" isep="" listen_addr="::"
     ipv6_stack_available || listen_addr="0.0.0.0"
     if feature_enabled reality; then
-        inbounds="${inbounds}${isep}
+        # 内层二选一：vless（默认，存量形态不变）/ anytls
+        # （连接复用+填充，users 为每出站独立密码）。tag、
+        # 内部端口、tls.reality 块与 nginx SNI 分流两内层
+        # 一致，doctor/test-nodes 按 type 区分。
+        local reality_users reality_padding_block=""
+        if reality_inner_anytls; then
+            reality_users="$(users_json_for reality reality_anytls_password)"
+            reality_padding_block="
+      \"padding_scheme\": $(anytls_padding_json),"
+            inbounds="${inbounds}${isep}
+    {
+      \"type\": \"anytls\",
+      \"tag\": \"vless-reality-in\",
+      \"listen\": \"127.0.0.1\",
+      \"listen_port\": ${INTERNAL_REALITY_PORT},
+      \"users\": [${reality_users}
+      ],${reality_padding_block}
+      \"tls\": {
+        \"enabled\": true,
+        \"server_name\": \"$(json_escape "${CFG_REALITY_TARGET}")\",
+        \"reality\": {
+          \"enabled\": true,
+          \"handshake\": { \"server\": \"$(json_escape "${CFG_REALITY_TARGET}")\", \"server_port\": 443 },
+          \"private_key\": \"$(json_escape "${CFG_REALITY_PRIVATE_KEY}")\",
+          \"short_id\": [\"$(json_escape "${CFG_REALITY_SHORT_ID}")\"]
+        }
+      }
+    }"
+        else
+            inbounds="${inbounds}${isep}
     {
       \"type\": \"vless\",
       \"tag\": \"vless-reality-in\",
@@ -10539,6 +10653,7 @@ write_singbox_config() {
         }
       }
     }"
+        fi
         isep=","
     fi
     if feature_enabled anytls; then
@@ -11063,7 +11178,9 @@ random_anytls_padding() {
 }
 
 ensure_anytls_padding() {
-    feature_enabled anytls || return 0
+    # 独立 AnyTLS 与 Reality 内层 AnyTLS 共用同一随机填充
+    # 方案；只选杂交（未勾独立 anytls）时也要生成。
+    feature_enabled anytls || reality_inner_anytls || return 0
     anytls_padding_valid "${CFG_ANYTLS_PADDING:-}" && return 0
     CFG_ANYTLS_PADDING="$(random_anytls_padding)"
 }
@@ -11160,6 +11277,56 @@ collect_hy2_obfs_interactive() {
         *) die "HY2_OBFS_TYPE 不合法: ${preset}（可选 gecko/salamander，默认 gecko）。" ;;
     esac
     prompt_hy2_obfs_type
+}
+
+prompt_reality_inner() {
+    # 交互选 Reality 内层（箭头单选/编号回退，回车默认
+    # VLESS+Vision）。AnyTLS 选项带客户端兼容提醒，让用户
+    # 知情选择。0/EOF 返回 1。
+    local answer="" default_key=1
+    [ "$(reality_inner)" = "anytls" ] && default_key=2
+    while :; do
+        menu_choose 'Reality 内层协议:' "${default_key}" '返回' \
+            "选择（回车=${default_key}）: " \
+            '1) VLESS+Vision（默认，客户端兼容最广）' \
+            "2) AnyTLS（连接复用+填充；${REALITY_ANYTLS_CLIENT_NOTE}）" \
+            '0) 返回' || return 1
+        answer="${MENU_CHOICE}"
+        case "$(normalize_number "${answer}")" in
+            ''|1) CFG_REALITY_INNER="vless"; return 0 ;;
+            2) CFG_REALITY_INNER="anytls"; return 0 ;;
+            0) return 1 ;;
+            *) invalid_input '请选 1/2/0。' ;;
+        esac
+    done
+}
+
+collect_reality_inner_interactive() {
+    # 选了 Reality 时定内层：--reality-inner/REALITY_INNER
+    # 预设照用（非法报错）；已选定（汇总页改协议/改域名回
+    # 到这里）不重复问、不丢选择；未选 Reality 清残值；
+    # 非交互未给预设默认 vless。
+    if ! feature_enabled reality; then
+        CFG_REALITY_INNER=""
+        return 0
+    fi
+    local preset
+    preset="$(printf '%s' "${CLI_REALITY_INNER:-$(input_value REALITY_INNER)}" | tr 'A-Z' 'a-z')"
+    case "${preset}" in
+        vless|anytls) CFG_REALITY_INNER="${preset}"; return 0 ;;
+        '') ;;
+        *) die "REALITY_INNER 不合法: ${preset}（可选 vless/anytls，默认 vless）。" ;;
+    esac
+    case "${CFG_REALITY_INNER:-}" in
+        vless|anytls) return 0 ;;
+    esac
+    # 非 tty 时 menu_choose 回退编号输入（与其它 collect 一致）；
+    # --yes 未给预设才默认 vless。
+    if [ "${ASSUME_YES}" -ne 1 ]; then
+        prompt_reality_inner
+    else
+        CFG_REALITY_INNER="vless"
+    fi
 }
 
 camo_pick() {
@@ -12227,13 +12394,18 @@ print_client_info() {
     # 链接按 IPv4 / IPv6 / CDN / Tunnel 分桶收集，显示时
     # 分组分开（见下方拼接）；YAML 顺序不变。
     local links="" links_v4="" links_v6="" links_cdn="" links_tunnel=""
-    local yaml="" group_names=""
+    local yaml="" group_names="" yaml_omitted_hybrid=0
     local name proto addr suffix display
     # 直连协议：地址用本机 v4/v6，SNI/Host 仍为域名。
     for proto in "${DIRECT_PROTOCOL_LIST[@]}"; do
         feature_enabled "${proto}" || continue
         case "${proto}" in
-            reality) display="Reality" ;;
+            reality)
+                if reality_inner_anytls; then
+                    display="AnyTLS-Reality"
+                else
+                    display="Reality"
+                fi ;;
             anytls) display="AnyTLS" ;;
             hy2) display="Hy2" ;;
             ss2022) display="SS2022" ;;
@@ -12253,11 +12425,21 @@ print_client_info() {
                 # 链接 fragment 百分号编码（国旗 emoji 等非 ASCII
                 # 客户端解码还原；纯 ASCII 名不变）；YAML 名称双引号
                 # 转义（emoji 开头 plain scalar 兼容性不一）。
-                local nname_link nname_yaml link_url=""
+                local nname_link nname_yaml link_url="" skip_yaml=0
                 nname_link="$(url_encode "${nname}")"
                 nname_yaml="\"$(yaml_dq_escape "${nname}")\"" 
                 case "${proto}" in
                     reality)
+                        if reality_inner_anytls; then
+                            # 杂交链接：anytls:// 带 Reality 参数。
+                            # Clash/mihomo 不支持此组合，YAML 省略
+                            # 该节点并在输出标注（见下方）。
+                            local rpw
+                            rpw="$(cred_field "${name}" reality_anytls_password)"
+                            link_url="anytls://$(url_encode "${rpw}")@${link_addr}:${CFG_PORT}/?security=reality&sni=$(url_encode "${CFG_REALITY_TARGET}")&fp=chrome&pbk=$(url_encode "${CFG_REALITY_PUBLIC_KEY}")&sid=$(url_encode "${CFG_REALITY_SHORT_ID}")#${nname_link}"
+                            skip_yaml=1
+                            yaml_omitted_hybrid=1
+                        else
                         local uuid
                         uuid="$(cred_field "${name}" uuid)"
                         link_url="vless://$(url_encode "${uuid}")@${link_addr}:${CFG_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$(url_encode "${CFG_REALITY_TARGET}")&fp=chrome&pbk=$(url_encode "${CFG_REALITY_PUBLIC_KEY}")&sid=$(url_encode "${CFG_REALITY_SHORT_ID}")&type=tcp&headerType=none#${nname_link}"
@@ -12276,6 +12458,7 @@ print_client_info() {
     reality-opts:
       public-key: $(yaml_scalar "${CFG_REALITY_PUBLIC_KEY}")
       short-id: \"$(yaml_dq_escape "${CFG_REALITY_SHORT_ID}")\""
+                        fi
                         ;;
                     anytls)
                         local pw
@@ -12353,8 +12536,10 @@ ${link_url}"
 
 ${link_url}"
                 fi
-                group_names="${group_names}
+                if [ "${skip_yaml}" -ne 1 ]; then
+                    group_names="${group_names}
       - ${nname_yaml}"
+                fi
             done
         done
     done
@@ -12455,7 +12640,8 @@ EOF
         printf '\n只列实际绑定的组合；选哪个节点，流量就从哪个出站出去。\n'
         printf '\n服务器地址为本机 IP（节点链接按 v4/v6 分组显示），SNI/Host 为域名。\n'
         feature_enabled camo && printf '\n伪装站: https://%s/\n' "${CFG_CAMO_DOMAIN}"
-        feature_enabled reality && printf '\nReality SNI: %s（域名能不能用请导入节点实测）\n' "${CFG_REALITY_TARGET}"
+        feature_enabled reality && printf '\nReality SNI: %s（内层 %s；域名能不能用请导入节点实测）\n' "${CFG_REALITY_TARGET}" "$(reality_inner_display)"
+        reality_inner_anytls && printf '\n提醒: Reality 内层 AnyTLS %s。\n' "${REALITY_ANYTLS_CLIENT_NOTE}"
         if feature_enabled cdn; then
             printf '\nCDN 节点: %s（优选地址，SNI/Host 为 %s；回源端口 %s）\n' \
                 "$(preferred_display)" "${CFG_CDN_DOMAIN}" "${CFG_CDN_ORIGIN_PORT}"
@@ -12475,7 +12661,9 @@ EOF
         fi
     fi
     if [ "${mode}" = "yaml" ] || [ "${mode}" = "all" ]; then
-        if [ -z "${yaml}" ]; then
+        if [ -z "${yaml}" ] && [ "${yaml_omitted_hybrid}" -eq 1 ]; then
+            printf -- '--- Clash Verge (Mihomo) YAML 片段 ---\n\nproxies: []\n\n（Reality 内层 AnyTLS 节点未写入 YAML：Clash/mihomo 不支持 AnyTLS+Reality，该节点请用节点链接导入支持的客户端。）\n\n'
+        elif [ -z "${yaml}" ]; then
             printf -- '--- Clash Verge (Mihomo) YAML 片段 ---\n\nproxies: []\n\n（节点池为空：先用 singbox set-binding 绑定出站与入站协议。）\n\n'
         else
             cat <<EOF
@@ -12488,6 +12676,9 @@ proxy-groups:
     proxies:${group_names}
 
 EOF
+            if [ "${yaml_omitted_hybrid}" -eq 1 ]; then
+                printf '（Reality 内层 AnyTLS 节点未写入 YAML：Clash/mihomo 不支持 AnyTLS+Reality，该节点请用节点链接导入支持的客户端。）\n\n'
+            fi
         fi
     fi
     if [ "${mode}" = "all" ]; then
@@ -12631,6 +12822,7 @@ status_summary_lines() {
         printf '本机 IPv4: %s  IPv6: %s\n' \
             "${CFG_PUBLIC_IPV4:-无}" "${CFG_PUBLIC_IPV6:-无}"
     fi
+    feature_enabled reality && printf 'Reality 内层: %s（SNI %s）\n' "$(reality_inner_display)" "${CFG_REALITY_TARGET}"
     feature_enabled anytls && printf 'AnyTLS 端口: %s（TLS SNI 为伪装域名）\n' "${CFG_ANYTLS_PORT}"
     feature_enabled hy2 && printf 'Hysteria2: %s/UDP（混淆 %s）\n' "${CFG_PORT}" "$(hy2_obfs_display)"
     feature_enabled ss2022 && printf 'SS2022 端口: %s/TCP+UDP\n' "${CFG_SS_PORT}"
@@ -14544,7 +14736,7 @@ probe_selected_zones_or_retry() {
 prompt_features_interactive() {
     if checkbox_available; then
         local feat_labels=(
-            'reality  VLESS+Reality（SNI 用你输入的域名，不扫描）'
+            'reality  Reality（内层 VLESS/AnyTLS 可选，SNI 用你输入的域名，不扫描）'
             'anytls   AnyTLS（正规证书）'
             'hy2      Hysteria2（UDP，正规证书，混淆默认 gecko）'
             'cdn      VLESS+WS 套 Cloudflare CDN 回源'
@@ -14580,7 +14772,7 @@ prompt_features_interactive() {
         cat <<'EOF'
 选择要安装的节点协议（可多选，逗号或空格分隔；默认一个都不选；伪装站+nginx 已统一建，CDN/Tunnel 选了才建，不选不动）:
 
-  1) reality  VLESS+Reality（SNI 用你输入的域名，不扫描）
+  1) reality  Reality（内层 VLESS/AnyTLS 可选，SNI 用你输入的域名，不扫描）
 
   2) anytls   AnyTLS（正规证书）
 
@@ -14985,6 +15177,13 @@ apply_cli_install_defaults() {
     INSTALL_FEATURES_PRESET=0
     INSTALL_WARP_PRESET=0
     [ -n "${CLI_PORT}" ] && CFG_PORT="$(normalize_port "${CLI_PORT}")"
+    if [ -n "${CLI_REALITY_INNER}" ]; then
+        case "$(printf '%s' "${CLI_REALITY_INNER}" | tr 'A-Z' 'a-z')" in
+            vless|anytls)
+                CFG_REALITY_INNER="$(printf '%s' "${CLI_REALITY_INNER}" | tr 'A-Z' 'a-z')" ;;
+            *) die "REALITY_INNER 不合法: ${CLI_REALITY_INNER}（可选 vless/anytls，默认 vless）。" ;;
+        esac
+    fi
     if [ -n "${CLI_ANYTLS_PORT}" ]; then
         case "$(printf '%s' "${CLI_ANYTLS_PORT}" | tr 'A-Z' 'a-z')" in
             random) CFG_ANYTLS_PORT="" ;;
@@ -15386,6 +15585,7 @@ interactive_install_input() {
         prompt_features_interactive || return 1
     fi
     collect_hy2_obfs_interactive || return 1
+    collect_reality_inner_interactive || return 1
     # 3) 选了 CDN 才建 CDN 域名+证书，不选不建；Reality 按需问
     collect_selected_domains || return 1
     collect_install_ports || return 1
@@ -15411,7 +15611,10 @@ interactive_install_input() {
 print_install_summary() {
     log "将安装 singbox-lite（全二进制），功能: ${CFG_FEATURES}"
     log "  节点名前缀: ${CFG_NODE_NAME_PREFIX:-（无）}"
-    feature_enabled reality && log "  Reality: ${CFG_PORT}/TCP，SNI=${CFG_REALITY_TARGET}（用户输入）"
+    if feature_enabled reality; then
+        log "  Reality: ${CFG_PORT}/TCP，内层 $(reality_inner_display)，SNI=${CFG_REALITY_TARGET}（用户输入）"
+        reality_inner_anytls && log "  提醒: Reality 内层 AnyTLS ${REALITY_ANYTLS_CLIENT_NOTE}。"
+    fi
     feature_enabled anytls && log "  AnyTLS: TCP ${CFG_ANYTLS_PORT} 独立端口，TLS SNI=${CFG_CAMO_DOMAIN}（伪装域名证书；云安全组需放行 TCP ${CFG_ANYTLS_PORT}）"
     feature_enabled hy2 && log "  Hysteria2: UDP ${CFG_PORT}（正规证书，混淆 $(hy2_obfs_display)）"
     feature_enabled cdn && log "  CDN: ${CFG_CDN_DOMAIN} 橙云回源端口 ${CFG_CDN_ORIGIN_PORT}，客户端 $(preferred_display)"
@@ -15458,6 +15661,7 @@ install_summary_modify() {
             1)
                 prompt_features_interactive || continue
                 collect_hy2_obfs_interactive || continue
+                collect_reality_inner_interactive || continue
                 collect_selected_domains || continue
                 collect_install_ports || continue
                 install_probe_and_dns_check || continue
@@ -15625,6 +15829,10 @@ install_prevalidate_noninteractive() {
             problems+=("Reality 域名 ${reality_in} 与自有域名冲突，SNI 分流会撞")
         fi
     fi
+    case "$(printf '%s' "${CLI_REALITY_INNER:-$(input_value REALITY_INNER)}" | tr 'A-Z' 'a-z')" in
+        ''|vless|anytls) ;;
+        *) problems+=("REALITY_INNER 不合法: ${CLI_REALITY_INNER:-$(input_value REALITY_INNER)}（可选 vless/anytls，默认 vless）") ;;
+    esac
     local pub4 pub6
     pub4="$(input_value PUBLIC_IPV4)"; pub6="$(input_value PUBLIC_IPV6)"
     if [ -n "${pub4}" ] && ! validate_ipv4 "${pub4}"; then
@@ -16632,6 +16840,46 @@ doctor_resources() {
     fi
 }
 
+doctor_reality_inner() {
+    # Reality 内层核对：状态 REALITY_INNER 与现行配置入站
+    # type 一致、绑定出站凭据存在。只读，不回显凭据值。
+    feature_enabled reality || return 0
+    local inner want_type field name missing=""
+    inner="$(reality_inner)"
+    case "${inner}" in
+        vless) want_type="vless"; field="uuid" ;;
+        anytls) want_type="anytls"; field="reality_anytls_password" ;;
+        *)
+            doctor_report fail "Reality 内层" \
+                "REALITY_INNER 不合法: ${inner}（可选 vless/anytls）"
+            return 0 ;;
+    esac
+    for name in $(bound_outbounds_for reality); do
+        [ -n "$(cred_field "${name}" "${field}")" ] \
+            || missing="${missing:+${missing},}${name}"
+    done
+    if [ -n "${missing}" ]; then
+        doctor_report fail "Reality 内层" \
+            "内层 $(reality_inner_display)，出站 ${missing} 缺少凭据字段 ${field}（singbox repair 或 reset-credentials reality 修复）"
+        return 0
+    fi
+    local cfg_type=""
+    if [ -f "${CONFIG_PATH}" ]; then
+        cfg_type="$(jq -r '[.inbounds[]? | select(.tag == "vless-reality-in")][0].type // ""' \
+            "${CONFIG_PATH}" 2>/dev/null || true)"
+    fi
+    if [ -z "${cfg_type}" ]; then
+        doctor_report warn "Reality 内层" \
+            "内层 $(reality_inner_display)，现行配置无 vless-reality-in 入站（运行 singbox repair 重生成）"
+    elif [ "${cfg_type}" != "${want_type}" ]; then
+        doctor_report fail "Reality 内层" \
+            "状态内层 $(reality_inner_display) 与现行配置入站 type=${cfg_type} 不一致（运行 singbox repair 重生成）"
+    else
+        doctor_report pass "Reality 内层" \
+            "$(reality_inner_display)（入站 type=${cfg_type}，凭据齐全）"
+    fi
+}
+
 doctor_run() {
     DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
     printf 'singbox-lite 健康自检（只读）\n\n'
@@ -16719,6 +16967,7 @@ EOF_DC
     else
         doctor_report pass "伪装站" "未启用"
     fi
+    doctor_reality_inner
     doctor_warp
     doctor_tunnel
     doctor_cdn_origin_exposure
@@ -16742,6 +16991,25 @@ node_client_outbound_json() {
     local proto="$1" name="$2" addr="$3"
     case "${proto}" in
         reality)
+            if reality_inner_anytls; then
+                cat <<EOF
+{
+  "type": "anytls", "tag": "proxy",
+  "server": "$(json_escape "${addr}")", "server_port": ${CFG_PORT},
+  "password": "$(json_escape "$(cred_field "${name}" reality_anytls_password)")",
+  "tls": {
+    "enabled": true,
+    "server_name": "$(json_escape "${CFG_REALITY_TARGET}")",
+    "utls": { "enabled": true, "fingerprint": "chrome" },
+    "reality": {
+      "enabled": true,
+      "public_key": "$(json_escape "${CFG_REALITY_PUBLIC_KEY}")",
+      "short_id": "$(json_escape "${CFG_REALITY_SHORT_ID}")"
+    }
+  }
+}
+EOF
+            else
             cat <<EOF
 {
   "type": "vless", "tag": "proxy",
@@ -16760,6 +17028,7 @@ node_client_outbound_json() {
   }
 }
 EOF
+            fi
             ;;
         anytls)
             cat <<EOF
@@ -17043,7 +17312,12 @@ test_nodes_run() {
     for proto in "${DIRECT_PROTOCOL_LIST[@]}"; do
         feature_enabled "${proto}" || continue
         case "${proto}" in
-            reality) display="Reality" ;;
+            reality)
+                if reality_inner_anytls; then
+                    display="AnyTLS-Reality"
+                else
+                    display="Reality"
+                fi ;;
             anytls) display="AnyTLS" ;;
             hy2) display="Hy2" ;;
             ss2022) display="SS2022" ;;
@@ -17689,9 +17963,9 @@ purge_feature_credentials() {
     # 让排在后面的文件跳过清理（旧 uuid 残留、重新添加协议
     # 时复活），也不能发布截断的 tmp；调用方必须检查返回值
     # 并回滚整个删除（见 cmd_disable）。
-    local feature="$1" field="" file name rc=0
+    local feature="$1" field="" field2="" file name rc=0
     case "${feature}" in
-        reality) field="uuid" ;;
+        reality) field="uuid"; field2="reality_anytls_password" ;;
         anytls) field="anytls_password" ;;
         hy2) field="hy2_password" ;;
         cdn) field="cdn_uuid" ;;
@@ -17707,8 +17981,10 @@ purge_feature_credentials() {
     for file in ${files}; do
         [ -e "${file}" ] || continue
         name="$(basename "${file}" .json)"
-        jq --arg f "${field}" --arg proto "${feature}" --arg name "${name}" '
+        jq --arg f "${field}" --arg f2 "${field2}" \
+            --arg proto "${feature}" --arg name "${name}" '
             .[$f] = ""
+            | if $f2 != "" then .[$f2] = "" else . end
             | if $name == "direct" then .bindings = "all"
               else .bindings = (
                 ((.bindings // "") | split(",") | map(select(. != "" and . != $proto and . != "none"))) as $b
@@ -17746,12 +18022,15 @@ purge_feature_state() {
         reality)
             CFG_REALITY_TARGET=""; CFG_REALITY_UUID=""
             CFG_REALITY_PRIVATE_KEY=""; CFG_REALITY_PUBLIC_KEY=""
-            CFG_REALITY_SHORT_ID="" ;;
+            CFG_REALITY_SHORT_ID=""; CFG_REALITY_INNER=""
+            # 填充方案与独立 AnyTLS 共用：独立 AnyTLS 还在
+            # 就保留，只剩杂交被删时才清。
+            feature_enabled anytls || CFG_ANYTLS_PADDING="" ;;
         anytls)
             # 真删除不保留旧端口：重新添加时默认随机高位，
-            # 显式给端口才用给定值。
+            # 显式给端口才用给定值。填充方案杂交还在用时保留。
             CFG_ANYTLS_PORT=""
-            CFG_ANYTLS_PADDING="" ;;
+            reality_inner_anytls || CFG_ANYTLS_PADDING="" ;;
         hy2)
             CFG_HY2_OBFS=1; CFG_HY2_OBFS_PASSWORD=""
             CFG_HY2_OBFS_TYPE=""; CFG_HY2_GECKO_MIN=""; CFG_HY2_GECKO_MAX="" ;;
@@ -18097,6 +18376,12 @@ cmd_enable() {
             *) die "HY2_OBFS_TYPE 不合法: ${hy2_preset}（可选 gecko/salamander，默认 gecko）。" ;;
         esac
     fi
+    if [ "${feature}" = "reality" ]; then
+        # 新加 Reality 定内层：预设照用，交互箭头选（默认
+        # VLESS+Vision，AnyTLS 选项带客户端兼容提醒），
+        # 非交互默认 vless。切换内层走删 reality 重加。
+        collect_reality_inner_interactive || return 1
+    fi
     derive_domains
     validate_cfg_domains
     # 确认前完成全部校验：端口模型（validate_cfg_domains 内）、
@@ -18126,7 +18411,7 @@ cmd_enable() {
     fi
     local detail=""
     case "${feature}" in
-        reality) detail="Reality ${CFG_PORT}/TCP，SNI=${CFG_REALITY_TARGET}" ;;
+        reality) detail="Reality ${CFG_PORT}/TCP，内层 $(reality_inner_display)，SNI=${CFG_REALITY_TARGET}$(reality_inner_anytls && printf '；提醒: 内层 AnyTLS %s' "${REALITY_ANYTLS_CLIENT_NOTE}")" ;;
         anytls) detail="AnyTLS ${CFG_ANYTLS_PORT}/TCP，TLS SNI=${CFG_CAMO_DOMAIN}，云安全组需放行 TCP ${CFG_ANYTLS_PORT}" ;;
         hy2) detail="Hysteria2 ${CFG_PORT}/UDP，TLS SNI=${CFG_CAMO_DOMAIN}，混淆 $(hy2_obfs_display)$( [ "$(hy2_obfs_display)" = "gecko" ] && printf '（客户端需 sing-box 1.14+/mihomo 1.19.34+/hysteria 2.9.2+）' )" ;;
         cdn) detail="CDN ${CFG_CDN_DOMAIN} 橙云回源 ${CFG_CDN_ORIGIN_PORT}/TCP，客户端 $(preferred_display)，zone SSL 确保 Full Strict" ;;
@@ -18781,8 +19066,9 @@ cmd_reset_credentials() {
         done
         # AnyTLS 填充方案随密码重置一并轮换（服务端 in-band 下发，
         # 客户端链接不变；单出站重置也换，不影响其它出站链接）。
-        if { [ "${target}" = "all" ] || [ "${target}" = "anytls" ]; } \
-            && feature_enabled anytls; then
+        if { [ "${target}" = "all" ] || [ "${target}" = "anytls" ] \
+                || [ "${target}" = "reality" ]; } \
+            && { feature_enabled anytls || reality_inner_anytls; }; then
             local old_padding="${CFG_ANYTLS_PADDING}" tries=0
             CFG_ANYTLS_PADDING="$(random_anytls_padding)"
             while [ "${CFG_ANYTLS_PADDING}" = "${old_padding}" ] \
@@ -21603,6 +21889,7 @@ singbox-lite ${SCRIPT_VERSION}: 全二进制轻量版（sing-box + nginx，Tunne
 用法:
   singbox                               交互菜单（三态判断；已安装第一项查看现有节点，运行后自动检查更新）
   ./install.sh install [--with reality,anytls,hy2,cdn,tunnel,ss2022] [--port 主端口]
+                       [--reality-inner vless|anytls]
                        [--anytls-port 端口|random] [--cdn-origin-port 端口|random]
                        [--outbound name=file:reality,anytls]
                        [--node-name-prefix 前缀|none]
@@ -21636,8 +21923,11 @@ singbox-lite ${SCRIPT_VERSION}: 全二进制轻量版（sing-box + nginx，Tunne
                                         默认普通卸载（保留证书备份）；--full 全量卸载连证书备份/acme 数据一起删；
                                         --delete-dns 按保留域名标记清 DNS/规则/SSL（旧版本禁用保留的域名仍有效），
                                         Token 失效时降级只清本地并列手动清理清单
-  ./install.sh enable <功能> [--bind 出站名列表|none] [--anytls-port 端口|random] [--yes]
-                                        新加 AnyTLS 未给端口默认随机高位 ${RANDOM_PORT_MIN}-${RANDOM_PORT_MAX}
+  ./install.sh enable <功能> [--bind 出站名列表|none] [--anytls-port 端口|random]
+                       [--reality-inner vless|anytls] [--yes]
+                                        新加 AnyTLS 未给端口默认随机高位 ${RANDOM_PORT_MIN}-${RANDOM_PORT_MAX}；
+                                        Reality 内层默认 vless，anytls 不是所有客户端都支持
+                                        （Clash/mihomo 不支持，v2rayN 导入后需把 tls 改为 reality）
   ./install.sh disable <功能>[,<功能>...] [--yes]
                                         真删除：配置/凭据/绑定/节点全清、无反悔（delete 同效）；
                                         可多选逗号分隔一次删多个，不能删光全部协议
@@ -21694,7 +21984,7 @@ singbox-lite ${SCRIPT_VERSION}: 全二进制轻量版（sing-box + nginx，Tunne
                         CAMO_PREFIX 不给则默认伪装公司名首词小写；CDN/Tunnel 前缀不给则随机生成；
                         TUNNEL_ZONE_NAME 隧道主域名（默认同伪装/主域名）；TUNNEL_NAME 隧道名（默认国家+VPS公司名））
   FEATURES / SINGBOX_PORT / ANYTLS_PORT（未给或 random=随机高位 ${RANDOM_PORT_MIN}-${RANDOM_PORT_MAX}）/ CDN_ORIGIN_PORT / CDN_PREFERRED_DOMAIN
-  REALITY_DOMAIN / PUBLIC_IPV4 / PUBLIC_IPV6
+  REALITY_DOMAIN / REALITY_INNER（vless 默认/anytls）/ PUBLIC_IPV4 / PUBLIC_IPV6
   NODE_NAME_PREFIX（未给则安装时自动生成国家-公司名首词；none = 无前缀）
   SS_PORT / SS_ALLOW_IP / HY2_OBFS（默认 1）/ HY2_OBFS_TYPE（gecko 默认/salamander）/ ACME_EMAIL / FIREWALL_AUTO
   WARP_MODE（free|off，默认 off）/ WARP_DOMAINS
@@ -21753,11 +22043,11 @@ cli_validate_opts() {
     local effective="$1" sub="${2:-}" allowed="" opt
     case "${effective}" in
         install)
-            allowed=" --with --port --anytls-port --cdn-origin-port --node-name-prefix --outbound --warp --domains --warp-domains --firewall-auto --yes " ;;
+            allowed=" --with --port --reality-inner --anytls-port --cdn-origin-port --node-name-prefix --outbound --warp --domains --warp-domains --firewall-auto --yes " ;;
         update) allowed=" --all --yes " ;;
         update-all|update-script|update-nginx|update-acme|update-cloudflared|repair) allowed=" --yes " ;;
         uninstall) allowed=" --yes --delete-dns --keep-cert --full " ;;
-        enable) allowed=" --bind --anytls-port --cdn-origin-port --yes " ;;
+        enable) allowed=" --bind --anytls-port --cdn-origin-port --reality-inner --yes " ;;
         add-outbound|edit-outbound|set-binding) allowed=" --bind --yes " ;;
         disable|delete|remove-outbound|rename-outbound|set-port|set-anytls-port|\
         set-cdn-origin-port|set-cdn-preferred-domain|set-reality-domain|\
@@ -21912,6 +22202,12 @@ main() {
             --port=*) cli_seen_opt --port
                 cli_check_value --port "${1#--port=}"
                 CLI_PORT="${1#--port=}" ;;
+            --reality-inner) cli_seen_opt --reality-inner; shift
+                [ $# -gt 0 ] || die "用法: --reality-inner vless|anytls"
+                cli_check_value --reality-inner "$1"; CLI_REALITY_INNER="$1" ;;
+            --reality-inner=*) cli_seen_opt --reality-inner
+                cli_check_value --reality-inner "${1#--reality-inner=}"
+                CLI_REALITY_INNER="${1#--reality-inner=}" ;;
             --anytls-port) cli_seen_opt --anytls-port; shift
                 [ $# -gt 0 ] || die "用法: --anytls-port <端口>"
                 cli_check_value --anytls-port "$1"; CLI_ANYTLS_PORT="$1" ;;
