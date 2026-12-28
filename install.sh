@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# singbox-lite: 全二进制轻量版节点（sing-box + nginx），不用 Docker、不用面板。
+# singbox-lite: 全二进制轻量版节点（sing-box，选 CDN/伪装站另加
+# nginx，选 Tunnel 另加 cloudflared），不用 Docker、不用面板。
 #
-# 必须有域名（Cloudflare 托管）：安装先输 CF API，无效/无域名无法继续；
-# 有效后统一建伪装站 + nginx，再选节点协议（默认一个都不选，至少选一个；
-# CDN 选了才建其域名+证书，不选不建；无 install-relay 无域名入口，
-# 中转机同样全功能安装、任选协议作中转入站）：
+# 安装先选协议（默认一个都不选，至少选一个），按最高档决定流程：
+# 一档免域名 Reality+SS2022（不输 CF API、不建伪装站、不装 nginx，
+# Reality 直听主端口）；二档 CDN/Tunnel 需 Cloudflare 域名但不建
+# 伪装站；三档独立 AnyTLS/Hy2 需 Cloudflare 域名+伪装站。混合
+# 勾选按最高档；后加协议升档、删协议不反向迁移。中转机同样全
+# 功能安装、任选协议作中转入站：
 #   reality  Reality（内层 VLESS+Vision 默认 / AnyTLS 可选），
 #            SNI 为用户输入的域名（不扫描、不验可用性）
 #   anytls   AnyTLS 独立 TCP 端口（默认随机高位 20000-59999，
@@ -42,7 +45,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="3.1.0"
+SCRIPT_VERSION="3.2.0"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -1249,15 +1252,11 @@ normalize_features() {
 }
 
 normalize_install_features() {
-    # 安装定版（v2.7.0）：必须有域名，伪装站 + nginx 统一建，
-    # 协议选择只决定节点；camo 恒带上（存量状态读取不走这里，
-    # 旧无伪装形态不被静默改写）。
-    local out
-    out="$(normalize_features "$1")"
-    case ",${out}," in
-        *",camo,"*) printf '%s' "${out}" ;;
-        *) printf '%s,camo' "${out}" ;;
-    esac
+    # 安装按档（v3.2.0）：anytls/hy2 自动带伪装站（三档，
+    # normalize_features 已处理），其余不强加 camo（一档
+    # 免域名、二档域名无伪装站）；显式选 camo 仍建伪装站。
+    # 存量状态读取不走这里，旧形态不被静默改写。
+    normalize_features "$1"
 }
 
 validate_feature_selection() {
@@ -1310,8 +1309,40 @@ needs_cf() {
 }
 
 needs_nginx() {
-    # AnyTLS 独立端口直连 sing-box，不经 nginx；hy2 经自动带上的 camo 需要。
-    feature_enabled reality || feature_enabled cdn || feature_enabled camo
+    # nginx 只在 CDN（WS 回源+Reality SNI 分流）或伪装站
+    # （camo）存在时需要：一档 reality/ss2022、tunnel-only
+    # 不装不起 nginx，Reality 入站直听主端口；加 CDN/伪装站
+    # 升档时 Reality 退到 nginx 后内部端口（链接不变）。
+    # AnyTLS 独立端口直连 sing-box，不经 nginx；hy2 经自动
+    # 带上的 camo 需要。
+    feature_enabled cdn || feature_enabled camo
+}
+
+# 安装档位：1 免域名（reality/ss2022）；2 需 CF 域名不建
+# 伪装站（cdn/tunnel）；3 需 CF 域名+伪装站（anytls/hy2，
+# 或显式选 camo）。混合勾选按最高档；后加协议升档、删协议
+# 不反向迁移（伪装站/nginx/证书保留）。
+install_tier() {
+    if feature_enabled anytls || feature_enabled hy2 \
+        || feature_enabled camo; then
+        printf '3'
+    elif feature_enabled cdn || feature_enabled tunnel; then
+        printf '2'
+    else
+        printf '1'
+    fi
+}
+
+install_mode_display() {
+    # status 显示的当前模式（按实际保留状态：删光高档协议
+    # 后伪装站保留，仍显示伪装站模式）。
+    if feature_enabled camo; then
+        printf '伪装站'
+    elif needs_cf; then
+        printf '域名无伪装站'
+    else
+        printf '免域名'
+    fi
 }
 
 camo_cert_path() {
@@ -2234,11 +2265,11 @@ RULE_TOKENS=()
 
 hijack_script_ports() {
     # 输出脚本当前对外端口清单（每行 port/proto，去重）：按已
-    # 启用功能取，安装时 camo 恒启用故含 80。内部端口不查：
-    # 外部 DNAT 劫持不到 127.0.0.1 内部入站。
+    # 启用功能取，有伪装站含 80。内部端口不查：外部 DNAT
+    # 劫持不到 127.0.0.1 内部入站。Reality 直听主端口也查。
     local out="" p
     feature_enabled camo && out="${out} ${HTTP_PORT}/tcp"
-    needs_nginx && out="${out} ${CFG_PORT}/tcp"
+    { feature_enabled reality || needs_nginx; } && out="${out} ${CFG_PORT}/tcp"
     feature_enabled hy2 && out="${out} ${CFG_PORT}/udp"
     feature_enabled anytls && [ -n "${CFG_ANYTLS_PORT:-}" ] \
         && out="${out} ${CFG_ANYTLS_PORT}/tcp"
@@ -3173,10 +3204,11 @@ is_internal_port() {
 }
 
 main_port_in_use() {
-    # 主端口是否被当前功能实际使用：nginx 分流（reality/cdn/camo）
-    # 或 Hy2 UDP。纯 SS2022 / 纯 AnyTLS+camo 之外不用主端口时，
+    # 主端口是否被当前功能实际使用：reality 直听主端口或经
+    # nginx 分流（cdn/camo 时）、Hy2 UDP。纯 SS2022 / 纯
+    # Tunnel / 纯 AnyTLS（无 camo 存量）不用主端口时，
     # SS2022 可用 443，不被默认主端口误拒。
-    needs_nginx || feature_enabled hy2
+    feature_enabled reality || needs_nginx || feature_enabled hy2
 }
 
 port_model_error() {
@@ -6190,7 +6222,11 @@ derive_domains() {
         CFG_CAMO_DOMAIN="$(join_domain "${CFG_CAMO_PREFIX}" "${camo_zone}")"
     fi
     [ -n "${CFG_ZONE}" ] || CFG_ZONE="${CFG_CAMO_ZONE}"
-    [ -n "${CFG_CAMO_ZONE}" ] || CFG_CAMO_ZONE="${CFG_ZONE}"
+    # 无伪装站形态（一/二档）不填伪装 zone，避免状态残留
+    # 误判分主域名；camo 启用或保留伪装域名时才补齐。
+    if feature_enabled camo || [ -n "${CFG_CAMO_DOMAIN}" ]; then
+        [ -n "${CFG_CAMO_ZONE}" ] || CFG_CAMO_ZONE="${CFG_ZONE}"
+    fi
     # 分主域名标志与 separate_camo_zone 同口径：camo 未启用时
     # 保留的旧伪装 zone 不算分主域名（状态文件不误记）。
     if separate_camo_zone; then
@@ -6215,13 +6251,25 @@ validate_cfg_domains() {
     if [ -n "${CFG_TUNNEL_DOMAIN}" ] && { [ "${CFG_TUNNEL_DOMAIN}" = "${CFG_CAMO_DOMAIN}" ] || [ "${CFG_TUNNEL_DOMAIN}" = "${CFG_CDN_DOMAIN}" ]; }; then
         die "Tunnel 域名不能与伪装/CDN 域名相同: ${CFG_TUNNEL_DOMAIN}"
     fi
-    if needs_cf_cert; then
+    if needs_cf; then
+        # 二/三档（CDN/Tunnel/AnyTLS/Hy2/伪装站）才需要
+        # Cloudflare 域名；一档 reality/ss2022 免域名不查。
         [ -n "${CFG_TOKEN}" ] \
-            || die "本脚本必须有域名，缺少 CLOUDFLARE_TOKEN，无法继续。Token 权限需 Zone Read + Zone DNS Edit（CDN 另需 Origin Rules Edit；Zone Settings Edit 与 Cache Rules Edit 可选，缺了只提示手动设置）。"
+            || die "所选协议需要 Cloudflare 域名，缺少 CLOUDFLARE_TOKEN，无法继续。Token 权限需 Zone Read + Zone DNS Edit（CDN 另需 Origin Rules Edit，Tunnel 另需 Account Cloudflare Tunnel Edit；Zone Settings Edit 与 Cache Rules Edit 可选，缺了只提示手动设置）。"
         validate_cf_token "${CFG_TOKEN}" \
             || die "CLOUDFLARE_TOKEN 含非法字符（只允许字母/数字/._~-），请检查是否复制完整。"
-        [ -n "${CFG_ZONE}" ] || die "缺少 ZONE_NAME（主域名，如 example.com；伪装分主域名时另给 CAMO_ZONE_NAME）。"
-        validate_hostname "${CFG_ZONE}" || die "ZONE_NAME 不合法: ${CFG_ZONE}"
+        if needs_cf_cert; then
+            [ -n "${CFG_ZONE}" ] || die "缺少 ZONE_NAME（主域名，如 example.com；伪装分主域名时另给 CAMO_ZONE_NAME）。"
+            validate_hostname "${CFG_ZONE}" || die "ZONE_NAME 不合法: ${CFG_ZONE}"
+        elif feature_enabled tunnel; then
+            [ -n "${CFG_TUNNEL_ZONE}" ] \
+                || CFG_TUNNEL_ZONE="${CFG_ZONE}"
+            [ -n "${CFG_TUNNEL_ZONE}" ] \
+                || die "缺少 ZONE_NAME 或 TUNNEL_ZONE_NAME（Tunnel 域名所在主域名，如 example.com）。"
+            validate_hostname "${CFG_TUNNEL_ZONE}" \
+                || die "TUNNEL_ZONE_NAME 不合法: ${CFG_TUNNEL_ZONE}"
+            [ -n "${CFG_ZONE}" ] || CFG_ZONE="${CFG_TUNNEL_ZONE}"
+        fi
     fi
     if feature_enabled anytls && [ "${1:-}" != "skip-ports" ]; then
         validate_port "${CFG_ANYTLS_PORT}" \
@@ -6388,10 +6436,36 @@ load_input() {
     local features_input
     features_input="${WITH_FEATURES:-$(input_value FEATURES)}"
     [ -n "${features_input}" ] \
-        || die "缺少要安装的节点协议：用 --with reality,anytls,hy2,cdn,tunnel,ss2022 或 FEATURES 指定（默认一个都不选，至少选一个；伪装站+nginx 统一建）。"
+        || die "缺少要安装的节点协议：用 --with reality,anytls,hy2,cdn,tunnel,ss2022 或 FEATURES 指定（默认一个都不选，至少选一个；按最高档决定要不要域名/伪装站）。"
     CFG_FEATURES="$(normalize_install_features "${features_input}")"
     validate_feature_selection "${CFG_FEATURES}"
     feature_enabled reality || CFG_REALITY_INNER=""
+    # 按档清理不相关输入，不静默落盘：一档免域名不存 CF
+    # Token/域名（环境里给了也不落盘）；二档不建伪装站，
+    # 伪装字段不保留。未选 cdn/tunnel 的域名残值同样清。
+    if ! needs_cf; then
+        CFG_TOKEN=""; CFG_ZONE=""; CFG_CAMO_ZONE=""
+        CFG_CAMO_PREFIX=""; CFG_CAMO_DOMAIN=""
+        CFG_CDN_PREFIX=""; CFG_CDN_DOMAIN=""
+        CFG_TUNNEL_PREFIX=""; CFG_TUNNEL_DOMAIN=""
+        CFG_TUNNEL_ZONE=""; CFG_TUNNEL_NAME=""
+        CFG_SEPARATE_CAMO_ZONE=0
+    elif ! feature_enabled camo; then
+        CFG_CAMO_PREFIX=""; CFG_CAMO_DOMAIN=""; CFG_CAMO_ZONE=""
+        CFG_SEPARATE_CAMO_ZONE=0
+    fi
+    if ! feature_enabled cdn; then
+        CFG_CDN_PREFIX=""; CFG_CDN_DOMAIN=""
+    fi
+    if ! feature_enabled tunnel; then
+        CFG_TUNNEL_PREFIX=""; CFG_TUNNEL_DOMAIN=""
+        CFG_TUNNEL_ZONE=""; CFG_TUNNEL_NAME=""
+    fi
+    # tunnel-only 只给 TUNNEL_ZONE_NAME 时主域名即隧道主域名
+    if feature_enabled tunnel && [ -z "${CFG_ZONE}" ] \
+        && [ -n "${CFG_TUNNEL_ZONE}" ]; then
+        CFG_ZONE="${CFG_TUNNEL_ZONE}"
+    fi
     if feature_enabled cdn; then
         local origin_spec
         origin_spec="${CLI_CDN_ORIGIN_PORT:-$(input_value CDN_ORIGIN_PORT)}"
@@ -7406,7 +7480,10 @@ firewall_backend() {
 
 needed_firewall_rules() {
     # 输出 "port/proto" 每行一条。
-    if needs_nginx; then printf '%s/tcp\n' "${CFG_PORT}"; fi
+    # 主端口 TCP：reality 直听或 nginx SNI 分流（cdn/camo）。
+    if feature_enabled reality || needs_nginx; then
+        printf '%s/tcp\n' "${CFG_PORT}"
+    fi
     if feature_enabled anytls; then printf '%s/tcp\n' "${CFG_ANYTLS_PORT}"; fi
     if feature_enabled cdn; then printf '%s/tcp\n' "${CFG_CDN_ORIGIN_PORT}"; fi
     if feature_enabled camo; then printf '%s/tcp\n' "${HTTP_PORT}"; fi
@@ -7650,11 +7727,12 @@ remove_firewall_rules() {
 
 firewall_reminder() {
     log "防火墙提醒: 请确认云厂商安全组已放行（脚本只能管本机 ufw/firewalld）:"
-    needs_nginx && log "  ${CFG_PORT}/TCP（Reality/伪装站/CDN 回源）"
+    { feature_enabled reality || needs_nginx; } \
+        && log "  ${CFG_PORT}/TCP（Reality/伪装站/CDN 回源）"
     feature_enabled anytls && log "  ${CFG_ANYTLS_PORT}/TCP（AnyTLS 独立端口）"
     if feature_enabled cdn; then
         log "  ${CFG_CDN_ORIGIN_PORT}/TCP（CDN 回源，Cloudflare 经 Origin Rule 回源到此端口）"
-        log "  说明: CDN 回源端口全网开放（已决定不维护 Cloudflare IP 段限制）；防护靠秘密 WS 路径+UUID 凭据，非秘密路径只返回伪装站/404。"
+        log "  说明: CDN 回源端口全网开放（已决定不维护 Cloudflare IP 段限制）；防护靠秘密 WS 路径+UUID 凭据，非秘密路径只返回伪装站（有伪装站时）/404。"
     fi
     feature_enabled camo && log "  ${HTTP_PORT}/TCP（跳转伪装站）"
     feature_enabled hy2 && log "  ${CFG_PORT}/UDP（Hysteria2）"
@@ -10610,6 +10688,13 @@ write_singbox_config() {
         # 内部端口、tls.reality 块与 nginx SNI 分流两内层
         # 一致，doctor/test-nodes 按 type 区分。
         local reality_users reality_padding_block=""
+        # 无 nginx（一档/tunnel 搭配）Reality 直听主端口；
+        # 有 nginx（cdn/camo）退到内部端口经 SNI 分流。
+        # 升档时链接地址/端口/SNI/密钥不变。
+        local reality_listen="127.0.0.1" reality_port="${INTERNAL_REALITY_PORT}"
+        if ! needs_nginx; then
+            reality_listen="${listen_addr}"; reality_port="${CFG_PORT}"
+        fi
         if reality_inner_anytls; then
             reality_users="$(users_json_for reality reality_anytls_password)"
             reality_padding_block="
@@ -10618,8 +10703,8 @@ write_singbox_config() {
     {
       \"type\": \"anytls\",
       \"tag\": \"vless-reality-in\",
-      \"listen\": \"127.0.0.1\",
-      \"listen_port\": ${INTERNAL_REALITY_PORT},
+      \"listen\": \"${reality_listen}\",
+      \"listen_port\": ${reality_port},
       \"users\": [${reality_users}
       ],${reality_padding_block}
       \"tls\": {
@@ -10638,8 +10723,8 @@ write_singbox_config() {
     {
       \"type\": \"vless\",
       \"tag\": \"vless-reality-in\",
-      \"listen\": \"127.0.0.1\",
-      \"listen_port\": ${INTERNAL_REALITY_PORT},
+      \"listen\": \"${reality_listen}\",
+      \"listen_port\": ${reality_port},
       \"users\": [$(users_json_for reality uuid 1)
       ],
       \"tls\": {
@@ -10794,16 +10879,15 @@ write_nginx_config() {
     module_line="$(nginx_stream_module_line)" \
         || die "找不到 nginx stream 模块（libnginx-mod-stream 未安装或路径异常），已停止。"
     local map_lines="" default_backend
-    if needs_cf_cert; then
-        # 有伪装站/CDN：未知/无 SNI 落内部 HTTPS（伪装站或 404）。
+    if feature_enabled camo; then
+        # 有伪装站：未知/无 SNI 落内部 HTTPS 伪装站。
         default_backend="127.0.0.1:${INTERNAL_HTTPS_PORT}"
     else
-        # 仅 Reality（或 Reality+SS2022）无证书功能：未知/无 SNI
-        # 探测流量进黑洞 127.0.0.1:9（discard 端口，通常无监听
-        # 立即拒绝；即使有 discard 服务也只是丢弃）。不额外起
-        # 内部 server 监听（占端口且 stream return 语法依版本），
-        # proxy_pass 到固定回环端口 nginx -t 最稳妥、不依赖外部
-        # 端口；只有 SNI 精确命中借用域名才转发 Reality 入站。
+        # 无伪装站（CDN 无伪装站/Reality 搭配）：未知/无 SNI
+        # 探测流量进黑洞 127.0.0.1:9（discard 端口，通常无
+        # 监听立即拒绝），不暴露 CDN 证书；只有 SNI 精确
+        # 命中 Reality/CDN 域名才转发对应后端。CDN 域名
+        # 非秘密路径在内部 HTTPS 返回 404。
         default_backend="127.0.0.1:9"
     fi
     # 域名为空时不写 map 行：单参数 map 行会让 nginx -t 直接
@@ -11977,6 +12061,9 @@ LogRateLimitBurst=200
 [Install]
 WantedBy=multi-user.target
 EOF
+    # nginx/DDNS/续期 unit 只在对应功能需要时写；不需要时
+    # 删除旧文件（一档免域名不留无用 unit，升档时再生成）。
+    if needs_nginx; then
     cat > "${UNIT_DIR}/${UNIT_NGINX}" <<EOF || fail=1
 [Unit]
 Description=singbox-lite nginx (SNI stream + camouflage site)
@@ -12012,6 +12099,10 @@ LogRateLimitBurst=200
 [Install]
 WantedBy=multi-user.target
 EOF
+    else
+        rm -f "${UNIT_DIR}/${UNIT_NGINX}" || fail=1
+    fi
+    if needs_cf_cert; then
     cat > "${UNIT_DIR}/${UNIT_DDNS}" <<EOF || fail=1
 [Unit]
 Description=singbox-lite DDNS update (Cloudflare A/AAAA records)
@@ -12082,6 +12173,11 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 EOF
+    else
+        rm -f "${UNIT_DIR}/${UNIT_DDNS}" "${UNIT_DIR}/${UNIT_DDNS_TIMER}" \
+            "${UNIT_DIR}/${UNIT_RENEW}" "${UNIT_DIR}/${UNIT_RENEW_TIMER}" \
+            || fail=1
+    fi
     if feature_enabled tunnel; then
         cat > "${UNIT_DIR}/${UNIT_CLOUDFLARED}" <<EOF || fail=1
 [Unit]
@@ -12801,12 +12897,15 @@ service_state() {
 status_summary_lines() {
     printf 'singbox-lite 脚本 %s / sing-box %s\n' \
         "${SCRIPT_VERSION}" "${CFG_VERSION:-未知}"
-    local nginx_ver
-    nginx_ver="$(nginx_current_version)"
-    [ -n "${nginx_ver}" ] && printf 'nginx 版本: %s\n' "${nginx_ver}"
+    if needs_nginx; then
+        local nginx_ver
+        nginx_ver="$(nginx_current_version)"
+        [ -n "${nginx_ver}" ] && printf 'nginx 版本: %s\n' "${nginx_ver}"
+    fi
     printf '已装协议: %s\n' "$(protocols_display)"
-    if [ -z "${CFG_CAMO_DOMAIN}" ] && [ -z "${CFG_ZONE}" ]; then
-        printf '存量无域名安装: v2.7.0 起新装必须有域名；现有节点可继续使用，添加 AnyTLS/Hy2/CDN 需先补域名（修改菜单增删协议时会询问）\n'
+    printf '模式: %s\n' "$(install_mode_display)"
+    if ! needs_cf; then
+        printf '免域名模式: 节点链接用本机 IP，IP 变化后需重新导入；添加 CDN/Tunnel/AnyTLS/Hy2 时再补域名（修改菜单增删协议时会询问）\n'
     fi
     local name
     for name in $(all_outbound_names); do
@@ -12841,9 +12940,10 @@ status_summary_lines() {
             "$(cloudflared_current_version || printf '未安装')"
     fi
     local svc
-    local svc_list="${UNIT_SINGBOX} ${UNIT_NGINX}"
+    local svc_list="${UNIT_SINGBOX}"
+    needs_nginx && svc_list="${svc_list} ${UNIT_NGINX}"
     feature_enabled tunnel && svc_list="${svc_list} ${UNIT_CLOUDFLARED}"
-    svc_list="${svc_list} ${UNIT_DDNS_TIMER} ${UNIT_RENEW_TIMER}"
+    needs_cf_cert && svc_list="${svc_list} ${UNIT_DDNS_TIMER} ${UNIT_RENEW_TIMER}"
     for svc in ${svc_list}; do
         printf '%s: %s\n' "${svc}" "$(service_state "${svc}")"
     done
@@ -12862,11 +12962,15 @@ status_summary_lines() {
     done <<EOF_CERTS
 $(cert_groups)
 EOF_CERTS
-    [ -f "${DDNS_STATUS_PATH}" ] \
-        && printf 'DDNS 上次结果: %s\n' "$(cat "${DDNS_STATUS_PATH}")"
-    [ -f "${RENEW_STATUS_PATH}" ] \
-        && printf '证书续期上次结果: %s\n' "$(cat "${RENEW_STATUS_PATH}")"
-    printf '日志: journalctl -u singbox-lite -u singbox-lite-nginx%s\n' "$(feature_enabled tunnel && printf ' -u singbox-lite-cloudflared')"
+    if needs_cf_cert; then
+        [ -f "${DDNS_STATUS_PATH}" ] \
+            && printf 'DDNS 上次结果: %s\n' "$(cat "${DDNS_STATUS_PATH}")"
+        [ -f "${RENEW_STATUS_PATH}" ] \
+            && printf '证书续期上次结果: %s\n' "$(cat "${RENEW_STATUS_PATH}")"
+    fi
+    printf '日志: journalctl -u singbox-lite%s%s\n' \
+        "$(needs_nginx && printf ' -u singbox-lite-nginx')" \
+        "$(feature_enabled tunnel && printf ' -u singbox-lite-cloudflared')"
     # IP 变化提示（探测失败不吵）。detect_public_ipv* 在 CFG 已有
     # 值时直接回显存量值，直接调用永远测不出变化（死代码）；
     # 必须在子 shell 里清掉存量值再真探测。手动指定的 IP 不比
@@ -12883,7 +12987,11 @@ EOF_CERTS
     fi
     if { [ -n "${now4}" ] && [ "${now4}" != "${CFG_PUBLIC_IPV4}" ]; } \
         || { [ -n "${now6}" ] && [ "${now6}" != "${CFG_PUBLIC_IPV6}" ]; }; then
-        warn "公网 IP 已变化（现 IPv4=${now4:-${CFG_PUBLIC_IPV4:-无}} IPv6=${now6:-${CFG_PUBLIC_IPV6:-无}}），DDNS 会更新 DNS，节点链接地址需重新导入（查看现有节点）。"
+        if needs_cf_cert; then
+            warn "公网 IP 已变化（现 IPv4=${now4:-${CFG_PUBLIC_IPV4:-无}} IPv6=${now6:-${CFG_PUBLIC_IPV6:-无}}），DDNS 会更新 DNS，节点链接地址需重新导入（查看现有节点）。"
+        else
+            warn "公网 IP 已变化（现 IPv4=${now4:-${CFG_PUBLIC_IPV4:-无}} IPv6=${now6:-${CFG_PUBLIC_IPV6:-无}}），节点链接地址需重新导入（查看现有节点）。"
+        fi
     fi
 }
 
@@ -13196,6 +13304,13 @@ finish_change() {
         # （旧 unit 继续跑、DDNS/续期 timer 没启用都属此类）。
         systemctl daemon-reload >/dev/null 2>&1 \
             || { warn "systemctl daemon-reload 失败，systemd 未加载新 unit。"; ok=0; }
+        if [ "${ok}" -eq 1 ] && ! needs_nginx \
+            && [ "$(unit_state is-active ${UNIT_NGINX} inactive)" = "active" ]; then
+            # 删 CDN/伪装站后 Reality 回直听主端口：先停旧
+            # nginx 释放主端口，否则 sing-box 重启绑不上。
+            systemctl stop ${UNIT_NGINX} >/dev/null 2>&1 \
+                || { warn "停用旧 ${UNIT_NGINX} 失败，主端口可能仍被占用。"; ok=0; }
+        fi
         [ "${ok}" -eq 1 ] && { restart_service ${UNIT_SINGBOX} || ok=0; }
     fi
     if [ "${ok}" -eq 1 ]; then
@@ -13203,7 +13318,9 @@ finish_change() {
             systemctl enable ${UNIT_NGINX} >/dev/null 2>&1 \
                 || { warn "systemctl enable ${UNIT_NGINX} 失败，开机自启未设置。"; ok=0; }
             [ "${ok}" -eq 1 ] && { reload_or_restart_service ${UNIT_NGINX} || ok=0; }
-        else
+        elif [ -f "${UNIT_DIR}/${UNIT_NGINX}" ] \
+            || [ "$(unit_state is-active ${UNIT_NGINX} inactive)" = "active" ] \
+            || [ "$(unit_state is-enabled ${UNIT_NGINX} not-found)" = "enabled" ]; then
             systemctl disable --now ${UNIT_NGINX} >/dev/null 2>&1 \
                 || { warn "systemctl disable --now ${UNIT_NGINX} 失败，旧 nginx 服务可能仍在运行。"; ok=0; }
         fi
@@ -13222,7 +13339,10 @@ finish_change() {
             systemctl enable --now ${UNIT_DDNS_TIMER} \
                 ${UNIT_RENEW_TIMER} >/dev/null 2>&1 \
                 || { warn "启用 DDNS/证书续期 timer 失败，定时任务可能不运行。"; ok=0; }
-        else
+        elif [ -f "${UNIT_DIR}/${UNIT_DDNS_TIMER}" ] \
+            || [ -f "${UNIT_DIR}/${UNIT_RENEW_TIMER}" ] \
+            || [ "$(unit_state is-active ${UNIT_DDNS_TIMER} inactive)" = "active" ] \
+            || [ "$(unit_state is-active ${UNIT_RENEW_TIMER} inactive)" = "active" ]; then
             systemctl disable --now ${UNIT_DDNS_TIMER} \
                 ${UNIT_RENEW_TIMER} >/dev/null 2>&1 \
                 || { warn "停用 DDNS/证书续期 timer 失败，旧定时任务可能仍在运行。"; ok=0; }
@@ -14390,11 +14510,19 @@ check_install_ports_error() {
     if needs_nginx; then
         err="$(port_free_error "${CFG_PORT}" tcp "nginx SNI 分流")" \
             || { printf '%s' "${err}"; return 1; }
-        err="$(port_free_error "${INTERNAL_REALITY_PORT}" tcp "Reality 内部入站")" \
+        if feature_enabled reality; then
+            err="$(port_free_error "${INTERNAL_REALITY_PORT}" tcp "Reality 内部入站")" \
+                || { printf '%s' "${err}"; return 1; }
+        fi
+        err="$(port_free_error "${INTERNAL_HTTPS_PORT}" tcp "内部 HTTPS（伪装站/CDN）")" \
             || { printf '%s' "${err}"; return 1; }
-        err="$(port_free_error "${INTERNAL_HTTPS_PORT}" tcp "伪装站 HTTPS 内部")" \
-            || { printf '%s' "${err}"; return 1; }
-        err="$(port_free_error "${INTERNAL_CDN_WS_PORT}" tcp "CDN WS 内部入站")" \
+        if feature_enabled cdn; then
+            err="$(port_free_error "${INTERNAL_CDN_WS_PORT}" tcp "CDN WS 内部入站")" \
+                || { printf '%s' "${err}"; return 1; }
+        fi
+    elif feature_enabled reality; then
+        # 一档 Reality 直听主端口，占用须在确认前查。
+        err="$(port_free_error "${CFG_PORT}" tcp "Reality 入站")" \
             || { printf '%s' "${err}"; return 1; }
     fi
     if feature_enabled anytls; then
@@ -14541,8 +14669,8 @@ parse_cli_outbound_specs() {
 # ---------- 交互输入 ----------
 
 prompt_token_and_zones() {
-    # 输入 CF API：验证 -> 列域名。脚本必须有域名，安装第一步
-    # 就问；Token 无效或 Token 下没有可用域名都明确提示无法继续。
+    # 输入 CF API：验证 -> 列域名。二/三档（CDN/Tunnel/
+    # AnyTLS/Hy2）才问；Token 无效或无可用域名明确提示。
     # 返回: 0 成功, 2 取消
     # （0/EOF/拒绝继续/重试超限），调用方按取消普通返回，不 die。
     local attempt=0
@@ -14556,7 +14684,7 @@ prompt_token_and_zones() {
         fi
         token="$(strip_outer_quotes "$(strip_all_whitespace "${token}")")"
         if [ -z "${token}" ]; then
-            warn "本脚本必须有域名：请输入 Cloudflare API Token（0 返回，无法继续安装）。"
+            warn "所选协议需要 Cloudflare 域名：请输入 Cloudflare API Token（0 返回，无法继续安装）。"
             continue
         fi
         if [ "${token}" = "0" ]; then
@@ -14571,11 +14699,11 @@ prompt_token_and_zones() {
         local fail_reason="" vrc=0
         cf_verify_and_list_zones || vrc=$?
         if [ "${vrc}" -eq 1 ]; then
-            fail_reason="Cloudflare API Token 无效（或过期/缺 Zone Read 权限），无法继续安装：本脚本必须有域名。"
+            fail_reason="Cloudflare API Token 无效（或过期/缺 Zone Read 权限），所选协议需要 Cloudflare 域名，无法继续安装。"
         elif [ "${vrc}" -eq 2 ]; then
             fail_reason="列出域名失败：Token 可能缺 Zone Read 权限，无法继续安装。"
         elif [ "$(printf '%s' "${CF_ZONES_JSON}" | jq 'length')" = "0" ]; then
-            fail_reason="该 Token 下没有可用域名，无法继续安装：本脚本必须有域名，请先把域名托管到 Cloudflare 并给 Token Zone Read 权限。"
+            fail_reason="该 Token 下没有可用域名，所选协议需要 Cloudflare 域名，无法继续安装：请先把域名托管到 Cloudflare 并给 Token Zone Read 权限。"
         else
             return 0
         fi
@@ -14644,10 +14772,16 @@ prompt_zones() {
     fi
     if feature_enabled cdn; then
         CFG_ZONE="$(choose_zone "CDN " "${CFG_ZONE:-${CFG_CAMO_ZONE}}")" || return 1
+    elif feature_enabled tunnel && ! feature_enabled camo; then
+        # tunnel-only：选隧道主域名作主域名（不建伪装站）。
+        CFG_TUNNEL_ZONE="$(choose_zone "Tunnel " "${CFG_TUNNEL_ZONE:-${CFG_ZONE}}")" || return 1
+        CFG_ZONE="${CFG_TUNNEL_ZONE}"
     elif [ -n "${CFG_CAMO_ZONE}" ]; then
         CFG_ZONE="${CFG_CAMO_ZONE}"
     fi
-    [ -n "${CFG_CAMO_ZONE}" ] || CFG_CAMO_ZONE="${CFG_ZONE}"
+    if feature_enabled camo; then
+        [ -n "${CFG_CAMO_ZONE}" ] || CFG_CAMO_ZONE="${CFG_ZONE}"
+    fi
     if [ -n "${CFG_CAMO_ZONE}" ] && [ "${CFG_CAMO_ZONE}" != "${CFG_ZONE}" ]; then
         CFG_SEPARATE_CAMO_ZONE=1
     else
@@ -14736,12 +14870,12 @@ probe_selected_zones_or_retry() {
 prompt_features_interactive() {
     if checkbox_available; then
         local feat_labels=(
-            'reality  Reality（内层 VLESS/AnyTLS 可选，SNI 用你输入的域名，不扫描）'
-            'anytls   AnyTLS（正规证书）'
-            'hy2      Hysteria2（UDP，正规证书，混淆默认 gecko）'
-            'cdn      VLESS+WS 套 Cloudflare CDN 回源'
-            'tunnel   VLESS+WS 经 Cloudflare Tunnel（可选，选了才装 cloudflared/建隧道）'
-            'ss2022   SS2022 入站（也可作中转入站）'
+            'reality  Reality（免域名；内层 VLESS/AnyTLS 可选，SNI 用你输入的域名，不扫描）'
+            'anytls   AnyTLS（需域名+伪装站，正规证书）'
+            'hy2      Hysteria2（需域名+伪装站，UDP，正规证书，混淆默认 gecko）'
+            'cdn      VLESS+WS 套 Cloudflare CDN 回源（需域名，不建伪装站）'
+            'tunnel   VLESS+WS 经 Cloudflare Tunnel（需域名，不建伪装站；选了才装 cloudflared/建隧道）'
+            'ss2022   SS2022 入站（免域名，也可作中转入站）'
         )
         local feat_names=("${PROTOCOL_FEATURE_LIST[@]}")
         local preselected="" fi2
@@ -14753,7 +14887,7 @@ prompt_features_interactive() {
         done
         while :; do
             checkbox_select \
-                '选择要安装的节点协议（至少选一个；伪装站+nginx 已统一建，CDN/Tunnel 选了才建，不选不动）:' \
+                '选择要安装的节点协议（至少选一个；按最高档决定要不要域名/伪装站，混合勾选按最高档）:' \
                 '返回' "${preselected}" "${feat_labels[@]}" || return 1
             if [ -z "${CHECKBOX_RESULT}" ]; then
                 printf '至少选一个节点协议，请重新选择。\n\n' >&2
@@ -14770,19 +14904,19 @@ prompt_features_interactive() {
     fi
     while :; do
         cat <<'EOF'
-选择要安装的节点协议（可多选，逗号或空格分隔；默认一个都不选；伪装站+nginx 已统一建，CDN/Tunnel 选了才建，不选不动）:
+选择要安装的节点协议（可多选，逗号或空格分隔；默认一个都不选；按最高档决定要不要域名/伪装站，混合勾选按最高档）:
 
-  1) reality  Reality（内层 VLESS/AnyTLS 可选，SNI 用你输入的域名，不扫描）
+  1) reality  Reality（免域名；内层 VLESS/AnyTLS 可选，SNI 用你输入的域名，不扫描）
 
-  2) anytls   AnyTLS（正规证书）
+  2) anytls   AnyTLS（需域名+伪装站，正规证书）
 
-  3) hy2      Hysteria2（UDP，正规证书，混淆默认 gecko）
+  3) hy2      Hysteria2（需域名+伪装站，UDP，正规证书，混淆默认 gecko）
 
-  4) cdn      VLESS+WS 套 Cloudflare CDN 回源
+  4) cdn      VLESS+WS 套 Cloudflare CDN 回源（需域名，不建伪装站）
 
-  5) tunnel   VLESS+WS 经 Cloudflare Tunnel（可选，选了才装 cloudflared/建隧道）
+  5) tunnel   VLESS+WS 经 Cloudflare Tunnel（需域名，不建伪装站；选了才装 cloudflared/建隧道）
 
-  6) ss2022   SS2022 入站（也可作中转入站）
+  6) ss2022   SS2022 入站（免域名，也可作中转入站）
 
   0) 返回
 
@@ -15337,9 +15471,9 @@ collect_install_ports() {
     while :; do
         if main_port_in_use; then
             local occ="none"
-            needs_nginx && occ="tcp"
+            { needs_nginx || feature_enabled reality; } && occ="tcp"
             feature_enabled hy2 && [ "${occ}" = "none" ] && occ="udp"
-            prompt_port_value "主端口（Reality/伪装站/CDN 回源/Hy2 UDP）" \
+            prompt_port_value "主端口（Reality/伪装站/CDN/Hy2 UDP）" \
                 "${CFG_PORT}" "${occ}" 0 || return 1
             CFG_PORT="${PROMPT_PORT_VALUE}"
             if feature_enabled hy2 && needs_nginx; then
@@ -15402,13 +15536,13 @@ collect_install_ports() {
 }
 
 collect_camo_domain() {
-    # 统一先定伪装 TLS（伪装站+nginx 恒建）：先查证书备份，
+    # 三档先定伪装 TLS（伪装站+nginx）：先查证书备份，
     # $1=auto 时有可用备份明确提醒并一步到位自动设置伪装
     # 域名/主域名/公司名（DNS 同步+复用证书，汇总可改）；
     # $1=ask 时问是否继续用备份域名。改选新域名才问伪装
     # 域名名字（默认公司名前缀）→选伪装主域名。
     # 伪装域名同时用作 AnyTLS/Hy2 的 TLS。
-    log "伪装站与 nginx 统一建；伪装域名同时用作 AnyTLS/Hy2 的 TLS（SNI 与证书），先定伪装 TLS。"
+    log "所选协议需域名+伪装站；伪装域名同时用作 AnyTLS/Hy2 的 TLS（SNI 与证书），先定伪装 TLS。"
     local brc=0
     prompt_backup_camo_domain "${1:-ask}" || brc=$?
     if [ "${brc}" -eq 0 ]; then
@@ -15437,12 +15571,23 @@ collect_selected_domains() {
     # Tunnel 才建隧道域名（随机前缀+主域名可自定、隧道名默认
     # 国家+公司名可自定），不选不建、不留垃圾数据；选了
     # Reality 才问 Reality 域名。
+    if ! feature_enabled camo; then
+        # 一/二档不建伪装站：汇总页降档后伪装残值清掉，
+        # 不落盘、不误判分主域名。
+        CFG_CAMO_PREFIX=""; CFG_CAMO_DOMAIN=""; CFG_CAMO_ZONE=""
+        CFG_CAMO_ZONE_ID=""; CFG_SEPARATE_CAMO_ZONE=0
+        BACKUP_CAMO_REUSE_APPROVED=0
+    fi
     if ! feature_enabled cdn; then
         # 汇总页返回修改去掉 CDN / 改伪装主域名后，旧 CDN
-        # 域名与旧主域名不得残留干扰冲突校验与落盘清理。
+        # 域名不得残留干扰冲突校验与落盘清理。主域名只在
+        # 有伪装站时回落伪装主域名；tunnel-only 保留隧道
+        # 主域名，一档已在 ensure_install_domain_inputs 清空。
         CFG_CDN_PREFIX=""; CFG_CDN_DOMAIN=""; CFG_CDN_ORIGIN_PORT=""
         CFG_CDN_RETAINED=0
-        CFG_ZONE="${CFG_CAMO_ZONE}"; CFG_ZONE_ID=""
+        if feature_enabled camo; then
+            CFG_ZONE="${CFG_CAMO_ZONE}"; CFG_ZONE_ID=""
+        fi
     fi
     if ! feature_enabled tunnel; then
         CFG_TUNNEL_PREFIX=""; CFG_TUNNEL_DOMAIN=""; CFG_TUNNEL_ZONE=""
@@ -15468,8 +15613,10 @@ collect_selected_domains() {
             CFG_TUNNEL_DOMAIN=""
             prompt_tunnel_name || return 1
         fi
-        [ -n "${CFG_ZONE}" ] || CFG_ZONE="${CFG_CAMO_ZONE}"
-        [ -n "${CFG_CAMO_ZONE}" ] || CFG_CAMO_ZONE="${CFG_ZONE}"
+        [ -n "${CFG_ZONE}" ] || CFG_ZONE="${CFG_CAMO_ZONE:-${CFG_TUNNEL_ZONE}}"
+        if feature_enabled camo; then
+            [ -n "${CFG_CAMO_ZONE}" ] || CFG_CAMO_ZONE="${CFG_ZONE}"
+        fi
         if [ -n "${CFG_CAMO_ZONE}" ] && [ "${CFG_CAMO_ZONE}" != "${CFG_ZONE}" ]; then
             CFG_SEPARATE_CAMO_ZONE=1
         else
@@ -15533,10 +15680,56 @@ collect_selected_domains() {
 }
 
 collect_install_domains() {
-    # 汇总页返回修改域名时全量重问：伪装（备份域名可改选）→
-    # CDN（选了才问）→Reality。
-    collect_camo_domain ask || return 1
+    # 汇总页返回修改域名时按档重问：三档伪装（备份域名可
+    # 改选）→CDN/Tunnel（选了才问）→Reality；一档只问
+    # Reality 域名。
+    if feature_enabled camo; then
+        collect_camo_domain ask || return 1
+    fi
     collect_selected_domains || return 1
+    return 0
+}
+
+ensure_install_domain_inputs() {
+    # 协议定档后补齐/清理域名输入（交互安装与汇总页改
+    # 协议共用）：一档免域名清 Token/域名残值不落盘；
+    # 二档清伪装残值；二/三档缺 Token 才问（已验证不重
+    # 问）；三档伪装域名未收集才收集。取消返回 1。
+    if ! needs_cf; then
+        CFG_TOKEN=""; CFG_ZONE=""; CFG_ZONE_ID=""
+        CFG_CAMO_ZONE=""; CFG_CAMO_ZONE_ID=""
+        CFG_CAMO_PREFIX=""; CFG_CAMO_DOMAIN=""
+        CFG_CAMO_COMPANY=""; CFG_CAMO_THEME=""; CFG_CAMO_TAGLINE=""
+        CFG_CAMO_INDUSTRY=""; CFG_CAMO_EMAIL_DOMAIN=""
+        CFG_CAMO_PAGE_SEED=""
+        CFG_CDN_PREFIX=""; CFG_CDN_DOMAIN=""; CFG_CDN_ORIGIN_PORT=""
+        CFG_TUNNEL_PREFIX=""; CFG_TUNNEL_DOMAIN=""
+        CFG_TUNNEL_ZONE=""; CFG_TUNNEL_ZONE_ID=""
+        CFG_TUNNEL_NAME=""; CFG_CF_ACCOUNT_ID=""
+        CFG_SEPARATE_CAMO_ZONE=0
+        BACKUP_CAMO_REUSE_APPROVED=0
+        CF_ZONES_JSON="[]"
+        log "免域名模式（Reality/SS2022）：不输 Cloudflare API、不建伪装站、不装 nginx，节点链接用本机 IP，IP 变化后需重新导入。"
+        return 0
+    fi
+    if ! feature_enabled camo; then
+        CFG_CAMO_PREFIX=""; CFG_CAMO_DOMAIN=""; CFG_CAMO_ZONE=""
+        CFG_CAMO_ZONE_ID=""; CFG_SEPARATE_CAMO_ZONE=0
+        CFG_CAMO_COMPANY=""; CFG_CAMO_THEME=""; CFG_CAMO_TAGLINE=""
+        CFG_CAMO_INDUSTRY=""; CFG_CAMO_EMAIL_DOMAIN=""
+        CFG_CAMO_PAGE_SEED=""
+        BACKUP_CAMO_REUSE_APPROVED=0
+        log "域名无伪装站模式（CDN/Tunnel）：需 Cloudflare 域名，不建伪装站。"
+    fi
+    if [ -z "${CFG_TOKEN}" ] \
+        || [ "$(printf '%s' "${CF_ZONES_JSON}" | jq 'length' 2>/dev/null)" = "0" ]; then
+        local trc=0
+        prompt_token_and_zones || trc=$?
+        [ "${trc}" -eq 0 ] || return 1
+    fi
+    if feature_enabled camo && [ -z "${CFG_CAMO_DOMAIN}" ]; then
+        collect_camo_domain auto || return 1
+    fi
     return 0
 }
 
@@ -15573,20 +15766,17 @@ interactive_install_input() {
         parse_cli_outbound_specs
         validate_pending_outbounds 0
     fi
-    # 1) 必须有域名：先输 CF API，无效/无域名无法继续；
-    #    有效后统一建伪装站+nginx（先定伪装 TLS）。
-    log "本脚本必须有域名（Cloudflare 托管）：先输入 Cloudflare API，无效或没有可用域名将无法继续。"
-    local trc=0
-    prompt_token_and_zones || trc=$?
-    [ "${trc}" -eq 0 ] || return 1
-    collect_camo_domain auto || return 1
-    # 2) 再选节点协议（默认全不选；--with 预选则跳过）
+    # 1) 先选节点协议（默认全不选；--with 预选则跳过），
+    #    按最高档决定流程：免域名 / 域名无伪装站 / 伪装站。
     if [ "${INSTALL_FEATURES_PRESET}" -ne 1 ]; then
         prompt_features_interactive || return 1
     fi
+    # 2) 按档补齐域名输入：二/三档才输 CF API，三档才定
+    #    伪装 TLS；一档不问 Token/域名。
+    ensure_install_domain_inputs || return 1
     collect_hy2_obfs_interactive || return 1
     collect_reality_inner_interactive || return 1
-    # 3) 选了 CDN 才建 CDN 域名+证书，不选不建；Reality 按需问
+    # 3) 选了 CDN/Tunnel 才建其域名，不选不建；Reality 按需问
     collect_selected_domains || return 1
     collect_install_ports || return 1
     # 节点名前缀（--node-name-prefix 已给则跳过）
@@ -15609,7 +15799,7 @@ interactive_install_input() {
 }
 
 print_install_summary() {
-    log "将安装 singbox-lite（全二进制），功能: ${CFG_FEATURES}"
+    log "将安装 singbox-lite（全二进制），功能: ${CFG_FEATURES}，模式: $(install_mode_display)"
     log "  节点名前缀: ${CFG_NODE_NAME_PREFIX:-（无）}"
     if feature_enabled reality; then
         log "  Reality: ${CFG_PORT}/TCP，内层 $(reality_inner_display)，SNI=${CFG_REALITY_TARGET}（用户输入）"
@@ -15621,7 +15811,13 @@ print_install_summary() {
     feature_enabled tunnel && log "  Tunnel: ${CFG_TUNNEL_DOMAIN}（隧道名 ${CFG_TUNNEL_NAME:-国家+公司名}，将装 cloudflared 并建隧道，客户端 $(preferred_display)）"
     feature_enabled ss2022 && log "  SS2022: TCP+UDP ${CFG_SS_PORT:-随机}（也可作中转入站）"
     feature_enabled camo && log "  伪装站: https://${CFG_CAMO_DOMAIN}/（${CFG_CAMO_COMPANY:-公司}内部门户页，前缀 ${CFG_CAMO_PREFIX}）"
-    needs_cf_cert && log "  主域名: ${CFG_ZONE}；伪装主域名: ${CFG_CAMO_ZONE}$(separate_camo_cert && printf '（证书分开签）')"
+    if feature_enabled camo; then
+        log "  主域名: ${CFG_ZONE}；伪装主域名: ${CFG_CAMO_ZONE}$(separate_camo_cert && printf '（证书分开签）')"
+    elif needs_cf; then
+        log "  主域名: ${CFG_ZONE:-${CFG_TUNNEL_ZONE}}（不建伪装站）"
+    else
+        log "  免域名：节点链接用本机 IP，IP 变化后需重新导入"
+    fi
     if [ "${BACKUP_CAMO_REUSE_APPROVED:-0}" -eq 1 ]; then
         if backup_reuse_will_apply; then
             log "  证书: 复用备份证书（SAN: ${BACKUP_CAMO_SANS}，到期: ${BACKUP_CAMO_ENDDATE}），不重新签发；伪装域名 DNS 将添加/更新。"
@@ -15660,6 +15856,7 @@ install_summary_modify() {
         case "${choice}" in
             1)
                 prompt_features_interactive || continue
+                ensure_install_domain_inputs || continue
                 collect_hy2_obfs_interactive || continue
                 collect_reality_inner_interactive || continue
                 collect_selected_domains || continue
@@ -15731,7 +15928,7 @@ install_prevalidate_noninteractive() {
     features_input="${WITH_FEATURES:-$(input_value FEATURES)}"
     local features=""
     if [ -z "${features_input}" ]; then
-        problems+=("缺少要安装的节点协议：--with reality,anytls,hy2,cdn,tunnel,ss2022 或 FEATURES（默认全不选，至少选一个；伪装站+nginx 统一建）")
+        problems+=("缺少要安装的节点协议：--with reality,anytls,hy2,cdn,tunnel,ss2022 或 FEATURES（默认全不选，至少选一个；按最高档决定要不要域名/伪装站）")
     elif ! features="$(normalize_install_features "${features_input}" 2>/dev/null)"; then
         problems+=("协议列表不合法: ${features_input}（可选 reality/anytls/hy2/cdn/tunnel/ss2022）")
     elif ! (validate_feature_selection "${features}") 2>/dev/null; then
@@ -15745,21 +15942,25 @@ install_prevalidate_noninteractive() {
     token_in="$(input_value CLOUDFLARE_TOKEN)"
     zone_in="$(normalize_domain "$(input_value ZONE_NAME)")"
     camo_zone_in="$(normalize_domain "$(input_value CAMO_ZONE_NAME)")"
-    if [ -n "${token_in}" ] && ! validate_cf_token "${token_in}"; then
-        problems+=("CLOUDFLARE_TOKEN 含非法字符（只允许字母/数字/._~-）")
+    # 一档免域名不查 Token/域名/前缀（给了也不落盘）；
+    # 协议未定（缺失/不合法）时照查，一次性列全。
+    if [ -z "${features}" ] || needs_cf; then
+        if [ -n "${token_in}" ] && ! validate_cf_token "${token_in}"; then
+            problems+=("CLOUDFLARE_TOKEN 含非法字符（只允许字母/数字/._~-）")
+        fi
+        if [ -n "${zone_in}" ] && ! validate_hostname "${zone_in}"; then
+            problems+=("ZONE_NAME 不合法: ${zone_in}")
+        fi
+        if [ -n "${camo_zone_in}" ] && ! validate_hostname "${camo_zone_in}"; then
+            problems+=("CAMO_ZONE_NAME 不合法: ${camo_zone_in}")
+        fi
+        local prefix_in
+        for prefix_in in "$(input_value CAMO_PREFIX)" "$(input_value CDN_PREFIX)" "$(input_value TUNNEL_PREFIX)"; do
+            [ -n "${prefix_in}" ] || continue
+            validate_prefix "$(normalize_domain "${prefix_in}")" \
+                || problems+=("子域名前缀不合法: ${prefix_in}（字母/数字/连字符/点，@ 表示主域名本身）")
+        done
     fi
-    if [ -n "${zone_in}" ] && ! validate_hostname "${zone_in}"; then
-        problems+=("ZONE_NAME 不合法: ${zone_in}")
-    fi
-    if [ -n "${camo_zone_in}" ] && ! validate_hostname "${camo_zone_in}"; then
-        problems+=("CAMO_ZONE_NAME 不合法: ${camo_zone_in}")
-    fi
-    local prefix_in
-    for prefix_in in "$(input_value CAMO_PREFIX)" "$(input_value CDN_PREFIX)" "$(input_value TUNNEL_PREFIX)"; do
-        [ -n "${prefix_in}" ] || continue
-        validate_prefix "$(normalize_domain "${prefix_in}")" \
-            || problems+=("子域名前缀不合法: ${prefix_in}（字母/数字/连字符/点，@ 表示主域名本身）")
-    done
     CFG_ZONE="${zone_in}"
     CFG_CAMO_ZONE="${camo_zone_in}"
     CFG_CAMO_PREFIX="$(normalize_domain "$(input_value CAMO_PREFIX)")"
@@ -15770,12 +15971,27 @@ install_prevalidate_noninteractive() {
     CFG_TUNNEL_DOMAIN="$(normalize_domain "$(input_value TUNNEL_DOMAIN)")"
     CFG_TUNNEL_ZONE="$(normalize_domain "$(input_value TUNNEL_ZONE_NAME)")"
     CFG_TUNNEL_NAME="$(input_value TUNNEL_NAME)"
+    # 按档清理不相关域名输入（与 load_input 同口径）：
+    # 一档不查 Token/域名，二档不查伪装字段。
+    if [ -n "${features}" ] && ! needs_cf; then
+        CFG_ZONE=""; CFG_CAMO_ZONE=""; CFG_CAMO_PREFIX=""
+        CFG_CAMO_DOMAIN=""; CFG_CDN_PREFIX=""; CFG_CDN_DOMAIN=""
+        CFG_TUNNEL_PREFIX=""; CFG_TUNNEL_DOMAIN=""
+        CFG_TUNNEL_ZONE=""; CFG_TUNNEL_NAME=""
+    elif [ -n "${features}" ] && ! feature_enabled camo; then
+        CFG_CAMO_PREFIX=""; CFG_CAMO_DOMAIN=""; CFG_CAMO_ZONE=""
+    fi
     derive_domains
-    if [ -n "${features}" ] && needs_cf_cert; then
+    if [ -n "${features}" ] && needs_cf; then
         [ -n "${token_in}" ] \
-            || problems+=("缺少 CLOUDFLARE_TOKEN（本脚本必须有域名，无域名无法继续）")
-        [ -n "${zone_in}" ] \
-            || problems+=("缺少 ZONE_NAME（主域名，如 example.com；无域名无法继续）")
+            || problems+=("缺少 CLOUDFLARE_TOKEN（所选协议需要 Cloudflare 域名）")
+        if needs_cf_cert; then
+            [ -n "${zone_in}" ] \
+                || problems+=("缺少 ZONE_NAME（主域名，如 example.com）")
+        elif feature_enabled tunnel; then
+            [ -n "${zone_in}" ] || [ -n "${CFG_TUNNEL_ZONE}" ] \
+                || problems+=("缺少 ZONE_NAME 或 TUNNEL_ZONE_NAME（Tunnel 域名所在主域名）")
+        fi
         # CDN 选了才建域名+证书：未给前缀/域名时安装时随机生成
         # （与交互回车随机一致），不选 CDN 不建、不留垃圾数据。
         # camo 前缀可默认公司名首词，不算缺失
@@ -16000,15 +16216,15 @@ cmd_install() {
         load_input
         parse_cli_outbound_specs
         validate_pending_outbounds 1
-        if needs_cf_cert; then
+        if needs_cf; then
             local vrc=0
             cf_verify_and_list_zones || vrc=$?
             [ "${vrc}" -ne 1 ] \
-                || die "Cloudflare API Token 无效（或过期/缺 Zone Read 权限），无法继续安装：本脚本必须有域名。"
+                || die "Cloudflare API Token 无效（或过期/缺 Zone Read 权限），所选协议需要 Cloudflare 域名，无法继续安装。"
             [ "${vrc}" -ne 2 ] \
-                || die "列出 Cloudflare 域名失败，无法继续安装：本脚本必须有域名。"
+                || die "列出 Cloudflare 域名失败，所选协议需要 Cloudflare 域名，无法继续安装。"
             [ "$(printf '%s' "${CF_ZONES_JSON}" | jq 'length')" != "0" ] \
-                || die "该 Token 下没有可用域名，无法继续安装：本脚本必须有域名，请先把域名托管到 Cloudflare 并给 Token Zone Read 权限。"
+                || die "该 Token 下没有可用域名，所选协议需要 Cloudflare 域名，无法继续安装：请先把域名托管到 Cloudflare 并给 Token Zone Read 权限。"
             CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
             local need_origin=0
             feature_enabled cdn && need_origin=1
@@ -16139,8 +16355,9 @@ cmd_install() {
     # 会失败回滚。建用户在 CF 副作用之前，失败不留外部变更。
     ensure_service_user || die "创建系统用户 ${SERVICE_USER} 失败。"
 
-    # Cloudflare 外部副作用（DNS / Origin Rule / SSL 模式）
-    if needs_cf_cert; then
+    # Cloudflare 外部副作用（DNS / Origin Rule / SSL 模式 /
+    # Tunnel）；一档免域名不碰 Cloudflare。
+    if needs_cf; then
         [ -n "${CFG_ZONE_ID}" ] || CFG_ZONE_ID="$(cf_zone_id_for "${CFG_ZONE}")"
         if feature_enabled cdn; then
             cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CDN_DOMAIN}" true
@@ -16154,7 +16371,7 @@ cmd_install() {
                 cf_upsert_domain_ips "${CFG_ZONE_ID}" "${CFG_CAMO_DOMAIN}" "$(domain_proxied)"
             fi
         fi
-        cf_ensure_ssl_strict_for_proxied
+        needs_cf_cert && cf_ensure_ssl_strict_for_proxied
         if feature_enabled cdn; then
             cf_set_cdn_rules "${CFG_ZONE_ID}"
         fi
@@ -16252,7 +16469,7 @@ cmd_install() {
     save_client_info
     # 安装结束统一清理探针 TXT 残留（探针被 kill -9 时的残留
     # 不等下次探针；失败不阻断已完成的安装，下次探针再清）。
-    if needs_cf_cert; then
+    if needs_cf; then
         [ -n "${CFG_ZONE_ID}" ] \
             && { cf_cleanup_probe_records "${CFG_ZONE_ID}" 1 || true; }
         if separate_camo_zone && [ -n "${CFG_CAMO_ZONE_ID}" ] \
@@ -16521,7 +16738,7 @@ doctor_yellow_cloud() {
         if feature_enabled tunnel; then
             doctor_report pass "黄云状态" "仅启用 Tunnel（黄云状态见下方 Tunnel 项）"
         else
-            doctor_report pass "黄云状态" "无域名功能，不需要"
+            doctor_report pass "黄云状态" "免域名模式，不需要"
         fi
         return 0
     fi
@@ -16907,6 +17124,8 @@ doctor_run() {
     fi
     if needs_nginx; then
         doctor_port tcp "${CFG_PORT}" "主端口（SNI 分流）"
+    elif feature_enabled reality; then
+        doctor_port tcp "${CFG_PORT}" "主端口（Reality 直听）"
     fi
     feature_enabled anytls && doctor_port tcp "${CFG_ANYTLS_PORT}" "AnyTLS 端口"
     feature_enabled hy2 && doctor_port udp "${CFG_PORT}" "Hy2 端口"
@@ -16934,8 +17153,10 @@ doctor_run() {
         done <<EOF_DC
 $(cert_groups)
 EOF_DC
+    elif feature_enabled tunnel; then
+        doctor_report pass "证书" "仅 Tunnel（边缘 TLS），不需要本机证书"
     else
-        doctor_report pass "证书" "无域名功能，不需要"
+        doctor_report pass "证书" "免域名模式，不需要"
     fi
     needs_cf_cert && doctor_stale_acme
     if needs_cf_cert; then
@@ -17808,15 +18029,19 @@ ensure_cf_for_feature() {
         CFG_TOKEN="$(input_value CLOUDFLARE_TOKEN)"
     fi
     [ -n "${CFG_ZONE}" ] || CFG_ZONE="$(normalize_domain "$(input_value ZONE_NAME)")"
-    [ -n "${CFG_CAMO_ZONE}" ] \
-        || CFG_CAMO_ZONE="$(normalize_domain "$(input_value CAMO_ZONE_NAME)")"
+    case "${feature}" in
+        anytls|hy2|camo)
+            [ -n "${CFG_CAMO_ZONE}" ] \
+                || CFG_CAMO_ZONE="$(normalize_domain "$(input_value CAMO_ZONE_NAME)")"
+            ;;
+    esac
     if [ -z "${CFG_TOKEN}" ] && [ -t 0 ] && [ "${ASSUME_YES}" -ne 1 ]; then
         local trc=0
         prompt_token_and_zones || trc=$?
         if [ "${trc}" -eq 0 ] && [ -z "${CFG_ZONE}" ]; then
             CFG_ZONE="$(choose_zone "")" \
                 || die "已取消，未做改动。"
-            CFG_CAMO_ZONE="${CFG_ZONE}"
+            case "${feature}" in anytls|hy2|camo) CFG_CAMO_ZONE="${CFG_ZONE}" ;; *) feature_enabled camo && CFG_CAMO_ZONE="${CFG_ZONE}" ;; esac
         fi
     fi
     [ -n "${CFG_TOKEN}" ] \
@@ -17829,7 +18054,13 @@ ensure_cf_for_feature() {
         # Token 已存但 zone 被清（如删 camo 后）：交互补选主域名
         CFG_ZONE="$(choose_zone "")" \
             || die "已取消，未做改动。"
-        [ -n "${CFG_CAMO_ZONE}" ] || CFG_CAMO_ZONE="${CFG_ZONE}"
+        case "${feature}" in
+            anytls|hy2|camo)
+                [ -n "${CFG_CAMO_ZONE}" ] || CFG_CAMO_ZONE="${CFG_ZONE}" ;;
+            *) if feature_enabled camo; then
+                   [ -n "${CFG_CAMO_ZONE}" ] || CFG_CAMO_ZONE="${CFG_ZONE}"
+               fi ;;
+        esac
     fi
     [ -n "${CFG_ZONE}" ] \
         || die "启用 ${feature} 需要 Cloudflare 域名，请提供 CLOUDFLARE_TOKEN 与 ZONE_NAME，或在交互终端运行。"
@@ -17921,12 +18152,18 @@ enable_new_listener_checks() {
     # 已有 nginx 时 80 此前并未监听，漏查会装到一半才失败。
     local old_features="$1" feature="$2"
     local old_nginx=0 old_camo=0 old_hy2=0 old_tunnel=0
+    local old_reality=0 old_cdn=0
+    # 旧 nginx 只看 cdn/camo：旧 reality 一档直听主端口，
+    # 升档加 cdn/伪装站时 nginx 新占主端口（自家 sing-box
+    # 退到内部端口释放，不能误报占用），内部端口是新监听。
     case ",${old_features}," in
-        *",reality,"*|*",cdn,"*|*",camo,"*) old_nginx=1 ;;
+        *",cdn,"*|*",camo,"*) old_nginx=1 ;;
     esac
     case ",${old_features}," in *",camo,"*) old_camo=1 ;; esac
     case ",${old_features}," in *",hy2,"*) old_hy2=1 ;; esac
     case ",${old_features}," in *",tunnel,"*) old_tunnel=1 ;; esac
+    case ",${old_features}," in *",reality,"*) old_reality=1 ;; esac
+    case ",${old_features}," in *",cdn,"*) old_cdn=1 ;; esac
     case "${feature}" in
         anytls) check_port_free "${CFG_ANYTLS_PORT}" tcp "AnyTLS 入站" ;;
         hy2) check_port_free "${CFG_PORT}" udp "Hysteria2" ;;
@@ -17936,11 +18173,26 @@ enable_new_listener_checks() {
         cdn)
             [ "${CFG_CDN_ORIGIN_PORT}" = "${CFG_PORT}" ] \
                 || check_port_free "${CFG_CDN_ORIGIN_PORT}" tcp "CDN 回源" ;;
+        reality)
+            if needs_nginx; then
+                check_port_free "${INTERNAL_REALITY_PORT}" tcp "Reality 内部入站"
+            else
+                check_port_free "${CFG_PORT}" tcp "Reality 入站"
+            fi ;;
     esac
     if needs_nginx && [ "${old_nginx}" -eq 0 ]; then
-        check_port_free "${CFG_PORT}" tcp "nginx SNI 分流"
-        check_port_free "${INTERNAL_REALITY_PORT}" tcp "Reality 内部入站"
-        check_port_free "${INTERNAL_HTTPS_PORT}" tcp "伪装站 HTTPS 内部"
+        # 旧 reality 直听占着主端口的是自家 sing-box，升档
+        # 重启后释放给 nginx，不查；其余形态查主端口占用。
+        [ "${old_reality}" -eq 1 ] \
+            || check_port_free "${CFG_PORT}" tcp "nginx SNI 分流"
+        if feature_enabled reality && [ "${feature}" != "reality" ]; then
+            check_port_free "${INTERNAL_REALITY_PORT}" tcp "Reality 内部入站"
+        fi
+        check_port_free "${INTERNAL_HTTPS_PORT}" tcp "内部 HTTPS（伪装站/CDN）"
+        if feature_enabled cdn; then
+            check_port_free "${INTERNAL_CDN_WS_PORT}" tcp "CDN WS 内部入站"
+        fi
+    elif [ "${feature}" = "cdn" ] && [ "${old_cdn}" -eq 0 ]; then
         check_port_free "${INTERNAL_CDN_WS_PORT}" tcp "CDN WS 内部入站"
     fi
     if feature_enabled camo && [ "${old_camo}" -eq 0 ]; then
@@ -18167,15 +18419,23 @@ cmd_enable() {
             CFG_CDN_DOMAIN=""; CFG_CDN_PREFIX=""
         fi
     fi
-    # 新功能输入：环境变量/.env 优先，交互补问前缀
-    [ -n "${CFG_CAMO_PREFIX}" ] \
-        || CFG_CAMO_PREFIX="$(normalize_domain "$(input_value CAMO_PREFIX)")"
-    [ -n "${CFG_CDN_PREFIX}" ] \
-        || CFG_CDN_PREFIX="$(normalize_domain "$(input_value CDN_PREFIX)")"
-    [ -n "${CFG_CAMO_DOMAIN}" ] \
-        || CFG_CAMO_DOMAIN="$(normalize_domain "$(input_value CAMO_DOMAIN)")"
-    [ -n "${CFG_CDN_DOMAIN}" ] \
-        || CFG_CDN_DOMAIN="$(normalize_domain "$(input_value CDN_DOMAIN)")"
+    # 新功能输入：环境变量/.env 优先，交互补问前缀。只读
+    # 本次功能相关的域名输入，无关残值不落盘（一档加 ss2022
+    # 时 .env 里的伪装/CDN 前缀不进状态）。
+    case "${feature}" in
+        anytls|hy2|camo)
+            [ -n "${CFG_CAMO_PREFIX}" ] \
+                || CFG_CAMO_PREFIX="$(normalize_domain "$(input_value CAMO_PREFIX)")"
+            [ -n "${CFG_CAMO_DOMAIN}" ] \
+                || CFG_CAMO_DOMAIN="$(normalize_domain "$(input_value CAMO_DOMAIN)")"
+            ;;
+    esac
+    if [ "${feature}" = "cdn" ]; then
+        [ -n "${CFG_CDN_PREFIX}" ] \
+            || CFG_CDN_PREFIX="$(normalize_domain "$(input_value CDN_PREFIX)")"
+        [ -n "${CFG_CDN_DOMAIN}" ] \
+            || CFG_CDN_DOMAIN="$(normalize_domain "$(input_value CDN_DOMAIN)")"
+    fi
     if [ "${feature}" = "tunnel" ]; then
         [ -n "${CFG_TUNNEL_PREFIX}" ] \
             || CFG_TUNNEL_PREFIX="$(normalize_domain "$(input_value TUNNEL_PREFIX)")"
@@ -18251,6 +18511,7 @@ cmd_enable() {
                 case "${feature}" in
                     anytls|hy2) log "伪装域名用作 AnyTLS/Hy2 的 TLS（SNI 与证书），先定伪装 TLS。" ;;
                 esac
+                [ -n "${CFG_CAMO_ZONE}" ] || CFG_CAMO_ZONE="${CFG_ZONE}"
                 prompt_camo_prefix "${CFG_CAMO_ZONE}" || return 1
             fi
             if [ "${feature}" = "tunnel" ] && [ -z "${CFG_TUNNEL_DOMAIN}" ] \
@@ -18706,9 +18967,14 @@ cmd_set_port() {
     if needs_nginx && ! { feature_enabled cdn \
         && [ "${new_port}" = "${CFG_CDN_ORIGIN_PORT}" ]; }; then
         check_port_free "${new_port}" tcp "nginx SNI 分流"
+    elif feature_enabled reality; then
+        check_port_free "${new_port}" tcp "Reality 入站"
     fi
     feature_enabled hy2 && check_port_free "${new_port}" udp "Hysteria2"
-    confirm "确认把主端口从 ${old_port} 改为 ${new_port}？（客户端须重新导入；伪装域名橙云/灰云与 zone SSL Strict 随之同步，防火墙差量同步）" || return 1
+    local port_note="客户端须重新导入；防火墙差量同步"
+    feature_enabled camo \
+        && port_note="客户端须重新导入；伪装域名橙云/灰云与 zone SSL Strict 随之同步，防火墙差量同步"
+    confirm "确认把主端口从 ${old_port} 改为 ${new_port}？（${port_note}）" || return 1
     begin_change
     install_traps
     CFG_PORT="${new_port}"
@@ -18916,6 +19182,8 @@ cmd_set_node_name_prefix() {
 
 cmd_set_token() {
     require_installed
+    needs_cf \
+        || die "当前为免域名模式（${CFG_FEATURES}），不需要 Cloudflare Token；添加 CDN/Tunnel/AnyTLS/Hy2 时会再询问，不提前落盘。"
     local new_token="${1:-}"
     if [ -z "${new_token}" ]; then
         [ -t 0 ] || die "用法: $0 set-token（交互隐藏输入）或 CLOUDFLARE_TOKEN=... $0 set-token --yes"
@@ -20204,7 +20472,7 @@ cmd_update_nginx() {
     # 但未装/缺 stream 模块时补装；候选版本比当前旧拒绝降级。
     require_installed
     if ! needs_nginx; then
-        die "当前功能 (${CFG_FEATURES}) 不需要 nginx（纯中转等形态），不更新系统 nginx。启用 reality/cdn/camo 后再更新。"
+        die "当前功能 (${CFG_FEATURES}) 不需要 nginx（免域名/Tunnel 等形态），不更新系统 nginx。启用 cdn/camo 后再更新。"
     fi
     local current candidate new_version stream_missing=0
     current="$(nginx_current_version)"
@@ -20689,7 +20957,7 @@ cmd_uninstall() {
             fi
         fi
     fi
-    local cert_backup_dir="${CERT_BACKUP_DIR}"
+    local cert_backup_dir="${CERT_BACKUP_DIR}" cert_backed_up=0
     if [ "${full_uninstall}" -ne 1 ]; then
         # 逐对校验后备份：坏证书不覆盖已有好备份。camo 证书对
         # 只在伪装域名仍在独立主域名时备份（含 camo 已禁用但
@@ -20697,13 +20965,19 @@ cmd_uninstall() {
         # 后残留的旧 camo-cert.pem 不是当前证书，误备份会污染
         # 备份池（重装同域名时可能被当作候选）。
         if [ -f "${CERT_PATH}" ]; then
-            backup_cert_pair "${CERT_PATH}" "${KEY_PATH}" cert.pem key.pem \
-                || local_failures="${local_failures} 证书备份"
+            if backup_cert_pair "${CERT_PATH}" "${KEY_PATH}" cert.pem key.pem; then
+                cert_backed_up=1
+            else
+                local_failures="${local_failures} 证书备份"
+            fi
         fi
         if separate_camo_zone_retained && [ -f "${CAMO_CERT_PATH}" ]; then
-            backup_cert_pair "${CAMO_CERT_PATH}" "${CAMO_KEY_PATH}" \
-                camo-cert.pem camo-key.pem \
-                || local_failures="${local_failures} 伪装证书备份"
+            if backup_cert_pair "${CAMO_CERT_PATH}" "${CAMO_KEY_PATH}" \
+                    camo-cert.pem camo-key.pem; then
+                cert_backed_up=1
+            else
+                local_failures="${local_failures} 伪装证书备份"
+            fi
         fi
     fi
     # 停服务逐个检查：unit 文件在或服务活着时 disable 失败
@@ -20755,12 +21029,12 @@ cmd_uninstall() {
         log "$([ "${full_uninstall}" -eq 1 ] && printf '全量' || printf '普通')卸载完成，脚本文件已删除，回到未安装状态（apt 软件包、systemd journal、shell 历史等系统残留不删；Cloudflare 侧已清干净）。"
     fi
     if [ "${full_uninstall}" -ne 1 ]; then
-        if [ -d "${cert_backup_dir}" ]; then
+        if [ "${cert_backed_up:-0}" -eq 1 ]; then
             log "证书已保留在备份目录 ${cert_backup_dir}，重装同域名时脚本会检测并提醒复用，不重新申请。"
-        else
-            log "本次无证书可保留（未装证书类功能或证书文件不存在）。"
         fi
-        log "注意: Cloudflare Token 随状态文件一并删除，重装时需重新准备并输入 CF Token。"
+        if [ -n "${CFG_TOKEN}" ]; then
+            log "注意: Cloudflare Token 随状态文件一并删除，重装二/三档时需重新准备并输入 CF Token。"
+        fi
     fi
     if [ "${CFG_NGINX_BY_US}" = "1" ]; then
         log "提示: nginx 是本脚本 apt 装的，软件包保留，系统 nginx.service 保持禁用；需要时 systemctl enable --now nginx。"
@@ -21062,7 +21336,11 @@ cmd_ddns_inner() {
         refresh_config_for_public_ips || return 1
         record_status "${DDNS_STATUS_PATH}" \
             "IP 已更新 IPv4=${CFG_PUBLIC_IPV4:-无} IPv6=${CFG_PUBLIC_IPV6:-无}，节点链接需重新导入${retain_note}"
-        log "DDNS: 公网 IP 已变化，DNS 已更新；节点链接地址变化，请重新导入。"
+        if needs_cf_cert; then
+            log "DDNS: 公网 IP 已变化，DNS 已更新；节点链接地址变化，请重新导入。"
+        else
+            log "公网 IP 已变化（免域名模式无 DNS 可更新）；节点链接地址变化，请重新导入。"
+        fi
     elif [ -n "${retain_note}" ]; then
         record_status "${DDNS_STATUS_PATH}" \
             "部分探测失败保留旧值 IPv4=${CFG_PUBLIC_IPV4:-无} IPv6=${CFG_PUBLIC_IPV6:-无}${retain_note}"
@@ -21882,8 +22160,8 @@ menu_partial() {
 
 usage() {
     cat <<EOF
-singbox-lite ${SCRIPT_VERSION}: 全二进制轻量版（sing-box + nginx，Tunnel 选了另装 cloudflared），必须有域名（Cloudflare 托管），统一建伪装站+nginx 再选节点协议；CDN/Tunnel 选了才建，不选不动。
-中转出站可绑定任意条入站协议，也可不绑定仅存储。节点地址用本机 IPv4/IPv6（CDN/Tunnel 用优选域名）。
+singbox-lite ${SCRIPT_VERSION}: 全二进制轻量版（sing-box，选 CDN/伪装站另加 nginx，选 Tunnel 另装 cloudflared）。安装先选协议、按最高档决定流程：一档免域名 Reality+SS2022；二档 CDN/Tunnel 需 Cloudflare 域名、不建伪装站；三档独立 AnyTLS/Hy2 需 Cloudflare 域名+伪装站。CDN/Tunnel 选了才建，不选不动。
+中转出站可绑定任意条入站协议，也可不绑定仅存储。节点地址用本机 IPv4/IPv6（CDN/Tunnel 用优选域名；一档 IP 变化后需重新导入）。
 仓库: ${REPO_URL}（安装后快捷命令: singbox）
 
 用法:
@@ -21895,8 +22173,8 @@ singbox-lite ${SCRIPT_VERSION}: 全二进制轻量版（sing-box + nginx，Tunne
                        [--node-name-prefix 前缀|none]
                        [--warp free|off --warp-domains 域名列表] [--yes]
                                         （--outbound 不写绑定 = 仅存储不绑定）
-                                        安装（先输 CF API，无效/无域名无法继续；
-                                        默认节点协议全不选，至少选一个；
+                                        安装（先选协议，默认全不选、至少选一个；
+                                        二/三档才输 CF API，一档免域名；
                                         中转机同样全功能安装、任选协议作中转）
   ./install.sh --version                显示脚本版本（-V / version 同效，不需 root）
   ./install.sh show [links|yaml|outbound|all]
@@ -21907,7 +22185,7 @@ singbox-lite ${SCRIPT_VERSION}: 全二进制轻量版（sing-box + nginx，Tunne
   ./install.sh logs [singbox|nginx|cloudflared|timers] [行数]
                                         查看最近日志（默认 singbox，50 行）
   ./install.sh repair [--yes]           按保存状态修复残缺安装
-  ./install.sh ddns                     立即同步 Cloudflare DNS 记录（定时器同款）
+  ./install.sh ddns                     立即同步 Cloudflare DNS 记录（定时器同款；免域名模式只刷新公网 IP/配置）
   ./install.sh renew-cert               立即检查并续期证书（未临期跳过，定时器同款）
   ./install.sh check-update             统一检查脚本/sing-box/nginx/acme.sh 版本（启用 Tunnel 时另含 cloudflared；绕过自动检查 6 小时缓存强制实查并显示失败项；只读：不 apt-get update、不安装）
   ./install.sh update [--yes]           更新 sing-box（官方源校验）
@@ -21979,7 +22257,7 @@ singbox-lite ${SCRIPT_VERSION}: 全二进制轻量版（sing-box + nginx，Tunne
                                         自动生成国家-公司名首词前缀（如 SG-ZENIX）
 
 非交互输入（环境变量优先，其次 .env）:
-  CLOUDFLARE_TOKEN / ZONE_NAME / CAMO_ZONE_NAME（伪装分主域名时）
+  CLOUDFLARE_TOKEN / ZONE_NAME / CAMO_ZONE_NAME（二/三档才需要，一档不落盘；伪装分主域名时另给 CAMO_ZONE_NAME）
   CAMO_PREFIX / CDN_PREFIX / TUNNEL_PREFIX（只输前缀；或 CAMO_DOMAIN/CDN_DOMAIN/TUNNEL_DOMAIN 完整域名；
                         CAMO_PREFIX 不给则默认伪装公司名首词小写；CDN/Tunnel 前缀不给则随机生成；
                         TUNNEL_ZONE_NAME 隧道主域名（默认同伪装/主域名）；TUNNEL_NAME 隧道名（默认国家+VPS公司名））
