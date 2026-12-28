@@ -45,7 +45,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="3.3.0"
+SCRIPT_VERSION="3.3.1"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -13248,16 +13248,21 @@ begin_change() {
 }
 
 preserve_rollback_snapshot() {
-    # $1 快照目录。回滚不完整时把快照复制到持久路径：
-    # 原快照在 TMP_DIR，退出清理即删，手动恢复无据可依。
-    # 快照含凭据，目录 700。
-    [ -n "$1" ] && [ -d "$1" ] || return 1
+    # $1 快照目录或单个备份文件。回滚不完整时把备份复制到
+    # 持久路径：原备份在 TMP_DIR，退出清理即删，手动恢复
+    # 无据可依。备份可能含凭据，目录 700。
+    [ -n "$1" ] && { [ -d "$1" ] || [ -f "$1" ]; } || return 1
     local dest="${PREFIX}/root/singbox-lite-rollback-backup-$(date +%Y%m%d%H%M%S)"
     [ -e "${dest}" ] && dest="${dest}-$$"
     mkdir -p "$(dirname "${dest}")" || return 1
-    cp -a "$1" "${dest}" || return 1
+    if [ -d "$1" ]; then
+        cp -a "$1" "${dest}" || return 1
+    else
+        mkdir -p "${dest}" || return 1
+        cp -a "$1" "${dest}/" || return 1
+    fi
     chmod 700 "${dest}" || return 1
-    warn "回滚快照已保留到 ${dest}（含凭据，手动恢复后请删除）。"
+    warn "回滚快照已保留到 ${dest}（可能含凭据，手动恢复后请删除）。"
 }
 
 rollback_change() {
@@ -13567,6 +13572,13 @@ rollback_update_singbox() {
         [ -n "${old_cfg_bak}" ] && { rm -f "${old_cfg_bak}" || fail=1; }
     fi
     if [ "${fail}" -ne 0 ]; then
+        # 旧二进制备份在 TMP_DIR，退出清理即删：回滚不完整时
+        # 先保留到持久路径（同变更/安装回滚口径），手动恢复
+        # 才有据可依。旧配置备份在 ETC_DIR 本就持久，报路径。
+        [ -n "${old_bin}" ] && [ -f "${old_bin}" ] \
+            && preserve_rollback_snapshot "${old_bin}"
+        [ -n "${old_cfg_bak}" ] && [ -f "${old_cfg_bak}" ] \
+            && warn "旧配置备份保留在 ${old_cfg_bak}。"
         warn "sing-box 更新回滚不完整（见上方逐项警告），请手动确认旧二进制、配置与服务状态。"
         return 1
     fi
@@ -13581,7 +13593,10 @@ rollback_update_cloudflared() {
     # 先清全局再动手，防 trap 重入二次回滚。任一步恢复失败
     # 累计并返回 1、明示回滚不完整，不无条件宣称已恢复
     # （回滚时 daemon-reload 失败会留磁盘旧 unit/内存新
-    # unit 不一致，吞掉就没人知道）。
+    # unit 不一致，吞掉就没人知道）。显式回滚失败不解除
+    # 武装，die 退出时 trap 再试一次（对齐 sing-box 更新）；
+    # trap 的 final 调用再失败则把备份保留到持久路径，
+    # 不随 TMP_DIR 清理丢失。
     [ "${UPDATE_CLOUDFLARED_SWAP_ARMED}" -eq 1 ] || return 0
     local backup="${UPDATE_CLOUDFLARED_BACKUP}"
     local was_enabled="${UPDATE_CLOUDFLARED_WAS_ENABLED}"
@@ -13622,6 +13637,15 @@ rollback_update_cloudflared() {
             || { warn "回滚时 systemctl stop ${UNIT_CLOUDFLARED} 失败，请手动确认服务状态。"; fail=1; }
     fi
     if [ "${fail}" -ne 0 ]; then
+        if [ "${1:-}" = "final" ]; then
+            [ -n "${backup}" ] && [ -d "${backup}" ] \
+                && preserve_rollback_snapshot "${backup}"
+        else
+            UPDATE_CLOUDFLARED_SWAP_ARMED=1
+            UPDATE_CLOUDFLARED_BACKUP="${backup}"
+            UPDATE_CLOUDFLARED_WAS_ENABLED="${was_enabled}"
+            UPDATE_CLOUDFLARED_WAS_ACTIVE="${was_active}"
+        fi
         warn "cloudflared 回滚不完整（见上方逐项警告），请手动确认旧二进制、unit 与服务状态后重试更新。"
         return 1
     fi
@@ -13653,7 +13677,7 @@ on_exit_trap() {
     # cloudflared 更新事务同理（备份在 TMP_DIR，
     # 必须在 cleanup_tmp 之前恢复）
     if [ "${UPDATE_CLOUDFLARED_SWAP_ARMED}" -eq 1 ]; then
-        rollback_update_cloudflared || true
+        rollback_update_cloudflared final || true
     fi
     if [ "${INSTALL_ARMED}" -eq 1 ] && [ "${INSTALL_OK}" -ne 1 ]; then
         rollback_install
