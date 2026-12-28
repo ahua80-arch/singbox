@@ -45,7 +45,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="3.2.0"
+SCRIPT_VERSION="3.2.1"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -334,6 +334,7 @@ CFG_FIELD_REGISTRY=(
     "-|CFG_CAMO_ZONE_ID||plain|0|-|memory"
     "-|CFG_NODE_NAME_PREFIX_SET|0|plain|0|-|memory"
     "-|CFG_TUNNEL_ZONE_ID||plain|0|-|memory"
+    "-|CAMO_PREFIX_AUTO|0|plain|0|-|memory"
     "-|CFG_ZONE_ID||plain|0|-|memory"
 )
 
@@ -6502,6 +6503,7 @@ load_input() {
         && [ -z "${CFG_CAMO_DOMAIN}" ]; then
         ensure_camo_identity
         CFG_CAMO_PREFIX="$(camo_company_prefix)"
+        CAMO_PREFIX_AUTO=1
         log "伪装站公司 ${CFG_CAMO_COMPANY}，伪装前缀默认 ${CFG_CAMO_PREFIX}（未给 CAMO_PREFIX）。"
     fi
     local p
@@ -8335,7 +8337,7 @@ cf_check_one_dns_conflict() {
     # （--yes 视为已确认覆盖）。取消/EOF 返回 1，不 die，
     # 调用方按上下文取消安装/修改。覆盖只记批准清单，真正删
     # CNAME/多条记录在 upsert 时（确认后、事务内）才执行。
-    local zone_id="$1" name="$2" kind=""
+    local zone_id="$1" name="$2" kind="" auto_redraws=0
     [ "${name}" = "${CFG_CAMO_DOMAIN:-}" ] && kind="camo"
     [ "${name}" = "${CFG_CDN_DOMAIN:-}" ] && kind="cdn"
     [ "${name}" = "${CFG_TUNNEL_DOMAIN:-}" ] && kind="tunnel"
@@ -8394,6 +8396,18 @@ cf_check_one_dns_conflict() {
             log "Cloudflare: ${name} 已有 DNS 记录且指向本机（${mine}），直接使用。"
             return 0
         fi
+        if [ "${kind}" = "camo" ] && [ "${CAMO_PREFIX_AUTO:-0}" -eq 1 ] \
+            && [ "${BACKUP_CAMO_REUSE_APPROVED:-0}" -ne 1 ] \
+            && [ "${auto_redraws}" -lt 10 ]; then
+            # 自动生成的前缀撞已用域名：不进冲突菜单，整套
+            # 重抽公司名+前缀再查（最多 10 次）；手动输入的
+            # 前缀不走这里，保持改名/覆盖/取消菜单。
+            auto_redraws=$((auto_redraws + 1))
+            log "伪装域名 ${name} 已有指向别处的 DNS 记录，自动避开已用域名，重新生成伪装公司名（第 ${auto_redraws}/10 次）。"
+            redraw_camo_identity
+            name="${CFG_CAMO_DOMAIN}"
+            continue
+        fi
         if [ "${ASSUME_YES}" -eq 1 ]; then
             warn "DNS 冲突: ${name} 现有记录指向别处（${conflicts}），--yes 已确认覆盖为本机 IP。"
             dns_overwrite_approve "${zone_id}" "${name}"
@@ -8445,7 +8459,11 @@ cf_check_one_dns_conflict() {
 }
 
 cf_check_dns_conflicts() {
-    with_progress_tty "检查 Cloudflare DNS 冲突" _cf_check_dns_conflicts_inner "$@"
+    # 不包 with_progress_tty：inner 冲突时有交互菜单
+    # （改名/覆盖/取消），spinner 后台刷 tty 会与菜单打架
+    # （v3.2.1 实机：菜单出现后运行中行持续刷屏、选择无反应）。
+    # inner 的 cf_api 调用各自已有 with_progress_tty。
+    _cf_check_dns_conflicts_inner "$@"
 }
 
 _cf_check_dns_conflicts_inner() {
@@ -11134,25 +11152,12 @@ publish_nginx_config() {
     return 0
 }
 
-# 伪装站身份：公司名与品牌色新安装时随机抽取并存入状态，
+# 伪装站身份：公司名生成式拼读（无固定名池，机器多了不撞车；
+# 首词决定伪装前缀唯一性），品牌色随机抽取，均存入状态，
 # repair/修改/更新沿用已存值，避免多台机器同一伪装指纹。
-CAMO_COMPANIES=(
-    "Northpeak Technologies" "Blueharbor Systems" "Clearpath Networks"
-    "Ironwood Labs" "Silverpine Technologies" "Brightfield Systems"
-    "Copperline Networks" "Everline Technologies" "Falconridge Systems"
-    "Granitepeak Labs" "Harborlight Technologies" "Indigoworks Systems"
-    "Larkspur Technologies" "Meadowbrook Systems" "Northfield Networks"
-    "Oceanview Technologies" "Pinecrest Systems" "Quartzline Labs"
-    "Riverstone Technologies" "Summitfield Systems" "Timberline Networks"
-    "Umbraline Labs" "Valleyforge Technologies" "Westbrook Systems"
-    "Yellowpine Labs" "Zenithline Technologies" "Amberfield Systems"
-    "Beaconhill Networks" "Cedarline Systems" "Driftwood Labs"
-    "Elmridge Technologies" "Frostline Systems" "Goldenhour Networks"
-    "Highmeadow Technologies" "Ivoryline Labs" "Jetline Networks"
-    "Kestrel Technologies" "Longbridge Systems" "Maplecrest Labs"
-    "Novaline Technologies"
-)
 CAMO_THEMES=(blue teal indigo slate steel)
+CAMO_COMPANY_SUFFIXES=(Technologies Systems Networks Labs Group
+    Solutions Partners Dynamics)
 
 random_index() {
     # $1: 上界（不含）。/dev/urandom 取 2 字节取模，偏差可忽略。
@@ -11163,7 +11168,36 @@ random_index() {
 }
 
 random_camo_company() {
-    printf '%s' "${CAMO_COMPANIES[$(random_index "${#CAMO_COMPANIES[@]}")]}"
+    # 生成式公司名：三音节拼读首词（辅音/元音交替，7-11
+    # 字母，首字母大写，如 Tarvelin/Morvanta）+ 常见公司
+    # 后缀。无固定名池，首词空间足够大，机器多了也不撞车；
+    # 撞已用域名时自动前缀路径还会重抽兜底（见
+    # cf_check_one_dns_conflict）。随机源用 random_index
+    # （/dev/urandom），不引入新依赖。
+    # 首音节可带辅音丛，后续音节单辅音起头、单响音收尾，
+    # 避免辅音堆叠读不出来。
+    local onsets=(b br d dr f fl g gr h k kr l m n p pr r s sk st
+        t tr v z)
+    local singles=(b d f g h k l m n p r s t v z)
+    local vowels=(a e i o u)
+    local codas=("" l m n r s)
+    local first="" syllable i
+    while [ "${#first}" -lt 7 ] || [ "${#first}" -gt 11 ]; do
+        first=""
+        for i in 1 2 3; do
+            if [ "${i}" -eq 1 ]; then
+                syllable="${onsets[$(random_index "${#onsets[@]}")]}"
+            else
+                syllable="${singles[$(random_index "${#singles[@]}")]}"
+            fi
+            syllable="${syllable}${vowels[$(random_index "${#vowels[@]}")]}"
+            syllable="${syllable}${codas[$(random_index "${#codas[@]}")]}"
+            first="${first}${syllable}"
+        done
+    done
+    first="$(printf '%s' "${first:0:1}" | tr 'a-z' 'A-Z')${first:1}"
+    printf '%s %s' "${first}" \
+        "${CAMO_COMPANY_SUFFIXES[$(random_index "${#CAMO_COMPANY_SUFFIXES[@]}")]}"
 }
 
 random_camo_theme() {
@@ -11467,6 +11501,32 @@ camo_company_prefix() {
         first="www"
     fi
     printf '%s' "${first}"
+}
+
+reset_camo_identity() {
+    # 清空全部伪装身份字段（公司名/主题/公告/指标/页面种子）：
+    # 自动前缀撞已用域名重抽时整套换新，避免公司名与页面
+    # 身份不一致。存量/repair/改域名不走这里。
+    CFG_CAMO_COMPANY=""; CFG_CAMO_THEME=""; CFG_CAMO_NEWS_DAYS=""
+    CFG_CAMO_UPTIME=""; CFG_CAMO_EMPLOYEES=""; CFG_CAMO_OFFICES=""
+    CFG_CAMO_EXT=""; CFG_CAMO_PAGE_SEED=""
+}
+
+redraw_camo_identity() {
+    # 自动前缀撞已用域名时重抽整套伪装身份并同步前缀/域名；
+    # 新域名与 CDN/Tunnel/Reality 域名相同时继续重抽。
+    local zone="${CFG_CAMO_ZONE:-${CFG_ZONE}}" i
+    for i in 1 2 3 4 5; do
+        reset_camo_identity
+        ensure_camo_identity
+        CFG_CAMO_PREFIX="$(camo_company_prefix)"
+        CFG_CAMO_DOMAIN="$(join_domain "${CFG_CAMO_PREFIX}" "${zone}")"
+        case "${CFG_CAMO_DOMAIN}" in
+            "${CFG_CDN_DOMAIN:-}"|"${CFG_TUNNEL_DOMAIN:-}"|"${CFG_REALITY_TARGET:-}")
+                continue ;;
+        esac
+        return 0
+    done
 }
 
 camo_prefix_sync_hint() {
@@ -13847,6 +13907,7 @@ adopt_backup_camo_candidate() {
     CFG_CAMO_ZONE="${BACKUP_CAMO_ZONE}"
     CFG_CAMO_ZONE_ID=""
     CFG_CAMO_DOMAIN="${BACKUP_CAMO_DOMAIN}"
+    CAMO_PREFIX_AUTO=0
     BACKUP_CAMO_REUSE_APPROVED=1
     local second second_zone second_prefix
     second="$(printf '%s' "${BACKUP_CAMO_SANS}" | cut -d, -f2)"
@@ -15034,14 +15095,27 @@ prompt_camo_prefix() {
     # 直接写 CFG_CAMO_PREFIX（不用命令替换，避免子 shell 丢公司名）；
     # 用户改前缀不影响公司名。
     ensure_camo_identity
-    local zone="$1" default answer=""
-    default="${CFG_CAMO_PREFIX:-$(camo_company_prefix)}"
+    local zone="$1" default answer="" preset="${CFG_CAMO_PREFIX:-}"
+    local was_auto="${CAMO_PREFIX_AUTO:-0}"
+    default="${preset:-$(camo_company_prefix)}"
     while :; do
         printf '伪装站公司 %s，伪装域名名字（回车=%s，完整域名 %s.%s；@ 表示主域名本身，0 返回）或输入自定义: ' \
             "${CFG_CAMO_COMPANY}" "${default}" "${default}" "${zone:-<主域名>}" >&2
         prompt_read answer || return 1
         [ "${answer}" = "0" ] && return 1
-        [ -n "${answer}" ] || answer="${default}"
+        if [ -z "${answer}" ]; then
+            answer="${default}"
+            # 回车采用自动生成的前缀：撞已用域名时自动重抽；
+            # 已有手动前缀回车保持手动（汇总页返回修改不误判）。
+            if [ -z "${preset}" ] || [ "${was_auto}" -eq 1 ]; then
+                CAMO_PREFIX_AUTO=1
+            else
+                CAMO_PREFIX_AUTO=0
+            fi
+        else
+            # 手动输入的前缀撞域名进冲突菜单，不擅自改。
+            CAMO_PREFIX_AUTO=0
+        fi
         answer="$(normalize_domain "${answer}")"
         if validate_prefix "${answer}"; then
             CFG_CAMO_PREFIX="${answer}"
@@ -18393,6 +18467,9 @@ delete_feature_cf_cleanup() {
 
 cmd_enable() {
     require_installed
+    # 存量路径不自动重抽伪装身份（同进程刚装完进菜单也一样）；
+    # 本次新定伪装前缀时 prompt/非交互自动分支会重新置 1。
+    CAMO_PREFIX_AUTO=0
     local feature="${1:-}"
     [ -n "${feature}" ] || die "用法: $0 enable <reality|anytls|hy2|cdn|tunnel|ss2022|camo>"
     feature="$(printf '%s' "${feature}" | tr 'A-Z' 'a-z')"
@@ -18547,6 +18624,7 @@ cmd_enable() {
             && [ -z "${CFG_CAMO_PREFIX}" ]; then
             ensure_camo_identity
             CFG_CAMO_PREFIX="$(camo_company_prefix)"
+            CAMO_PREFIX_AUTO=1
             log "伪装站公司 ${CFG_CAMO_COMPANY}，伪装前缀默认 ${CFG_CAMO_PREFIX}（未给 CAMO_PREFIX）。"
         fi
         # 非交互 enable cdn 未给 CDN_PREFIX/CDN_DOMAIN：与
@@ -19500,6 +19578,9 @@ cmd_set_tunnel_domain() {
 cmd_set_domain() {
     # 用法: set-domain <camo|cdn|tunnel> <前缀> [主域名]
     require_installed
+    # 存量路径不自动重抽伪装身份（同进程刚装完进菜单也一样）；
+    # 本次新定伪装前缀时 prompt/非交互自动分支会重新置 1。
+    CAMO_PREFIX_AUTO=0
     local kind prefix="${2:-}" zone="${3:-}"
     kind="$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')"
     case "${kind}" in
@@ -21055,6 +21136,7 @@ cert_group_needs_repair() {
 
 cmd_repair() {
     require_root
+    CAMO_PREFIX_AUTO=0
     require_systemd
     [ -f "${ENV_PATH}" ] \
         || die "残缺安装且状态文件缺失，无法自动修复。请选择卸载清理后重新安装。"
