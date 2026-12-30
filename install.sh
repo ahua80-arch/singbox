@@ -45,7 +45,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="3.3.7"
+SCRIPT_VERSION="3.3.8"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -2918,6 +2918,36 @@ EOF_HF
     return 0
 }
 
+hijack_restore_deleted() {
+    # 恢复 hijack_clean_inner 已删的内核规则（动态作用域读
+    # deleted/deleted_docker_rules/deleted_docker_chains）：
+    # 先重建链、再按原序号升序加回 Docker 规则、最后加回
+    # 劫持规则。任一失败返回 1。
+    local restore_fail=0 crec drec backend2 dtable didx dline cchain i
+    for crec in "${deleted_docker_chains[@]}"; do
+        IFS="${HIJACK_SEP}" read -r backend2 dtable cchain <<< "${crec}"
+        "$(hijack_ipt_cmd "${backend2}")" -t "${dtable}" \
+            -N "${cchain}" >/dev/null 2>&1 || restore_fail=1
+    done
+    for ((i = ${#deleted_docker_rules[@]} - 1; i >= 0; i--)); do
+        drec="${deleted_docker_rules[i]}"
+        IFS="${HIJACK_SEP}" read -r backend2 dtable didx dline <<< "${drec}"
+        if tokenize_rule "${dline}" \
+            && [ "${RULE_TOKENS[0]:-}" = "-A" ]; then
+            local rchain="${RULE_TOKENS[1]:-}"
+            "$(hijack_ipt_cmd "${backend2}")" -t "${dtable}" \
+                -I "${rchain}" "${didx}" "${RULE_TOKENS[@]:2}" \
+                >/dev/null 2>&1 || restore_fail=1
+        else
+            restore_fail=1
+        fi
+    done
+    for ((i = ${#deleted[@]} - 1; i >= 0; i--)); do
+        hijack_restore_record "${deleted[i]}" || restore_fail=1
+    done
+    [ "${restore_fail}" -eq 0 ]
+}
+
 hijack_clean_inner() {
     # $1 是否连活冲突一起删（1/0）。删残留（+已批准的活规则）
     # 与 Docker 残留，同步持久化文件。任一步失败：恢复已删
@@ -3034,48 +3064,35 @@ hijack_clean_inner() {
         fi
     fi
     if [ "${fail}" -ne 0 ]; then
-        # 恢复：先重建链、再按原序号升序加回 Docker 规则、
-        # 最后加回劫持规则；恢复不完整如实报告。
-        local restore_fail=0 crec drec backend2 dtable didx dline cchain
-        for crec in "${deleted_docker_chains[@]}"; do
-            IFS="${HIJACK_SEP}" read -r backend2 dtable cchain <<< "${crec}"
-            "$(hijack_ipt_cmd "${backend2}")" -t "${dtable}" \
-                -N "${cchain}" >/dev/null 2>&1 || restore_fail=1
-        done
-        for ((i = ${#deleted_docker_rules[@]} - 1; i >= 0; i--)); do
-            drec="${deleted_docker_rules[i]}"
-            IFS="${HIJACK_SEP}" read -r backend2 dtable didx dline <<< "${drec}"
-            if tokenize_rule "${dline}" \
-                && [ "${RULE_TOKENS[0]:-}" = "-A" ]; then
-                local rchain="${RULE_TOKENS[1]:-}"
-                "$(hijack_ipt_cmd "${backend2}")" -t "${dtable}" \
-                    -I "${rchain}" "${didx}" "${RULE_TOKENS[@]:2}" \
-                    >/dev/null 2>&1 || restore_fail=1
-            else
-                restore_fail=1
-            fi
-        done
-        for ((i = ${#deleted[@]} - 1; i >= 0; i--)); do
-            hijack_restore_record "${deleted[i]}" || restore_fail=1
-        done
-        for tmp in "${persist_tmps[@]}"; do rm -f "${tmp}"; done
-        if [ "${restore_fail}" -eq 0 ]; then
+        if hijack_restore_deleted; then
             warn "端口劫持清理失败，已恢复原规则，未做改动。请手动检查 iptables/nft 规则后重试。"
         else
             warn "端口劫持清理失败且恢复不完整，规则状态可能已变化。请立即手动检查 iptables/nft 规则。"
         fi
+        for tmp in "${persist_tmps[@]}"; do rm -f "${tmp}"; done
         return 1
     fi
-    # 内核删完，落盘持久化文件（先备份原文件）
+    # 内核删完，落盘持久化文件（先备份原文件）。文件同步
+    # 失败则恢复内核规则：否则运行态已删、磁盘仍留旧规则，
+    # 重启复活且不在 repair 事务回滚范围内。
+    local synced=0
     for ((i = 0; i < ${#persist_files[@]}; i++)); do
         chmod --reference="${persist_files[i]}" \
             "${persist_tmps[i]}" 2>/dev/null || true
         if ! cp -a "${persist_files[i]}" "${persist_backups[i]}" \
             || ! mv "${persist_tmps[i]}" "${persist_files[i]}"; then
             rm -f "${persist_tmps[i]}"
-            warn "端口劫持规则已从内核删除，但同步 ${persist_files[i]} 失败（备份: ${persist_backups[i]}）。重启后旧规则可能复活，请手动处理该文件。"
+            local synced_note=""
+            [ "${synced}" -gt 0 ] \
+                && synced_note="（此前已同步 ${synced} 个持久文件，其旧规则行已删、与恢复的内核规则不一致，请手动核对）"
+            if hijack_restore_deleted; then
+                warn "同步 ${persist_files[i]} 失败，已恢复内核原规则，未做改动${synced_note}。请手动处理该文件后重试。"
+            else
+                warn "同步 ${persist_files[i]} 失败且内核规则恢复不完整，规则状态可能已变化（备份: ${persist_backups[i]}）。请立即手动检查 iptables/nft 规则与该文件。"
+            fi
             return 1
         fi
+        synced=$((synced + 1))
         log "已同步清理 ${persist_files[i]}（原文件备份: ${persist_backups[i]}）"
     done
     if [ "${#deleted[@]}" -gt 0 ]; then
@@ -7628,8 +7645,19 @@ firewall_add_one() {
             || { warn "firewalld 放行 ${rule}（permanent）失败，请手动放行。"; return 1; }
     fi
     if [ "${in_runtime}" -eq 0 ]; then
-        firewall-cmd --add-port="${port}/${proto}" >/dev/null 2>&1 \
-            || { warn "firewalld 放行 ${rule}（runtime）失败，请手动放行。"; return 1; }
+        if ! firewall-cmd --add-port="${port}/${proto}" >/dev/null 2>&1; then
+            warn "firewalld 放行 ${rule}（runtime）失败，请手动放行。"
+            if [ "${in_permanent}" -eq 0 ]; then
+                # permanent 是本次刚写的：撤销它，否则留下未记录
+                # 的半成品，重试会被当用户规则补齐、卸载删不掉。
+                # 撤销也失败则记录该规则，卸载/重试可处理。
+                firewall-cmd --permanent --remove-port="${port}/${proto}" \
+                    >/dev/null 2>&1 \
+                    || { firewall_record_add "${backend}" "${rule}"
+                         warn "firewalld 撤销 ${rule}（permanent）也失败，已记录该规则，卸载时将删除。"; }
+            fi
+            return 1
+        fi
     fi
     if [ "${in_runtime}" -eq 1 ] || [ "${in_permanent}" -eq 1 ]; then
         if firewall_recorded_has "${backend}" "${rule}"; then
@@ -13496,6 +13524,16 @@ snapshot_install_preexisting() {
         INSTALL_BACKUP=""
         die "安装快照失败（磁盘空间/权限？），已停止，未做任何变更。"
     fi
+    # 预存受管 unit 的 enabled/active 一并快照：回滚统一
+    # disable --now 后，残留 unit 的原状态靠它还原（同变更
+    # 回滚的 unit-state）。
+    local u
+    for u in ${KNOWN_UNITS}; do
+        printf '%s %s %s\n' "${u}" \
+            "$(unit_state is-enabled "${u}" not-found)" \
+            "$(unit_state is-active "${u}" inactive)" \
+            >> "${INSTALL_BACKUP}/unit-state"
+    done
 }
 
 rollback_install() {
@@ -13540,6 +13578,23 @@ rollback_install() {
     fi
     systemctl daemon-reload >/dev/null 2>&1 \
         || { warn "回滚时 systemctl daemon-reload 失败，请手动 systemctl daemon-reload 后确认。"; fail=1; }
+    # 还原预存受管 unit 的 enabled/active（文件已恢复的才
+    # 还原；本次新建、回滚已删文件的跳过）。
+    if [ -n "${INSTALL_BACKUP}" ] && [ -f "${INSTALL_BACKUP}/unit-state" ]; then
+        local unit enabled active
+        while read -r unit enabled active; do
+            [ -n "${unit}" ] || continue
+            [ -f "${UNIT_DIR}/${unit}" ] || continue
+            if [ "${enabled}" = "enabled" ]; then
+                systemctl enable "${unit}" >/dev/null 2>&1 \
+                    || { warn "回滚恢复 ${unit} 开机自启失败，请手动确认。"; fail=1; }
+            fi
+            if [ "${active}" = "active" ]; then
+                systemctl start "${unit}" >/dev/null 2>&1 \
+                    || { warn "回滚恢复 ${unit} 运行状态失败，请手动 systemctl start ${unit}。"; fail=1; }
+            fi
+        done < "${INSTALL_BACKUP}/unit-state"
+    fi
     if [ "${CREATED_USER}" -eq 1 ] && id "${SERVICE_USER}" >/dev/null 2>&1; then
         userdel "${SERVICE_USER}" >/dev/null 2>&1 \
             || { warn "回滚删除本次新建服务用户 ${SERVICE_USER} 失败，请手动删除。"; fail=1; }
