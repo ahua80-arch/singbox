@@ -45,7 +45,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="3.3.10"
+SCRIPT_VERSION="3.3.11"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -7831,16 +7831,17 @@ cf_journal_record() {
     local key="$1" obj="$2"
     if [ ! -f "${CF_JOURNAL_FILE}" ]; then
         { : > "${CF_JOURNAL_FILE}" && chmod 600 "${CF_JOURNAL_FILE}"; } \
-            || { warn "Cloudflare 补偿日志创建失败，${key} 的原值未记录，回滚时需手动确认。"; return 1; }
+            || die "Cloudflare 补偿日志创建失败，${key} 的原值无法记录，已停止（未继续修改 Cloudflare 配置；此前已做的远端变更回滚时需手动确认）。"
     fi
     if grep -qF "\"key\":\"${key}\"" "${CF_JOURNAL_FILE}" 2>/dev/null; then
         return 0
     fi
-    # 记录失败必须报出来：吞掉的话 CF 侧变更已做、回滚
-    # 却不知道原值，静默留残留。
+    # 记录失败必须中止：调用方都不查返回值，继续做远端
+    # 变更的话回滚不知道原值，静默留残留。die 后事务
+    # trap 回滚已记录的部分。
     printf '%s' "${obj}" | jq -c --arg k "${key}" '. + {key: $k}' \
         >> "${CF_JOURNAL_FILE}" 2>/dev/null \
-        || { warn "Cloudflare 补偿日志写入失败，${key} 的原值未记录，回滚时需手动确认。"; return 1; }
+        || die "Cloudflare 补偿日志写入失败，${key} 的原值无法记录，已停止（未继续修改 Cloudflare 配置；此前已做的远端变更回滚时需手动确认）。"
 }
 
 cf_journal_rollback() {
