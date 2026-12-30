@@ -45,7 +45,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="3.3.9"
+SCRIPT_VERSION="3.3.10"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -7944,6 +7944,19 @@ EOF_RECS
                     warn "Cloudflare 回滚失败: Tunnel ingress 未能恢复为 ${ti_host}，请手动确认。"; fail=1
                 fi
                 ;;
+            tunnel-ingress-raw)
+                local tr_account tr_id tr_config
+                tr_account="$(printf '%s' "${line}" | jq -r '.account_id // ""')"
+                tr_id="$(printf '%s' "${line}" | jq -r '.tunnel_id // ""')"
+                tr_config="$(printf '%s' "${line}" | jq -c '.config // {}')"
+                if [ -n "${tr_account}" ] && [ -n "${tr_id}" ] \
+                    && cf_api_raw PUT "/accounts/${tr_account}/cfd_tunnel/${tr_id}/configurations" \
+                        "$(jq -cn --argjson c "${tr_config}" '{config:$c}')" >/dev/null; then
+                    log "Cloudflare 回滚: Tunnel ingress 已恢复原配置。"
+                else
+                    warn "Cloudflare 回滚失败: Tunnel ingress 原配置未能恢复，请手动确认。"; fail=1
+                fi
+                ;;
             ssl)
                 local zone_id original
                 zone_id="$(printf '%s' "${line}" | jq -r '.zone_id')"
@@ -8702,6 +8715,23 @@ cf_set_ssl_strict() {
             || log "Cloudflare: zone ${zone_name} SSL 模式已是 Full (Strict)。"
         return 0
     fi
+    if [ -z "${current}" ]; then
+        # 原值读不到就不改：改了 Strict 也没原值可恢复，
+        # 卸载会误报恢复成功。警告手动设置（quiet 降噪同
+        # PATCH 失败口径）。
+        if [ "${quiet}" -eq 1 ]; then
+            marker_val="$(cat "${marker}" 2>/dev/null || true)"
+            if [ "${marker_val}" != "${zone_id} fail" ]; then
+                warn "读不到 zone ${zone_name} 的 SSL 原模式，未自动修改。请手动到 Cloudflare 面板 SSL/TLS -> 概述确认加密模式为 Full (Strict)，否则橙云域名回源会失败。（DDNS 定时同步同状态只提示这一次）"
+                mkdir -p "${ETC_DIR}" 2>/dev/null || true
+                printf '%s fail\n' "${zone_id}" > "${marker}" 2>/dev/null || true
+                chmod 600 "${marker}" 2>/dev/null || true
+            fi
+        else
+            warn "读不到 zone ${zone_name} 的 SSL 原模式，未自动修改（改了也无法恢复原值）。请手动到 Cloudflare 面板 SSL/TLS -> 概述，把加密模式设为 Full (Strict)，否则橙云域名回源会失败。"
+        fi
+        return 0
+    fi
     cf_journal_record "ssl:${zone_id}" \
         "$(jq -cn --arg z "${zone_id}" --arg o "${current}" \
             '{kind:"ssl",zone_id:$z,original:$o}')"
@@ -8781,6 +8811,12 @@ cf_restore_ssl_mode() {
         changed="${CFG_SSL_CHANGED}"; original="${CFG_SSL_ORIGINAL}"
     fi
     [ "${changed}" = "1" ] && [ -n "${original}" ] || return 0
+    # 记反向补偿（original=strict）：删除事务后续失败回滚时
+    # 把 SSL 设回 Strict，与恢复的本地功能/DNS 一致。key 与
+    # 设 Strict 时的 ssl:<zone> 分开，防补偿日志去重撞车。
+    cf_journal_record "ssl-restore:${zone_id}" \
+        "$(jq -cn --arg z "${zone_id}" \
+            '{kind:"ssl",zone_id:$z,original:"strict"}')"
     if cf_api_raw PATCH "/zones/${zone_id}/settings/ssl" \
         "$(jq -cn --arg v "${original}" '{value:$v}')" >/dev/null; then
         log "Cloudflare: zone SSL 模式已恢复为 ${original}。"
@@ -9246,7 +9282,7 @@ _cf_ensure_tunnel_inner() {
         die "Tunnel 权限不足，缺: ${CF_MISSING_PERMISSIONS}。请给 Token 补上该权限后重试。"
     fi
     prepare_secrets "${BIN_PATH}"
-    local resp="" token=""
+    local resp="" token="" tunnel_created=0
     if [ -n "${CFG_TUNNEL_ID}" ]; then
         resp="$(cf_api_raw GET "/accounts/${CFG_CF_ACCOUNT_ID}/cfd_tunnel/${CFG_TUNNEL_ID}" 2>/dev/null || true)"
         if ! printf '%s' "${resp}" | jq -e '.success == true and (.result.deleted_at // null) == null' >/dev/null 2>&1; then
@@ -9274,11 +9310,26 @@ _cf_ensure_tunnel_inner() {
             token="$(printf '%s' "${resp}" | jq -r '.result.token // empty')"
             [ -n "${CFG_TUNNEL_ID}" ] \
                 || die "创建 Cloudflare Tunnel 响应缺少隧道 ID，已停止。"
+            tunnel_created=1
             cf_journal_record "tunnel:${CFG_TUNNEL_ID}" \
                 "$(jq -cn --arg a "${CFG_CF_ACCOUNT_ID}" \
                     --arg id "${CFG_TUNNEL_ID}" --arg n "${CFG_TUNNEL_NAME}" \
                     '{kind:"tunnel",account_id:$a,tunnel_id:$id,name:$n}')"
             log "Cloudflare: 已创建 Tunnel ${CFG_TUNNEL_NAME}。"
+        fi
+    fi
+    # 复用已有隧道时先快照原 ingress 记补偿日志：PUT 会整表
+    # 覆盖，原配置可能承载其他 hostname/路径，事务失败回滚
+    # 须能原样恢复。新建隧道回滚直接删隧道，不需要。
+    if [ "${tunnel_created}" -eq 0 ]; then
+        resp="$(cf_api_raw GET "/accounts/${CFG_CF_ACCOUNT_ID}/cfd_tunnel/${CFG_TUNNEL_ID}/configurations" 2>/dev/null || true)"
+        if printf '%s' "${resp}" | jq -e '.success == true' >/dev/null 2>&1; then
+            cf_journal_record "tunnel-ingress-raw:${CFG_TUNNEL_ID}" \
+                "$(printf '%s' "${resp}" | jq -c --arg a "${CFG_CF_ACCOUNT_ID}" \
+                    --arg id "${CFG_TUNNEL_ID}" \
+                    '{kind:"tunnel-ingress-raw",account_id:$a,tunnel_id:$id,config:(.result.config // {})}')"
+        else
+            die "读取已有 Tunnel ${CFG_TUNNEL_NAME} 的原 ingress 配置失败，已停止（未覆盖原配置）。检查 Token 权限/网络后重试。"
         fi
     fi
     # ingress：秘密路径 -> 本机 WS 入站，其余路径 -> 伪装站/404
@@ -18608,12 +18659,9 @@ delete_feature_cf_cleanup() {
         elif [ -n "${domain}" ]; then
             failures="${failures} DNS记录${domain}"
         fi
-        if [ -n "${CFG_CF_ACCOUNT_ID}" ] && [ -n "${CFG_TUNNEL_ID}" ]; then
-            cf_tunnel_delete_api "${CFG_CF_ACCOUNT_ID}" "${CFG_TUNNEL_ID}" \
-                || failures="${failures} Tunnel隧道${CFG_TUNNEL_NAME}"
-        elif [ -n "${CFG_TUNNEL_ID}" ]; then
-            failures="${failures} Tunnel隧道${CFG_TUNNEL_NAME}"
-        fi
+        # 远端隧道 DELETE 不在此做：不可逆且无补偿，事务内
+        # 先删后失败回滚恢复本地/DNS 也恢复不了隧道。由
+        # cmd_disable 在 finish_change 成功后删（best-effort）。
     elif [ -n "${domain}" ] && [ -n "${zone_id}" ]; then
         ( cf_delete_domain_records "${zone_id}" "${domain}" ) \
             || failures="${failures} DNS记录${domain}"
@@ -19157,6 +19205,15 @@ cmd_disable() {
     begin_change
     install_traps
     CFG_FEATURES="$(normalize_features "${remaining}")"
+    # 删 Tunnel 的远端 DELETE 延后到 finish_change 成功后：
+    # 先捕获账户/隧道 ID/名称（purge 会清状态）。
+    local del_tunnel_account="" del_tunnel_id="" del_tunnel_name=""
+    case ",${deleted_display}," in
+        *",tunnel,"*)
+            del_tunnel_account="${CFG_CF_ACCOUNT_ID}"
+            del_tunnel_id="${CFG_TUNNEL_ID}"
+            del_tunnel_name="${CFG_TUNNEL_NAME}" ;;
+    esac
     # SSL 恢复只随 cdn/camo 的清理做一次（成功后标记清零，
     # 第二项自动跳过；失败才会在下一项重试）。
     for i in "${!del_features[@]}"; do
@@ -19201,6 +19258,14 @@ EOF_KEEP
     case "${keep_certs}" in *" ${CERT_PATH} "*) ;; *) rm -f "${CERT_PATH}" "${KEY_PATH}" ;; esac
     case "${keep_certs}" in *" ${CAMO_CERT_PATH} "*) ;; *) rm -f "${CAMO_CERT_PATH}" "${CAMO_KEY_PATH}" ;; esac
     finish_change
+    if [ -n "${del_tunnel_id}" ] && [ -n "${CFG_TOKEN}" ]; then
+        if [ -n "${del_tunnel_account}" ] \
+            && cf_tunnel_delete_api "${del_tunnel_account}" "${del_tunnel_id}"; then
+            log "Cloudflare: Tunnel ${del_tunnel_name} 已删除。"
+        else
+            warn "Cloudflare Tunnel ${del_tunnel_name} 删除失败，请到 Cloudflare Zero Trust 手动删除（本机功能已删除）。"
+        fi
+    fi
     refresh_cert_backup
     log "功能 ${deleted_display} 已彻底删除。当前功能: ${CFG_FEATURES}（配置/凭据/绑定/节点已清；重新添加用 enable，将生成全新凭据）"
     print_client_info
@@ -21636,7 +21701,7 @@ cmd_ddns_inner() {
         # 会重试刷新，不会永久失同步。失败不静默（外层记状态）。
         refresh_config_for_public_ips || return 1
         record_status "${DDNS_STATUS_PATH}" \
-            "IP 已更新 IPv4=${CFG_PUBLIC_IPV4:-无} IPv6=${CFG_PUBLIC_IPV6:-无}，节点链接需重新导入${retain_note}"
+            "IP 已更新 IPv4=${CFG_PUBLIC_IPV4:-无} IPv6=${CFG_PUBLIC_IPV6:-无}，节点链接需重新导入${retain_note}" || return 1
         if needs_cf_cert; then
             log "DDNS: 公网 IP 已变化，DNS 已更新；节点链接地址变化，请重新导入。"
         else
@@ -21644,12 +21709,14 @@ cmd_ddns_inner() {
         fi
     elif [ -n "${retain_note}" ]; then
         record_status "${DDNS_STATUS_PATH}" \
-            "部分探测失败保留旧值 IPv4=${CFG_PUBLIC_IPV4:-无} IPv6=${CFG_PUBLIC_IPV6:-无}${retain_note}"
+            "部分探测失败保留旧值 IPv4=${CFG_PUBLIC_IPV4:-无} IPv6=${CFG_PUBLIC_IPV6:-无}${retain_note}" || return 1
     else
-        record_status "${DDNS_STATUS_PATH}" "正常 IPv4=${CFG_PUBLIC_IPV4:-无} IPv6=${CFG_PUBLIC_IPV6:-无}"
+        record_status "${DDNS_STATUS_PATH}" "正常 IPv4=${CFG_PUBLIC_IPV4:-无} IPv6=${CFG_PUBLIC_IPV6:-无}" || return 1
     fi
-    write_env_file
-    save_client_info
+    # 状态/节点信息落盘失败必须报失败：吞掉的话状态落后于
+    # 实际 DNS，timer 还记成功，下一轮判定无变化不重试。
+    write_env_file || return 1
+    save_client_info || return 1
 }
 
 cmd_ddns() {
