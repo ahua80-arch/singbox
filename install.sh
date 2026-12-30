@@ -45,7 +45,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="3.3.6"
+SCRIPT_VERSION="3.3.7"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -179,6 +179,9 @@ CREATED_USER=0
 DOWNLOADED_VERSION=""
 CHANGE_BACKUP=""
 INSTALL_BACKUP=""
+# 回滚快照持久化也失败时置 1：cleanup_tmp 不删临时目录，
+# 快照留在原地供手动恢复（双重失败不丢最后一份）。
+KEEP_TMP=0
 # sing-box 更新事务（cmd_update_singbox）：临时新配置/旧配置备份
 # 在 ETC_DIR 下（含凭据），中断时 trap 须清理；已开始换二进制/
 # 配置后中断须恢复旧二进制+旧配置并重启，不能只清临时文件。
@@ -486,7 +489,11 @@ cleanup_tmp() {
     # （外部预置）按自己处理，兼容旧调用。
     if [ -n "${TMP_DIR}" ] \
         && { [ -z "${TMP_OWNER_PID}" ] || [ "${TMP_OWNER_PID}" = "${BASHPID}" ]; }; then
-        [ -d "${TMP_DIR}" ] && rm -rf "${TMP_DIR}"
+        if [ "${KEEP_TMP}" -eq 1 ]; then
+            warn "临时目录 ${TMP_DIR} 已保留（内含回滚快照，可能含凭据，手动恢复后请删除）。"
+        else
+            [ -d "${TMP_DIR}" ] && rm -rf "${TMP_DIR}"
+        fi
         TMP_DIR=""; TMP_OWNER_PID=""
     fi
     if [ -n "${DL_TMP}" ] \
@@ -13271,19 +13278,21 @@ begin_change() {
 preserve_rollback_snapshot() {
     # $1 快照目录或单个备份文件。回滚不完整时把备份复制到
     # 持久路径：原备份在 TMP_DIR，退出清理即删，手动恢复
-    # 无据可依。备份可能含凭据，目录 700。
+    # 无据可依。备份可能含凭据，目录 700。复制也失败时置
+    # KEEP_TMP，退出不删临时目录，快照留在原地。
     [ -n "$1" ] && { [ -d "$1" ] || [ -f "$1" ]; } || return 1
     local dest="${PREFIX}/root/singbox-lite-rollback-backup-$(date +%Y%m%d%H%M%S)"
     [ -e "${dest}" ] && dest="${dest}-$$"
-    mkdir -p "$(dirname "${dest}")" || return 1
-    if [ -d "$1" ]; then
-        cp -a "$1" "${dest}" || return 1
-    else
-        mkdir -p "${dest}" || return 1
-        cp -a "$1" "${dest}/" || return 1
+    if mkdir -p "$(dirname "${dest}")" \
+        && { if [ -d "$1" ]; then cp -a "$1" "${dest}";
+             else mkdir -p "${dest}" && cp -a "$1" "${dest}/"; fi; } \
+        && chmod 700 "${dest}"; then
+        warn "回滚快照已保留到 ${dest}（可能含凭据，手动恢复后请删除）。"
+        return 0
     fi
-    chmod 700 "${dest}" || return 1
-    warn "回滚快照已保留到 ${dest}（可能含凭据，手动恢复后请删除）。"
+    KEEP_TMP=1
+    warn "回滚快照持久保存失败，快照留在 ${1}，退出时不清理临时目录（可能含凭据，手动恢复后请删除）。"
+    return 1
 }
 
 rollback_change() {
@@ -13366,8 +13375,7 @@ rollback_change() {
     CREATED_USER=0
     CF_JOURNAL_FILE=""
     if [ "${fail}" -ne 0 ]; then
-        preserve_rollback_snapshot "${CHANGE_BACKUP}" \
-            || warn "回滚快照持久保存也失败，快照仅在临时目录 ${CHANGE_BACKUP}（退出即清理）。"
+        preserve_rollback_snapshot "${CHANGE_BACKUP}" || true
         CHANGE_BACKUP=""
         warn "变更回滚不完整（见上方逐项警告），请手动确认旧配置、unit 与服务状态。"
         return 1
@@ -13539,8 +13547,7 @@ rollback_install() {
     restore_system_nginx || fail=1
     if [ "${fail}" -ne 0 ]; then
         if [ -n "${INSTALL_BACKUP}" ] && [ -d "${INSTALL_BACKUP}" ]; then
-            preserve_rollback_snapshot "${INSTALL_BACKUP}" \
-                || warn "回滚快照持久保存也失败，快照仅在临时目录 ${INSTALL_BACKUP}（退出即清理）。"
+            preserve_rollback_snapshot "${INSTALL_BACKUP}" || true
         fi
         INSTALL_BACKUP=""
         warn "安装回滚不完整（见上方逐项警告），请手动确认残留文件、服务与 Cloudflare 侧状态。"
@@ -20639,7 +20646,8 @@ restore_old_script_after_update() {
     if cp -a "${TMP_DIR}/install.sh.old" "${keep}" 2>/dev/null; then
         warn "恢复旧脚本失败，旧脚本副本保留在 ${keep}；手动恢复: install -m 0700 ${keep} ${OPT_DIR}/install.sh"
     else
-        warn "恢复旧脚本失败且副本保存也失败，旧脚本仅在临时目录 ${TMP_DIR}/install.sh.old（退出即清理）。"
+        KEEP_TMP=1
+        warn "恢复旧脚本失败且副本保存也失败，旧脚本留在 ${TMP_DIR}/install.sh.old，退出时不清理临时目录。"
     fi
     return 1
 }
@@ -20822,7 +20830,8 @@ cmd_update_acme() {
                 if cp -a "${backup}" "${keep}" 2>/dev/null; then
                     die "acme.sh 更新失败且旧版恢复失败，账户与证书注册备份保留在 ${keep}；手动恢复: rm -rf ${ACME_HOME} && mv ${keep} ${ACME_HOME}"
                 fi
-                die "acme.sh 更新失败且旧版恢复失败，备份仅在临时目录 ${backup}（退出即清理），请立即手动保存。"
+                KEEP_TMP=1
+                die "acme.sh 更新失败且旧版恢复失败，备份留在 ${backup}，退出时不清理临时目录，请手动保存。"
             fi
             chmod 700 "${ACME_HOME}" 2>/dev/null || true
         fi
