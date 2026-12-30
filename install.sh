@@ -45,7 +45,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="3.3.5"
+SCRIPT_VERSION="3.3.6"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -8550,10 +8550,16 @@ cf_upsert_record() {
 cf_upsert_domain_ips() {
     # $1 zone_id, $2 域名, $3 proxied。按本机 v4/v6 建 A/AAAA。
     # 冲突覆盖已确认时先删同名 CNAME（记补偿日志），否则
-    # A/AAAA 与 CNAME 不能共存、API 会拒绝创建。
+    # A/AAAA 与 CNAME 不能共存、API 会拒绝创建；未探测到的
+    # 地址族一并删旧记录，否则域名继续解析到旧主机（探测
+    # 偶发失败误删的，DDNS 下一轮重建）。
     local zone_id="$1" name="$2" proxied="${3:-false}"
     if dns_overwrite_approved "${zone_id}" "${name}"; then
         cf_delete_record_type "${zone_id}" CNAME "${name}"
+        [ -n "${CFG_PUBLIC_IPV4}" ] \
+            || cf_delete_record_type "${zone_id}" A "${name}"
+        [ -n "${CFG_PUBLIC_IPV6}" ] \
+            || cf_delete_record_type "${zone_id}" AAAA "${name}"
     fi
     [ -n "${CFG_PUBLIC_IPV4}" ] \
         && cf_upsert_record "${zone_id}" A "${name}" "${CFG_PUBLIC_IPV4}" "${proxied}"
@@ -13509,9 +13515,11 @@ rollback_install() {
         fi
     fi
     if [ -n "${INSTALL_BACKUP}" ] && [ -d "${INSTALL_BACKUP}" ]; then
-        # 对称恢复：absent 只删本次新建，present 恢复预存原文件
+        # 对称恢复：absent 只删本次新建，present 恢复预存原文件。
+        # 不在此清 INSTALL_BACKUP：恢复或后续收尾任一步失败，
+        # 收尾要靠它把快照保留到持久路径，先清则 preserve
+        # 判断恒假、快照随临时目录清理丢失。
         restore_managed_tree "${INSTALL_BACKUP}" || fail=1
-        INSTALL_BACKUP=""
     else
         # 无快照兜底（不应发生）：按标记删受管目录，失败不中断收尾
         rm -f "${UNIT_DIR}/${UNIT_SINGBOX}" "${UNIT_DIR}/${UNIT_NGINX}" \
@@ -13530,13 +13538,15 @@ rollback_install() {
     fi
     restore_system_nginx || fail=1
     if [ "${fail}" -ne 0 ]; then
-        if [ -n "${INSTALL_BACKUP}" ]; then
+        if [ -n "${INSTALL_BACKUP}" ] && [ -d "${INSTALL_BACKUP}" ]; then
             preserve_rollback_snapshot "${INSTALL_BACKUP}" \
                 || warn "回滚快照持久保存也失败，快照仅在临时目录 ${INSTALL_BACKUP}（退出即清理）。"
         fi
+        INSTALL_BACKUP=""
         warn "安装回滚不完整（见上方逐项警告），请手动确认残留文件、服务与 Cloudflare 侧状态。"
         return 1
     fi
+    INSTALL_BACKUP=""
     warn "本机已清理（预存同名文件已恢复原样）。Cloudflare DNS/Origin Rule/SSL 已按补偿日志恢复原值（失败项见上方警告，需手动确认）；已签证书计入 LE 限流无法撤销，证书文件已备份保留；apt 安装的软件包不卸载（见 README 回滚边界）。"
 }
 
