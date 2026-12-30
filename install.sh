@@ -45,7 +45,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="3.3.3"
+SCRIPT_VERSION="3.3.4"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -13566,14 +13566,21 @@ rollback_update_singbox() {
         fi
         if [ -n "${old_cfg_bak}" ]; then
             if [ -f "${old_cfg_bak}" ]; then
-                if mv "${old_cfg_bak}" "${CONFIG_PATH}"; then
+                # 先对备份 chmod/chown 再 mv（mv 保留权限属主）：
+                # 任一步失败备份都还在，显式回滚重新武装后 trap
+                # 重试能整段重做；mv 后再修则备份已消费、重试
+                # 整段跳过，属主修复不闭合。
+                local cfg_perm_fail=0
+                chmod 600 "${old_cfg_bak}" \
+                    || { warn "恢复旧配置权限失败。"; cfg_perm_fail=1; }
+                chown "${SERVICE_USER}:${SERVICE_USER}" "${old_cfg_bak}" \
+                    || { warn "恢复旧配置属主失败，服务用户可能读不到配置。"; cfg_perm_fail=1; }
+                if [ "${cfg_perm_fail}" -ne 0 ]; then
+                    fail=1
+                elif mv "${old_cfg_bak}" "${CONFIG_PATH}"; then
                     # 备份已消费：显式回滚失败重新武装时不能
                     # 再登记已不存在的路径，trap 重试会误判缺失
                     old_cfg_bak=""
-                    chmod 600 "${CONFIG_PATH}" \
-                        || { warn "恢复旧配置权限失败。"; fail=1; }
-                    chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_PATH}" \
-                        || { warn "恢复旧配置属主失败，服务用户可能读不到配置。"; fail=1; }
                 else
                     warn "恢复旧配置失败，请手动处理 ${CONFIG_PATH}。"
                     fail=1
