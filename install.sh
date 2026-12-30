@@ -45,7 +45,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="3.3.8"
+SCRIPT_VERSION="3.3.9"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -2948,6 +2948,16 @@ hijack_restore_deleted() {
     [ "${restore_fail}" -eq 0 ]
 }
 
+hijack_rollback_synced_files() {
+    # $1 已同步文件数。把此前已同步的持久文件从备份还原
+    # （动态作用域读 persist_files/persist_backups）。
+    local synced="$1" j ok=1
+    for ((j = 0; j < synced; j++)); do
+        cp -a "${persist_backups[j]}" "${persist_files[j]}" || ok=0
+    done
+    [ "${ok}" -eq 1 ]
+}
+
 hijack_clean_inner() {
     # $1 是否连活冲突一起删（1/0）。删残留（+已批准的活规则）
     # 与 Docker 残留，同步持久化文件。任一步失败：恢复已删
@@ -3082,13 +3092,14 @@ hijack_clean_inner() {
         if ! cp -a "${persist_files[i]}" "${persist_backups[i]}" \
             || ! mv "${persist_tmps[i]}" "${persist_files[i]}"; then
             rm -f "${persist_tmps[i]}"
-            local synced_note=""
-            [ "${synced}" -gt 0 ] \
-                && synced_note="（此前已同步 ${synced} 个持久文件，其旧规则行已删、与恢复的内核规则不一致，请手动核对）"
-            if hijack_restore_deleted; then
-                warn "同步 ${persist_files[i]} 失败，已恢复内核原规则，未做改动${synced_note}。请手动处理该文件后重试。"
+            # 此前已同步的持久文件一并从备份还原，与恢复的
+            # 内核规则一致，不留运行态/重启后状态不同的窗口。
+            local files_ok=1
+            hijack_rollback_synced_files "${synced}" || files_ok=0
+            if hijack_restore_deleted && [ "${files_ok}" -eq 1 ]; then
+                warn "同步 ${persist_files[i]} 失败，已恢复内核原规则与此前已同步的持久文件，未做改动。请手动处理该文件后重试。"
             else
-                warn "同步 ${persist_files[i]} 失败且内核规则恢复不完整，规则状态可能已变化（备份: ${persist_backups[i]}）。请立即手动检查 iptables/nft 规则与该文件。"
+                warn "同步 ${persist_files[i]} 失败且恢复不完整（内核规则或已同步持久文件），规则状态可能已变化（备份: ${persist_backups[i]}）。请立即手动检查 iptables/nft 规则与持久文件。"
             fi
             return 1
         fi
