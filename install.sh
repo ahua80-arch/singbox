@@ -45,7 +45,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="3.3.4"
+SCRIPT_VERSION="3.3.5"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -10231,6 +10231,21 @@ parse_release_asset() {
         | "\($url) \($digest)"'
 }
 
+install_file_atomic() {
+    # $1 src $2 dest $3 mode。先写 dest 同目录临时文件再 mv
+    # 原子替换：中断/磁盘满只丢临时文件，旧 dest 不损坏；
+    # 直接 install 覆盖目标会在复制中途留下半截二进制/脚本。
+    local src="$1" dest="$2" mode="$3" dir tmp
+    dir="$(dirname "${dest}")"
+    mkdir -p "${dir}" || return 1
+    tmp="$(mktemp "${dir}/.singbox-lite-replace.XXXXXX")" || return 1
+    if ! install -m "${mode}" "${src}" "${tmp}"; then
+        rm -f "${tmp}"
+        return 1
+    fi
+    mv -f "${tmp}" "${dest}" || { rm -f "${tmp}"; return 1; }
+}
+
 download_github_binary() {
     # $1 组件 singbox|cloudflared $2 arch $3 dest。两组件共用
     # 骨架：查官方 GitHub releases/latest -> parse_release_asset
@@ -10547,12 +10562,12 @@ install_self_script() {
     if [ "${self_path}" = "${OPT_DIR}/install.sh" ]; then
         chmod 0700 "${OPT_DIR}/install.sh" || return 1
     elif [ -f "${self_path}" ]; then
-        install -m 0700 "${self_path}" "${OPT_DIR}/install.sh" || return 1
+        install_file_atomic "${self_path}" "${OPT_DIR}/install.sh" 0700 || return 1
     else
         log "经管道/进程替换运行，重新下载脚本安装到 ${OPT_DIR}/install.sh ..."
         local tmp_self="${TMP_DIR:-/tmp}/install-self.sh"
         download_script_update "${tmp_self}" >/dev/null || return 1
-        install -m 0700 "${tmp_self}" "${OPT_DIR}/install.sh" || return 1
+        install_file_atomic "${tmp_self}" "${OPT_DIR}/install.sh" 0700 || return 1
     fi
     ln -sfn "${OPT_DIR}/install.sh" "${SHORTCUT_PATH}"
 }
@@ -13558,7 +13573,7 @@ rollback_update_singbox() {
         # 旧配置备份为空合法（未重写配置），已设路径但文件
         # 缺失同样判失败。
         if [ -n "${old_bin}" ] && [ -f "${old_bin}" ]; then
-            install -m 0755 "${old_bin}" "${BIN_PATH}" \
+            install_file_atomic "${old_bin}" "${BIN_PATH}" 0755 \
                 || { warn "恢复旧 sing-box 二进制失败，请手动处理 ${BIN_PATH}。"; fail=1; }
         else
             warn "旧 sing-box 二进制备份缺失（${old_bin:-未记录}），无法恢复旧二进制，请手动处理 ${BIN_PATH}。"
@@ -16538,9 +16553,11 @@ cmd_install() {
     fi
     mkdir -p "${UNIT_DIR}" "${PREFIX}/run" "$(dirname "${SHORTCUT_PATH}")"
     ensure_dir_perms || die "目录/文件权限设置失败，已停止（凭据权限未收紧不继续）。"
-    install -m 0755 "${TMP_DIR}/sing-box" "${BIN_PATH}"
+    install_file_atomic "${TMP_DIR}/sing-box" "${BIN_PATH}" 0755 \
+        || die "安装 sing-box 二进制失败，已停止。"
     if feature_enabled tunnel; then
-        install -m 0755 "${TMP_DIR}/cloudflared" "${CLOUDFLARED_BIN}"
+        install_file_atomic "${TMP_DIR}/cloudflared" "${CLOUDFLARED_BIN}" 0755 \
+            || die "安装 cloudflared 二进制失败，已停止。"
         if [ -f "${TUNNEL_TOKEN_PATH}" ]; then
             chown "${SERVICE_USER}:${SERVICE_USER}" "${TUNNEL_TOKEN_PATH}" \
                 2>/dev/null || die "Tunnel token 属主设置失败，已停止（cloudflared 以服务用户运行读不了 root 所有 token）。"
@@ -20538,7 +20555,7 @@ cmd_update_singbox() {
     # install 干净失败会留旧二进制、重启成功后删备份解除
     # 回滚并写新版本号假报完成。逐项检查，失败走回滚。
     local swap_fail=0
-    install -m 0755 "${TMP_DIR}/sing-box" "${BIN_PATH}" \
+    install_file_atomic "${TMP_DIR}/sing-box" "${BIN_PATH}" 0755 \
         || { warn "安装新 sing-box 二进制失败。"; swap_fail=1; }
     if [ "${swap_fail}" -eq 0 ] && [ -n "${new_cfg}" ]; then
         chown "${SERVICE_USER}:${SERVICE_USER}" "${new_cfg}" \
@@ -20605,7 +20622,7 @@ migrate_state() {
 restore_old_script_after_update() {
     # 恢复旧脚本并确认结果；失败时把旧脚本副本留到持久路径
     # （TMP_DIR 退出即清理），报告手动恢复命令。成功返回 0。
-    if install -m 0700 "${TMP_DIR}/install.sh.old" "${OPT_DIR}/install.sh"; then
+    if install_file_atomic "${TMP_DIR}/install.sh.old" "${OPT_DIR}/install.sh" 0700; then
         return 0
     fi
     local keep="${OPT_DIR}/install.sh.old.bak"
@@ -20631,7 +20648,7 @@ cmd_update_script() {
     confirm "确认更新脚本本身？（保留状态与配置，失败保留旧脚本）" || return 1
     cp -a "${OPT_DIR}/install.sh" "${TMP_DIR}/install.sh.old" \
         || die "备份旧脚本失败，未更新，保留旧版 ${SCRIPT_VERSION}。"
-    if ! install -m 0700 "${TMP_DIR}/install.sh.new" "${OPT_DIR}/install.sh"; then
+    if ! install_file_atomic "${TMP_DIR}/install.sh.new" "${OPT_DIR}/install.sh" 0700; then
         # install 可能已部分覆盖目标文件：立即恢复旧脚本并确认，
         # 恢复也失败时旧副本留持久路径（TMP_DIR 退出即清理）。
         warn "安装新脚本失败，正在恢复旧脚本..."
@@ -20871,7 +20888,7 @@ cmd_update_cloudflared() {
     # 换二进制/write_units 裸写失败不能吞：失败走事务回滚，
     # 不留旧二进制+新 unit 混搭假报更新完成。
     if ! mkdir -p "$(dirname "${CLOUDFLARED_BIN}")" \
-        || ! install -m 0755 "${TMP_DIR}/cloudflared" "${CLOUDFLARED_BIN}" \
+        || ! install_file_atomic "${TMP_DIR}/cloudflared" "${CLOUDFLARED_BIN}" 0755 \
         || ! write_units; then
         if rollback_update_cloudflared; then
             die "cloudflared 更新失败：安装新二进制或写入 unit 失败，已恢复旧版 ${current:-未安装}（旧 unit 与服务状态同步恢复）。"
