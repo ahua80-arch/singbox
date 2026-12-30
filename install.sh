@@ -45,7 +45,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="3.3.11"
+SCRIPT_VERSION="3.3.12"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -802,6 +802,7 @@ release_lock() {
     LOCK_MODE=""
     LOCK_OWNER_PID=""
     LOCK_TOKEN=""
+    LOCK_DIR_PATH=""
     return 0
 }
 
