@@ -45,7 +45,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="3.3.13"
+SCRIPT_VERSION="3.3.14"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -7477,8 +7477,11 @@ detect_public_ips_fresh() {
             detect_public_ipv6 > "${d}/6" 2>/dev/null ) &
         pid6=$!
     fi
-    [ -n "${pid4}" ] && { wait "${pid4}" || true; }
-    [ -n "${pid6}" ] && { wait "${pid6}" || true; }
+    # wait 抑制 stderr：子探测可能已被 SIGCHLD 回收，bash 对
+    # 已回收 pid 的 wait 会打 wait_for: No record of process
+    # 噪音（2027-01-02 SJC 实机确认菜单前出现，假警报）。
+    [ -n "${pid4}" ] && { wait "${pid4}" 2>/dev/null || true; }
+    [ -n "${pid6}" ] && { wait "${pid6}" 2>/dev/null || true; }
     printf '%s\t%s' "$(cat "${d}/4" 2>/dev/null)" "$(cat "${d}/6" 2>/dev/null)"
     rm -rf "${d}"
 }
