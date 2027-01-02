@@ -45,7 +45,7 @@ set -euo pipefail
 # 局部 set +f 开启。case/参数展开的模式匹配不受 set -f 影响。
 set -f
 
-SCRIPT_VERSION="3.3.12"
+SCRIPT_VERSION="3.3.13"
 # 需要 repair 才生效的最低版本界线：脚本更新跨过此版本时询问
 # 是否立即 repair（新配置/新状态靠 repair 重生成才启用）。
 # 以后哪个版本改动需要 repair 生效，就把界线抬到那个版本；
@@ -7349,6 +7349,40 @@ ipv4_is_nat_egress() {
     return 0
 }
 
+local_ipv4s() {
+    if [ -n "${SINGBOX_LITE_LOCAL_IPV4S+x}" ]; then
+        printf '%s' "${SINGBOX_LITE_LOCAL_IPV4S}"
+        return 0
+    fi
+    command -v ip >/dev/null 2>&1 || return 1
+    ip -4 -o addr show scope global 2>/dev/null \
+        | awk '{print $4}' | cut -d/ -f1
+}
+
+ipv4_is_onetoone_nat() {
+    # $1 探测到的公网 IPv4（不在网卡上）。网卡只有 RFC1918
+    # 私网地址（10/172.16/192.168）= 云厂商 1:1 NAT 映射
+    # （AWS EIP、Joysol SJC 类）：公网 IP 入站直达本机，可
+    # 直接当公网 IPv4 用，不用手动输入。网卡有 100.64/10
+    # CGNAT 地址 = 商家共享出口（v6vps 类），入站到不了，
+    # 不算 1:1。读不到网卡地址不判 1:1，保持旧行为。
+    local ip="$1" local_ips addr a b
+    validate_ipv4 "${ip}" || return 1
+    local_ips="$(local_ipv4s)" || return 1
+    [ -n "${local_ips}" ] || return 1
+    for addr in ${local_ips}; do
+        [ "${addr}" = "${ip}" ] && return 1
+        a="${addr%%.*}"; b="${addr#*.}"; b="${b%%.*}"
+        case "${a}" in
+            10) ;;
+            172) [ "${b}" -ge 16 ] && [ "${b}" -le 31 ] || return 1 ;;
+            192) [ "${b}" = "168" ] || return 1 ;;
+            *) return 1 ;;
+        esac
+    done
+    return 0
+}
+
 detect_public_ipv4() {
     if [ -n "${CFG_PUBLIC_IPV4:-}" ]; then
         printf '%s' "${CFG_PUBLIC_IPV4}"
@@ -7364,9 +7398,29 @@ detect_public_ipv4() {
             # （不建 A 记录、不出 v4 节点，伪装站靠 AAAA 回源）。
             # 手动 PUBLIC_IPV4 不走这里，用户明确给的照用。
             if ipv4_is_nat_egress "${ip}"; then
+                if ipv4_is_onetoone_nat "${ip}"; then
+                    printf '探测到的 IPv4 %s 经 1:1 NAT 映射到本机（网卡私网地址），直接用作公网 IPv4。\n\n' "${ip}" >&2
+                    printf '%s' "${ip}"
+                    return 0
+                fi
                 warn "探测到的 IPv4 ${ip} 不在本机网卡上（NAT 共享出口），不建 A 记录、不生成 IPv4 节点；伪装站/CDN 回源走 IPv6。"
                 return 1
             fi
+            printf '%s' "${ip}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+detect_egress_ipv4_raw() {
+    # 只探测出口 IPv4，不判 NAT：手动输入提示的默认值用，
+    # 回车即用探测到的地址，不用手打。
+    local url ip
+    for url in https://api.ipify.org https://icanhazip.com https://ifconfig.me/ip; do
+        ip="$(curl -4 -fsS --noproxy '*' --connect-timeout 5 --max-time 10 \
+            "${url}" 2>/dev/null | tr -d '[:space:]' || true)"
+        if validate_ipv4 "${ip}"; then
             printf '%s' "${ip}"
             return 0
         fi
@@ -16591,10 +16645,18 @@ cmd_install() {
     if [ -z "${CFG_PUBLIC_IPV4}" ] && [ -z "${CFG_PUBLIC_IPV6}" ]; then
         if [ "${interactive}" -eq 1 ]; then
             warn "探测不到公网 IP（可能在 NAT 后）。"
+            local egress4=""
+            egress4="$(detect_egress_ipv4_raw || true)"
             while :; do
-                printf '手动输入公网 IPv4（回车跳过，0 返回）: '
+                if [ -n "${egress4}" ]; then
+                    printf '手动输入公网 IPv4（回车使用探测到的 %s，- 跳过，0 返回）: ' "${egress4}"
+                else
+                    printf '手动输入公网 IPv4（回车跳过，0 返回）: '
+                fi
                 prompt_read CFG_PUBLIC_IPV4 || return 1
                 CFG_PUBLIC_IPV4="$(strip_all_whitespace "${CFG_PUBLIC_IPV4}")"
+                [ -z "${CFG_PUBLIC_IPV4}" ] && CFG_PUBLIC_IPV4="${egress4}"
+                [ "${CFG_PUBLIC_IPV4}" = "-" ] && CFG_PUBLIC_IPV4=""
                 [ "${CFG_PUBLIC_IPV4}" = "0" ] && return 1
                 [ -z "${CFG_PUBLIC_IPV4}" ] || validate_ipv4 "${CFG_PUBLIC_IPV4}" && break
                 printf 'IPv4 不合法，请重输。
